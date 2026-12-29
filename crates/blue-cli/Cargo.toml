@@ -1,0 +1,30 @@
+[package]
+name = "blue-cli"
+description = "Command-line compiler, Z3 formal verifier, e-graph superoptimizer, profiler, and Rue migrator for the Blue smart-contract language."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[[bin]]
+name = "blue"
+path = "src/main.rs"
+
+[dependencies]
+blue-clvm = { path = "../blue-clvm" }
+blue-codegen = { path = "../blue-codegen" }
+blue-egraph = { path = "../blue-egraph" }
+blue-hir = { path = "../blue-hir" }
+blue-migrate = { path = "../blue-migrate" }
+blue-store = { path = "../blue-store" }
+blue-syntax = { path = "../blue-syntax" }
+blue-types = { path = "../blue-types" }
+blue-verify = { path = "../blue-verify" }
+clap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

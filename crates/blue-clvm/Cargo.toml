@@ -1,0 +1,17 @@
+[package]
+name = "blue-clvm"
+description = "Consensus-exact Chia Lisp Virtual Machine (CLVM) primitives, Kraft Depth-6 Huffman tree packer, sha256tree mod_hash, and clvmr 0.22.0 profiler for Blue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+clvmr.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true

@@ -1,0 +1,121 @@
+# `blue-lang` Compiler Internals & Formal Engineering Guide
+
+This document explains every subsystem of **`blue-lang`** (**Bl**ood + R**ue**) in deep compiler-theoretic and CLVM consensus-level detail.
+
+---
+
+## 1. End-to-End Compiler Pipeline (`10` Crates)
+
+```mermaid
+flowchart TD
+    SRC["Source (.blue) or Migrated (.rue -> blue-migrate)"] --> SYN["blue-syntax: Span Lexer + Pratt/RD Parser"]
+    SYN --> STORE["blue-store: SHA-256 Content-Addressed Merkle Cache"]
+    SYN --> TYP["blue-types: Static Types + needs/fails Effects + Linear Capabilities"]
+    TYP --> Z3["blue-verify: Z3 5.1.0 (:rlimit 500k) Invariant & L1 Crash-Subsumption Prover"]
+    Z3 --> HIR["blue-hir: Partial sha256tree Folder + Destination-Passing needs + Kraft-6 Huffman Frames"]
+    HIR --> EG["blue-egraph: Sort-Safe BTreeMap E-Graph Superoptimizer (Strict-i & Identity Trampolines)"]
+    EG --> CLVM["blue-clvm: clvmr 0.22.0 Consensus Serializer, sha256tree mod_hash & VM Profiler"]
+    CLVM --> GEN["blue-codegen: .clvm.hex + .driver.rs + .driver.ts + CHIP-0043/SEP-2640 .abi.json"]
+```
+
+---
+
+## 2. Closed-Form `O(1)` CLVM Tree-Path Arithmetic (`blue-clvm`)
+
+In CLVM, the execution environment $E$ is a binary tree of cons pairs. Every integer atom $p \ge 1$ in evaluation position acts as a bit-encoded tree path navigated **LSB-first** from root `1` until reaching the terminating MSB `1`:
+- Bit `0` navigates `(f node)` (`first`).
+- Bit `1` navigates `(r node)` (`rest`).
+
+Instead of allocating bit-strings or reversing vectors, `blue-clvm` composes arbitrary tree paths up to depth 126 in **two CPU instructions**:
+Let $m = 2^{\lfloor \log_2 p \rfloor}$ (`1u128 << (127 - p.leading_zeros())`):
+
+$$\text{path\_first}(p) = p + m, \qquad \text{path\_rest}(p) = p + 2m$$
+
+*Verification on `(FUNC . (outputs . (tail_reveal . (tail_solution . ()))))`:*
+- Root = `1` ($m = 1$)
+- `FUNC` = $\text{path\_first}(1) = 2$; `ARGS` = $\text{path\_rest}(1) = 3$ ($m = 2$)
+- `outputs` = $\text{path\_first}(3) = 5$; `REST1` = $\text{path\_rest}(3) = 7$ ($m = 4$)
+- `tail_reveal` = $\text{path\_first}(7) = 11$; `(tail_solution . ())` = $\text{path\_rest}(7) = 15$ ($m = 8$)
+- `tail_solution` = $\text{path\_first}(15) = 23$ (`0x17`).
+
+---
+
+## 3. Kraft-Invariant Depth-6 Length-Limited Huffman Environment Packing (`D6`)
+
+### Why Standard Lists Hit a `+24,000` Mempool Cliff After 6 Variables
+CLVM encodes integers as **minimal signed two's-complement big-endian byte slices**:
+- Paths `1..=127` (`0x01..=0x7f`, tree depth $\le 6$) serialize in **1 single byte** (`12,000` mempool cost).
+- At path `128` (`0x80`, tree depth $7$), bit 7 is set! To prevent CLVM from interpreting `0x80` as `-128`, minimal signed encoding **must prepend a `0x00` sign byte**, yielding a 2-byte payload `[0x00, 0x80]` preceded by a 1-byte length prefix `0x82`: `[0x82, 0x00, 0x80]` = **3 serialized bytes (`36,000` mempool cost — a sudden `3x` / `+24,000`-cost cliff on every single variable lookup!)**.
+- In a standard right-leaning list `(v0 . (v1 . (v2 . (v3 . (v4 . (v5 . (v6 . ())))))))`, variable `v6` already lands at path `0b10111111 = 191 >= 128` (**3 bytes per reference**).
+
+### Why Unrestricted Huffman Coding Also Fails on Skewed Weights
+Unrestricted Huffman minimizes $\sum w_i d_i$, which on a `20:1` loop-frequency skew pushes cold variables past depth 6 (`path >= 128`), inadvertently paying the `+24,000`-cost 3-byte serialization cliff!
+
+### Blue's Constructive Kraft-Capacity Solution
+A binary tree of maximum depth $D = 6$ has $2^6 = 64$ depth-6 leaf slots. A subtree of height $h$ requires $2^h$ depth-6 capacity slots. `EnvTreeLayout::build_huffman` maintains the exact **Kraft invariant** across the merging forest $\mathcal{F}$:
+
+$$\sum_{T \in \mathcal{F}} 2^{\text{height}(T)} \le 64, \qquad \forall T \in \mathcal{F}:\ \text{height}(T) \le 6$$
+
+By induction, whenever $N \le 64$ variables, there *always* exists a lowest-weight pair $(T_i, T_j)$ whose merge $h_{\text{new}} = 1 + \max(h_i, h_j) \le 6$ preserves $\sum 2^h \le 64$—placing hot recursive accumulators at depth 1–2 (`paths 2..7`) while **mathematically guaranteeing 100% of up to 64 variables stay inside 1-byte paths (`<= 127`)**.
+Meanwhile, top-level `#[puzzle]` boundaries default to `#[abi(chia_standard)]` so outer wrappers (`singleton_top_layer_v1_1`, `cat_v2`, `did_innerpuz`) remain 100% wire-compatible.
+
+---
+
+## 4. Z3 Adversarial Layer-1 Crash-Subsumption Guard Erasure (`D4`)
+
+### The Layer-1 Threat Model
+On Chia Layer 1, *anyone* can broadcast a SpendBundle supplying an arbitrary adversarial S-expression as the puzzle `solution`. Therefore:
+- Erasing a runtime type check (`assert args is MilestoneReleaseArgs`) merely because an off-chain caller promises `args` is well-formed would create a **critical consensus vulnerability**.
+- Yet keeping explicit `(i (l args) BODY (x))` guards everywhere bloats bytecode size, which previously forced Rue authors to write unsafe `unchecked_cast::<T>(args)`.
+
+### Inductive `ClvmVal` Crash-Subsumption in Z3 (`:rlimit 500000`)
+`blue-verify` declares the exact inductive algebraic datatype of CLVM values in SMT-LIB2:
+
+```smt2
+(set-option :rlimit 500000)
+(declare-datatypes ((ClvmVal 0))
+  (((ClvmNil)
+    (ClvmAtom (atom-len Int) (atom-int Int))
+    (ClvmPair (pair-fst ClvmVal) (pair-rst ClvmVal)))))
+```
+
+To erase a guard $G(v)$ protecting body $B(v)$, `blue-verify` constructs the non-trapping precondition $\text{NoTrap}_B(v)$ of $B$'s unconditional strict operations (for example, evaluating `v.parent_parent_id` executes `(f v)`, which traps in `ChiaDialect` unless `(is-ClvmPair v)` holds!) and asks Z3 to refute:
+
+$$\forall v \in \text{ClvmVal}:\quad \text{NoTrap}_B(v) \implies G(v)$$
+
+- **`unsat` (`Proven`):** Any adversarial S-expression $v$ that violates $G(v)$ is *already mathematically guaranteed* to fault (`(x)`) inside $B(v)$ before producing any output! `blue-hir` safely erases $G(v)$ down to **`0` bytes** and records the proof certificate in `<module>.abi.json`.
+- **`sat` (`Counterexample`):** Z3 found a concrete malicious S-expression (e.g., `v = ClvmNil` when a branch forgot to dereference `v`) where erasing $G(v)$ would accept an invalid spend! `blue-hir` automatically retains the runtime `(l v)` guard on-chain.
+
+---
+
+## 5. Two-Sorted Homoiconic E-Graph Superoptimization (`blue-egraph`, `D7`)
+
+### The Homoiconic Lisp Spine-Aliasing Trap (and How Blue Prevents It)
+In raw untyped S-expressions, `(1 . ())` has two completely incompatible meanings depending on syntactic position:
+1. In **evaluated expression position**, `(1 . ())` is `(q . ())`, which evaluates to `()`.
+2. In **operator argument-list spine position**, such as the second argument tail of `(c X 1)` = `(4 . (X . (1 . ())))`, `(1 . ())` is a 1-element argument list containing tree-path `1`!
+
+If an untyped `Pair(L, R)` e-graph unions `Pair(1, nil) == nil`, congruence closure corrupts `(c X 1)` into 1-argument `(c X)`, breaking program arity! Similarly, unioning commutative `(= A B) == (= B A)` (`(9 A B)`) in an untyped pair graph could corrupt a 4-argument `(sha256 X 9 A B)` tail!
+
+`blue-egraph` eliminates this entire class of homoiconic bugs by using a **Sort-Safe Evaluated-Expression E-Graph**:
+- `ENode::Atom(Vec<u8>)` — evaluated path lookup or `()`
+- `ENode::Quote(ClvmExpr)` — quoted data literal (canonicalizing `Quote(()) -> Atom(())`)
+- `ENode::OpCall(u8, Vec<EClassId>)` — operator invocation with explicit argument vector (separating argument spines from evaluated expressions by construction)
+
+All map/set structures use `BTreeMap` and `BTreeSet` (zero randomized `HashMap` seeds) under fixed deterministic iteration/enode fuel so `mod_hash` output is **100% bit-for-bit reproducible** across ARM64, x86-64, and CI.
+
+### Signature CLVM Superoptimizations
+1. **7-Byte Identity-Frame Entry Trampoline:**
+   Replaces 26-byte argument spine unpacking `(a (q . (a 2 (c 2 (c 5 (c 11 23))))) (c (q . F) 1))` with `(a (q . (a 2 1)) (c (q . F) 1))` (`7 bytes`, saving **`19 bytes` = `228,000` mempool cost** per recursive puzzle).
+2. **Totality-Guided Lazy-to-Strict `if` Lowering:**
+   CLVM's `i` (`0x03`) is strict in all 3 arguments, so compilers wrap conditionals in `(a (i C (q . T) (q . E)) 1)` (`+9 bytes` = `+108,000` byte cost + `110` `a`/`q` cycles). Whenever `blue-egraph`'s path-dominance & totality analyzer proves both `T` and `E` are 100% trap-free (e.g., `(c memos ())` vs `()`, or `[CreateCoin(...)]` vs `conds`), it lowers the branch directly to strict `(i C T E)`.
+3. **Universal Negation-Branch Inversion:**
+   Applies `(i (not C) T E) === (i C E T)` (unconditionally valid across all atoms, pairs, and non-canonical bytes in CLVM), eliminating `(not ...)` (`5 bytes` = `60,000` byte cost + `~95` cycles per loop iteration).
+
+---
+
+## 6. Blood Typed Effects (`needs` / `fails`) & Linear Capabilities (`D5` & `D8`)
+
+- **Typed Condition Capabilities (`needs`):** Every Chia condition maps to an explicit capability (`Ledger.CreateCoin`, `Cat.RunTail`, `Coin.AssertAmount`, `Coin.AssertPuzzleHash`, `Coin.AssertParentId`, `Msg.Receive`, `Msg.Send`, `Sig.AggSigMe`, `Time.Assert`). `blue-types` enforces transitive capability declarations across the call graph, and `blue-hir` lowers `emit` statements into zero-copy destination-passed cons chains while deduplicating idempotent self-assertions (`AssertMyAmount`, `AssertMyPuzzleHash`).
+- **Linear UTXO Handles (`linear struct`):** Built-in and user-defined `linear struct` tokens (`SingletonLineage`, `MojoBalance`, `TailMeltAuth`) enforce affine/linear single-spend discipline without Rust lifetime annotations (`'a`): every non-reverting control-flow branch must consume each linear handle exactly once (supporting both odd-1 `advance` and `-113` `SINGLETON_MELT_AMOUNT` / CAT2 `run_tail` sinks).
+- **Dual-Target Off-Chain Drivers & `CHIP-0043` Clear-Signing (`blue-codegen`):** Every `blue build` emits `<name>.clvm.hex`, `<name>.driver.rs`, `<name>.driver.ts`, and `<name>.abi.json` (`SEP-2640` + `CHIP-0043` enclave clear-signing manifest with Z3 proof receipts).

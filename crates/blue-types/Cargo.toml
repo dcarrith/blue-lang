@@ -1,0 +1,15 @@
+[package]
+name = "blue-types"
+description = "Static type checker, transitive capability effect verifier (needs/fails), and lifetime-free linear UTXO resource checker for Blue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+blue-syntax = { path = "../blue-syntax" }
+serde.workspace = true

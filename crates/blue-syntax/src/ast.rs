@@ -1,0 +1,283 @@
+//! Abstract Syntax Tree (AST) for `blue-lang` (**Bl**ood + R**ue**).
+//!
+//! Captures Blood's capability effects (`needs` / `fails`), lifetime-free linear capabilities
+//! (`linear struct`), first-class Z3 `verify` invariant blocks, and Chia CLVM `#[puzzle]` ABI layout.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Module {
+    pub imports: Vec<String>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Item {
+    Const(ConstDecl),
+    Struct(StructDecl),
+    TypeAlias(TypeAliasDecl),
+    Fn(FnDecl),
+    Verify(VerifyDecl),
+    Test(TestDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstDecl {
+    pub exported: bool,
+    pub is_inline: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructDecl {
+    pub exported: bool,
+    pub is_linear: bool,
+    pub name: String,
+    pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructField {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub fixed_value: Option<Expr>,
+    /// Improper-tail spread field (`...rest: List<T>`), packed directly as the final cons pair's `rest`!
+    pub is_rest_spread: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeAliasDecl {
+    pub exported: bool,
+    pub name: String,
+    pub target: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PuzzleAbi {
+    /// Standard Chia right-leaning `curry` + `solution` list (`cat_v2` & `singleton_top_layer_v1_1` compatible).
+    ChiaStandard,
+    /// Frequency-weighted Huffman binary tree even at entrypoint.
+    PackedHuffman,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Param {
+    pub is_curried: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnDecl {
+    pub exported: bool,
+    pub is_inline: bool,
+    pub is_puzzle: bool,
+    pub abi: PuzzleAbi,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<TypeExpr>,
+    /// Blood-style typed capabilities (`needs { Ledger.CreateCoin, Coin.AssertAmount }`).
+    pub needs: Vec<String>,
+    /// Blood-style typed error channels (`fails { InsufficientFunds, NonPositiveAmount }`).
+    pub fails: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub body: Vec<VerifyStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerifyStmt {
+    Assume(Expr),
+    Assert(Expr),
+    Let { name: String, value: Expr },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestDecl {
+    pub name: String,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeExpr {
+    Named(String), // Int, Bool, Bytes, Bytes32, PublicKey, Any, Condition, MojoBalance, SingletonLineage, etc.
+    Nil,
+    Unit,
+    List(Box<TypeExpr>),
+    Tuple(Vec<TypeExpr>),
+    Union(Vec<TypeExpr>),
+}
+
+impl TypeExpr {
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Named(n) => n.clone(),
+            Self::Nil => "nil".to_string(),
+            Self::Unit => "()".to_string(),
+            Self::List(inner) => format!("List<{}>", inner.display_name()),
+            Self::Tuple(items) => {
+                let parts: Vec<String> = items.iter().map(Self::display_name).collect();
+                format!("({})", parts.join(", "))
+            }
+            Self::Union(parts) => parts
+                .iter()
+                .map(Self::display_name)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stmt {
+    Let {
+        name: String,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    /// `emit CreateCoin { puzzle_hash, amount, memos };` (Appends to destination-passing `needs` accumulator!)
+    Emit {
+        condition: Expr,
+        span: Span,
+    },
+    /// `consume(token, sink_expr);` (Consumes a linear capability handle!)
+    Consume {
+        token: String,
+        action: String,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    /// `assert cond, FailureTag_or_Msg;`
+    Assert {
+        cond: Expr,
+        fail_tag: Option<String>,
+        span: Span,
+    },
+    /// `fail FailureTag;` -> compiles to 1-byte `(x)` on-chain, rich tag off-chain!
+    Fail {
+        tag: String,
+        span: Span,
+    },
+    If {
+        cond: Expr,
+        then_branch: Vec<Stmt>,
+        else_branch: Option<Vec<Stmt>>,
+        span: Span,
+    },
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    BitAnd,
+    BitOr,
+    BitXor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListItem {
+    Elem(Expr),
+    Spread(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Expr {
+    Int(i128),
+    Bytes(Vec<u8>),
+    Str(String),
+    Bool(bool),
+    Nil,
+    Ident(String),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        field: String,
+    },
+    /// Type test `x is nil` or `x is StructName` (eligible for Z3 crash-subsumption erasure!).
+    IsType {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    Call {
+        callee: String,
+        args: Vec<Expr>,
+    },
+    StructInit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    ListLit(Vec<ListItem>),
+    Tuple(Vec<Expr>),
+    Block {
+        stmts: Vec<Stmt>,
+        expr: Box<Expr>,
+    },
+    IfExpr {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    /// Functional list fold: `for item in list fold acc = init { stmts... final_expr }`
+    ForFold {
+        item_var: String,
+        list_expr: Box<Expr>,
+        acc_var: String,
+        init_expr: Box<Expr>,
+        body_stmts: Vec<Stmt>,
+        result_expr: Box<Expr>,
+    },
+}

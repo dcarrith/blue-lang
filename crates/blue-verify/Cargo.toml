@@ -1,0 +1,15 @@
+[package]
+name = "blue-verify"
+description = "Deterministic Z3 (:rlimit 500000) SMT-LIB2 invariant prover and adversarial Layer-1 ClvmVal crash-subsumption verifier for Blue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+blue-clvm = { path = "../blue-clvm" }
+serde.workspace = true

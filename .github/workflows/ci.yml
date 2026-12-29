@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compiler:
+    name: Rust Compiler & Z3 Proofs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.82+ stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Z3 SMT solver (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+
+      - name: Install Z3 SMT solver (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew list z3 >/dev/null 2>&1 || brew install z3
+          z3 --version
+
+      - name: Check all 10 workspace crates
+        run: cargo check --workspace --all-targets
+
+      - name: Run unit, Z3 crash-subsumption, and clvmr consensus parity tests
+        run: cargo test --workspace
+
+      - name: Verify CLI build, inspect, and real-time profiler
+        run: |
+          cargo run -p blue-cli -- check examples/chia_dao_v1/linear_singleton_vault.blue
+          cargo run -p blue-cli -- verify examples/chia_dao_v1/dao_escrow.blue
+          cargo run -p blue-cli -- profile examples/chia_dao_v1/dao_vault_payout.blue
+          cargo run -p blue-cli -- build examples/chia_dao_v1/dao_escrow.blue --out-dir dist
+
+      - name: Run 3-way consensus benchmark suite
+        run: cargo run --release -p blue-cli -- bench

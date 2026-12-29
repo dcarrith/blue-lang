@@ -1,0 +1,34 @@
+// linear_singleton_vault.blue
+// ===========================================================================
+// Showcase of Blood-style lifetime-free linear capability handles (`D5`):
+// `SingletonLineage` MUST be consumed exactly once along every non-reverting
+// control-flow path (either advancing to a new odd-1 inner puzzle hash or
+// executing an authorized `-113` `SINGLETON_MELT_AMOUNT` burn).
+// ===========================================================================
+
+verify singleton_amount_is_odd_one(singleton_amt: Int) {
+    assume singleton_amt == 1;
+    assert singleton_amt > 0;
+}
+
+#[puzzle]
+export fn linear_singleton_vault(
+    #[curried] admin_pubkey: PublicKey,
+    action: Int,
+    next_inner_ph: Bytes32,
+    lineage: SingletonLineage,
+) needs { Sig.AggSigMe, Ledger.CreateCoin }
+  fails { UnknownVaultAction } {
+    emit AggSigMe {
+        public_key: admin_pubkey,
+        message: sha256("blue-singleton-v1" + next_inner_ph),
+    };
+
+    if action == 1 {
+        consume(lineage, advance, next_inner_ph);
+    } else if action == 2 {
+        consume(lineage, melt);
+    } else {
+        fail UnknownVaultAction;
+    }
+}

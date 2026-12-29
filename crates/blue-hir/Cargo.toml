@@ -1,0 +1,23 @@
+[package]
+name = "blue-hir"
+description = "High-level intermediate representation, compile-time sha256tree partial evaluator, single tail-consed output spine threader, and Huffman frame lowerer for Blue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+blue-clvm = { path = "../blue-clvm" }
+blue-egraph = { path = "../blue-egraph" }
+blue-store = { path = "../blue-store" }
+blue-syntax = { path = "../blue-syntax" }
+blue-types = { path = "../blue-types" }
+blue-verify = { path = "../blue-verify" }
+hex.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true

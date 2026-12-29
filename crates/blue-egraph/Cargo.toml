@@ -1,0 +1,15 @@
+[package]
+name = "blue-egraph"
+description = "Deterministic BTreeMap two-sorted evaluated-AST e-graph superoptimizer and CLVM mempool-cost extractor for Blue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+blue-clvm = { path = "../blue-clvm" }
+serde.workspace = true

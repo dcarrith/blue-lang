@@ -1,0 +1,19 @@
+[package]
+name = "blue-codegen"
+description = "Dual-target Rust and zero-dependency TypeScript SpendBundle driver generator plus SEP-2640 and CHIP-0043 Clear-Signing ABI emitter for Blue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+blue-clvm = { path = "../blue-clvm" }
+blue-hir = { path = "../blue-hir" }
+blue-syntax = { path = "../blue-syntax" }
+blue-verify = { path = "../blue-verify" }
+serde.workspace = true
+serde_json.workspace = true

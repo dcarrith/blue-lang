@@ -1,0 +1,16 @@
+/target
+/dist
+/dist-web
+/node_modules
+/.blue-cache
+/.fallow
+/.impeccable/hook.cache.json
+/reports
+cinematic-report.json
+coverage/
+*.log
+.env
+.env.*
+*.DS_Store
+.vscode/
+.idea/

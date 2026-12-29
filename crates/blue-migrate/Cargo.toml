@@ -1,0 +1,16 @@
+[package]
+name = "blue-migrate"
+description = "Automated AST-to-AST source migrator upgrading Rue smart contracts into capability-typed, Z3-verified Blue modules."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+blue-syntax = { path = "../blue-syntax" }
+blue-types = { path = "../blue-types" }
+hex.workspace = true
