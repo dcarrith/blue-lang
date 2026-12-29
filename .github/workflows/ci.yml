@@ -23,6 +23,8 @@ jobs:
 
       - name: Install Rust 1.82+ stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -39,6 +41,9 @@ jobs:
         run: |
           brew list z3 >/dev/null 2>&1 || brew install z3
           z3 --version
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
 
       - name: Check all 10 workspace crates
         run: cargo check --workspace --all-targets
