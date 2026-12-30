@@ -14,6 +14,8 @@ use blue_verify::{ProofObligation, SmtExpr, SmtSort, VerifyOutcome, Z3Solver};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledModule {
@@ -63,6 +65,9 @@ fn builtin_constants() -> BTreeMap<String, ClvmExpr> {
     m.insert("ASSERT_MY_PARENT_ID".into(), ClvmExpr::int(71));
     m.insert("ASSERT_MY_PUZZLEHASH".into(), ClvmExpr::int(72));
     m.insert("ASSERT_MY_AMOUNT".into(), ClvmExpr::int(73));
+    m.insert("ASSERT_MY_BIRTH_SECONDS".into(), ClvmExpr::int(74));
+    m.insert("ASSERT_MY_BIRTH_HEIGHT".into(), ClvmExpr::int(75));
+    m.insert("ASSERT_EPHEMERAL".into(), ClvmExpr::int(76));
     m.insert("ASSERT_SECONDS_RELATIVE".into(), ClvmExpr::int(80));
     m.insert("ASSERT_SECONDS_ABSOLUTE".into(), ClvmExpr::int(81));
     m.insert("ASSERT_HEIGHT_RELATIVE".into(), ClvmExpr::int(82));
@@ -120,6 +125,167 @@ fn builtin_constants() -> BTreeMap<String, ClvmExpr> {
     m
 }
 
+/// Wire layout definitions for built-in Chia conditions when projected as structs (e.g. `c: SendMessage`).
+fn builtin_condition_struct(name: &str) -> Option<StructDecl> {
+    let field = |fname: &str, ty: TypeExpr, is_rest_spread: bool| StructField {
+        name: fname.to_string(),
+        ty: Some(ty),
+        fixed_value: None,
+        is_rest_spread,
+    };
+    let fixed_op = |code: i128| StructField {
+        name: "opcode".to_string(),
+        ty: Some(TypeExpr::Named("Int".into())),
+        fixed_value: Some(Expr::Int(code)),
+        is_rest_spread: false,
+    };
+    let fields = match name {
+        "SendMessage" => vec![
+            fixed_op(66),
+            field("mode", TypeExpr::Named("Int".into()), false),
+            field("message", TypeExpr::Named("Bytes32".into()), false),
+            field(
+                "receiver",
+                TypeExpr::List(Box::new(TypeExpr::Named("Any".into()))),
+                true,
+            ),
+        ],
+        "ReceiveMessage" => vec![
+            fixed_op(67),
+            field("mode", TypeExpr::Named("Int".into()), false),
+            field("message", TypeExpr::Named("Bytes32".into()), false),
+            field(
+                "sender",
+                TypeExpr::List(Box::new(TypeExpr::Named("Any".into()))),
+                true,
+            ),
+        ],
+        "CreateCoin" => vec![
+            fixed_op(51),
+            field("puzzle_hash", TypeExpr::Named("Bytes32".into()), false),
+            field("amount", TypeExpr::Named("Int".into()), false),
+            field(
+                "memos",
+                TypeExpr::List(Box::new(TypeExpr::Named("Any".into()))),
+                true,
+            ),
+        ],
+        "Remark" => vec![
+            fixed_op(1),
+            field("rest", TypeExpr::Named("Any".into()), true),
+        ],
+        _ => return None,
+    };
+    Some(StructDecl {
+        exported: false,
+        is_linear: false,
+        name: name.to_string(),
+        fields,
+        span: Span::default(),
+    })
+}
+
+fn item_name(item: &Item) -> Option<&str> {
+    match item {
+        Item::Const(c) => Some(&c.name),
+        Item::Struct(s) => Some(&s.name),
+        Item::TypeAlias(t) => Some(&t.name),
+        Item::Fn(f) => Some(&f.name),
+        Item::Verify(_) | Item::Test(_) => None,
+    }
+}
+
+/// Parse a `.blue` file and transitively merge non-entrypoint items from relative `import` modules.
+pub fn load_module_with_imports(file: &Path) -> Result<Module, String> {
+    let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    let src = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let root = Parser::parse_source(&src)
+        .map_err(|e| format!("parse error in {}: {e}", file.display()))?;
+    if root.imports.is_empty() {
+        return Ok(root);
+    }
+
+    let mut visited = BTreeSet::new();
+    if let Ok(canon) = file.canonicalize() {
+        visited.insert(canon);
+    } else {
+        visited.insert(file.to_path_buf());
+    }
+
+    let mut dep_items = Vec::new();
+    collect_imported_items(base_dir, &root.imports, &mut visited, &mut dep_items)?;
+
+    let mut defined_names: BTreeSet<String> = root
+        .items
+        .iter()
+        .filter_map(|it| item_name(it).map(str::to_string))
+        .collect();
+
+    let mut merged_items = Vec::new();
+    for it in dep_items {
+        if let Some(n) = item_name(&it) {
+            if defined_names.insert(n.to_string()) {
+                merged_items.push(it);
+            }
+        }
+    }
+    merged_items.extend(root.items);
+
+    Ok(Module {
+        imports: Vec::new(),
+        items: merged_items,
+    })
+}
+
+fn collect_imported_items(
+    base_dir: &Path,
+    imports: &[String],
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<Item>,
+) -> Result<(), String> {
+    for imp in imports {
+        let stem = imp
+            .split("::")
+            .next()
+            .unwrap_or(imp.as_str())
+            .split('.')
+            .next()
+            .unwrap_or(imp.as_str())
+            .trim();
+        if stem.is_empty() {
+            continue;
+        }
+        let candidate = base_dir.join(format!("{stem}.blue"));
+        if !candidate.exists() {
+            return Err(format!(
+                "cannot resolve imported module '{stem}' (expected {})",
+                candidate.display()
+            ));
+        }
+        let key = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.clone());
+        if !visited.insert(key) {
+            continue;
+        }
+        let src = fs::read_to_string(&candidate)
+            .map_err(|e| format!("read imported {}: {e}", candidate.display()))?;
+        let parsed = Parser::parse_source(&src)
+            .map_err(|e| format!("parse error in imported {}: {e}", candidate.display()))?;
+        if !parsed.imports.is_empty() {
+            collect_imported_items(base_dir, &parsed.imports, visited, out)?;
+        }
+        for item in parsed.items {
+            match &item {
+                Item::Const(_) | Item::Struct(_) | Item::TypeAlias(_) => out.push(item),
+                Item::Fn(f) if !f.is_puzzle => out.push(item),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Full compilation pipeline: Type/Effect/Linear Check -> Z3 Verify & Crash-Subsumption ->
 /// HIR Destination-Passing & Constant Folding -> CLVM Lowering -> E-Graph Superoptimization.
 pub fn compile_module(
@@ -160,20 +326,34 @@ pub fn compile_module(
         }
     }
 
-    // 4. Collect function table and locate primary `#[puzzle]` entrypoint
+    // 4. Collect function table and locate primary `#[puzzle]` entrypoint (falling back to a sole `export fn` for library modules like `shrincs_lib`)
     let mut fns = BTreeMap::new();
     let mut puzzle_fn: Option<FnDecl> = None;
+    let mut exported_fns: Vec<FnDecl> = Vec::new();
     for item in &module.items {
         if let Item::Fn(f) = item {
             fns.insert(f.name.clone(), f.clone());
             if f.is_puzzle {
                 puzzle_fn = Some(f.clone());
+            } else if f.exported {
+                exported_fns.push(f.clone());
             }
         }
+    }
+    if puzzle_fn.is_none() && exported_fns.len() == 1 {
+        let mut sole = exported_fns.pop().unwrap();
+        sole.is_puzzle = true;
+        puzzle_fn = Some(sole);
     }
     let puzzle_fn = puzzle_fn.ok_or_else(|| {
         format!("module '{module_name}' contains no `#[puzzle]` or `export fn main` entrypoint")
     })?;
+
+    prune_unreachable_fns(&puzzle_fn, &mut fns);
+    let total_curry_args: usize = fns
+        .values()
+        .map(|f| count_curry_args_in_stmts(&f.body))
+        .sum();
 
     // Partition curried vs solution params
     // (If any param has `#[curried]`, use explicit flags; otherwise all non-curried params form the flat spine)
@@ -189,6 +369,7 @@ pub fn compile_module(
         consts: &consts,
         structs: &checked_summary.struct_defs,
         fns: &fns,
+        use_q_curry_combinator: total_curry_args >= 3,
         solver: &solver,
         crash_subsumed_guards: Vec::new(),
         z3_outcomes: &mut z3_outcomes,
@@ -232,6 +413,25 @@ pub fn compile_module(
 // Compile-Time Constant & Partial `sha256tree` Folder
 // ============================================================================
 
+fn is_const_bytes_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bytes(_) | Expr::Str(_) | Expr::Index { .. } | Expr::Slice { .. } => true,
+        Expr::Cast { ty, .. } => {
+            matches!(ty, TypeExpr::Named(n) if n == "Bytes" || n == "Bytes32" || n == "PublicKey")
+        }
+        Expr::Call { callee, .. } => matches!(
+            callee.as_str(),
+            "sha256" | "tree_hash" | "tree_hash_atom" | "tree_hash_pair" | "curry_tree_hash"
+        ),
+        Expr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => is_const_bytes_expr(left) || is_const_bytes_expr(right),
+        _ => false,
+    }
+}
+
 pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Option<ClvmExpr> {
     match expr {
         Expr::Int(v) => Some(ClvmExpr::int(*v)),
@@ -245,6 +445,40 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
         Expr::Nil => Some(ClvmExpr::nil()),
         Expr::Ident(name) => consts.get(name).cloned(),
         Expr::Cast { expr: inner, .. } => eval_const_expr(inner, consts),
+        Expr::Index { base, index } => {
+            if let (ClvmExpr::Atom(b), ClvmExpr::Atom(ib)) = (
+                eval_const_expr(base, consts)?,
+                eval_const_expr(index, consts)?,
+            ) {
+                let i = decode_clvm_int(&ib);
+                if i >= 0 && (i as usize) < b.len() {
+                    return Some(ClvmExpr::Atom(vec![b[i as usize]]));
+                }
+            }
+            None
+        }
+        Expr::Slice { base, start, end } => {
+            if let ClvmExpr::Atom(b) = eval_const_expr(base, consts)? {
+                let s = match start {
+                    Some(st) => match eval_const_expr(st, consts)? {
+                        ClvmExpr::Atom(sb) => decode_clvm_int(&sb).max(0) as usize,
+                        _ => return None,
+                    },
+                    None => 0,
+                };
+                let e = match end {
+                    Some(en) => match eval_const_expr(en, consts)? {
+                        ClvmExpr::Atom(eb) => decode_clvm_int(&eb).max(0) as usize,
+                        _ => return None,
+                    },
+                    None => b.len(),
+                };
+                if s <= e && e <= b.len() {
+                    return Some(ClvmExpr::Atom(b[s..e].to_vec()));
+                }
+            }
+            None
+        }
         Expr::Unary { op, expr: inner } => {
             let val = eval_const_expr(inner, consts)?;
             match (op, val) {
@@ -258,11 +492,30 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
             }
         }
         Expr::Binary { op, left, right } => {
+            if matches!(op, BinOp::LogAnd) {
+                let l = eval_const_expr(left, consts)?;
+                if l.is_nil() {
+                    return Some(ClvmExpr::nil());
+                }
+                return eval_const_expr(right, consts);
+            }
+            if matches!(op, BinOp::LogOr) {
+                let l = eval_const_expr(left, consts)?;
+                if !l.is_nil() {
+                    return Some(ClvmExpr::int(1));
+                }
+                return eval_const_expr(right, consts);
+            }
             let l = eval_const_expr(left, consts)?;
             let r = eval_const_expr(right, consts)?;
             if let (ClvmExpr::Atom(lb), ClvmExpr::Atom(rb)) = (l, r) {
-                if matches!(op, BinOp::Add) && (lb.len() > 8 || rb.len() > 8) {
-                    // Byte concatenation for compile-time strings/hashes
+                if matches!(op, BinOp::Add)
+                    && (is_const_bytes_expr(left)
+                        || is_const_bytes_expr(right)
+                        || lb.len() > 8
+                        || rb.len() > 8)
+                {
+                    // Byte concatenation for compile-time strings/hashes/byte buffers
                     let mut out = lb;
                     out.extend_from_slice(&rb);
                     return Some(ClvmExpr::Atom(out));
@@ -274,6 +527,10 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
                     BinOp::Sub => ClvmExpr::int(li - ri),
                     BinOp::Mul => ClvmExpr::int(li * ri),
                     BinOp::Div if ri != 0 => ClvmExpr::int(li / ri),
+                    BinOp::Mod if ri != 0 => ClvmExpr::int(li.rem_euclid(ri)),
+                    BinOp::Shl if (0..120).contains(&ri) => ClvmExpr::int(li << ri),
+                    BinOp::Shl if (-120..0).contains(&ri) => ClvmExpr::int(li >> (-ri)),
+                    BinOp::Shr if (0..120).contains(&ri) => ClvmExpr::int(li >> ri),
                     BinOp::BitOr => ClvmExpr::int(li | ri),
                     BinOp::BitAnd => ClvmExpr::int(li & ri),
                     BinOp::BitXor => ClvmExpr::int(li ^ ri),
@@ -444,8 +701,8 @@ fn expr_to_smt(
                 BinOp::Ge => Ok(SmtExpr::Ge(l, r)),
                 BinOp::Lt => Ok(SmtExpr::Lt(l, r)),
                 BinOp::Le => Ok(SmtExpr::Le(l, r)),
-                BinOp::BitAnd => Ok(SmtExpr::And(vec![*l, *r])),
-                BinOp::BitOr => Ok(SmtExpr::Or(vec![*l, *r])),
+                BinOp::BitAnd | BinOp::LogAnd => Ok(SmtExpr::And(vec![*l, *r])),
+                BinOp::BitOr | BinOp::LogOr => Ok(SmtExpr::Or(vec![*l, *r])),
                 _ => Err(format!("unsupported operator {op:?} in Z3 verify block")),
             }
         }
@@ -490,6 +747,7 @@ struct ClvmLowerer<'a> {
     consts: &'a BTreeMap<String, ClvmExpr>,
     structs: &'a BTreeMap<String, StructDecl>,
     fns: &'a BTreeMap<String, FnDecl>,
+    use_q_curry_combinator: bool,
     solver: &'a Z3Solver,
     crash_subsumed_guards: Vec<String>,
     z3_outcomes: &'a mut Vec<VerifyOutcome>,
@@ -514,14 +772,21 @@ impl<'a> ClvmLowerer<'a> {
             PuzzleAbi::ChiaStandard => {
                 let mut spine = 1u128;
                 for p in &puzzle.params {
+                    let p_path = if p.is_rest_spread {
+                        spine
+                    } else {
+                        path_first(spine)
+                    };
                     env.insert(
                         p.name.clone(),
                         VarBinding::Path {
-                            path: path_first(spine),
+                            path: p_path,
                             ty: Some(p.ty.clone()),
                         },
                     );
-                    spine = path_rest(spine);
+                    if !p.is_rest_spread {
+                        spine = path_rest(spine);
+                    }
                 }
             }
             PuzzleAbi::PackedHuffman => {
@@ -560,15 +825,22 @@ impl<'a> ClvmLowerer<'a> {
         let mut spine = 3u128; // `3` = `path_rest(1)` inside `(FUNC . ARGS)`
         let mut param_spine_rests = Vec::new();
         for p in &rec_fn.params {
+            let p_path = if p.is_rest_spread {
+                spine
+            } else {
+                path_first(spine)
+            };
             env.insert(
                 p.name.clone(),
                 VarBinding::Path {
-                    path: path_first(spine),
+                    path: p_path,
                     ty: Some(p.ty.clone()),
                 },
             );
             param_spine_rests.push(spine);
-            spine = path_rest(spine);
+            if !p.is_rest_spread {
+                spine = path_rest(spine);
+            }
         }
 
         let rec_info = RecursiveSelfInfo {
@@ -646,39 +918,34 @@ impl<'a> ClvmLowerer<'a> {
                 }
 
                 // Check if `value` is a Z3 crash-subsumed cast (`unchecked_cast` or safe union narrowing)
-                if let Expr::Cast {
+                let (effective_val_expr, inferred_ty) = if let Expr::Cast {
                     expr: inner,
                     ty: target_ty,
                 } = value
                 {
-                    let val_clvm = self.lower_expr(fn_name, inner, env, rec_self)?;
                     self.try_record_z3_crash_subsumption(fn_name, name, target_ty, rest);
-                    let mut next_env = env.clone();
-                    next_env.insert(
-                        name.clone(),
-                        VarBinding::InlineExpr {
-                            expr: val_clvm,
-                            ty: Some(target_ty.clone()),
-                        },
-                    );
-                    return self.lower_stmts(
-                        fn_name,
-                        rest,
-                        &next_env,
-                        rec_self,
-                        emitted_idempotent,
-                    );
-                }
-
-                let inferred_ty = ty.clone().or_else(|| self.infer_expr_type(value, env));
+                    (inner.as_ref(), Some(target_ty.clone()))
+                } else {
+                    (
+                        value,
+                        ty.clone().or_else(|| self.infer_expr_type(value, env)),
+                    )
+                };
 
                 // Count dynamic references to `name` in `rest`:
                 let uses = count_var_uses_in_stmts(name, rest, 1);
-                let val_clvm = self.lower_expr(fn_name, value, env, rec_self)?;
+                let val_clvm = self.lower_expr(fn_name, effective_val_expr, env, rec_self)?;
 
                 if uses == 0 {
-                    // Dead binding (unless value could trap, evaluate or drop pure)
-                    return self.lower_stmts(fn_name, rest, env, rec_self, emitted_idempotent);
+                    let rest_clvm =
+                        self.lower_stmts(fn_name, rest, env, rec_self, emitted_idempotent)?;
+                    if matches!(val_clvm, ClvmExpr::Atom(_)) {
+                        return Ok(rest_clvm);
+                    }
+                    return Ok(ClvmExpr::call_op(
+                        op::IF,
+                        [ClvmExpr::nil(), val_clvm, rest_clvm],
+                    ));
                 }
                 if uses == 1 || matches!(val_clvm, ClvmExpr::Atom(_)) {
                     // Single-use or 1-atom path alias -> inline directly with ZERO `(a (q . ...) (c ...))` frame overhead!
@@ -758,11 +1025,47 @@ impl<'a> ClvmLowerer<'a> {
                     }
                 }
 
-                let cond_clvm = self.lower_expr(fn_name, cond, env, rec_self)?;
-                let rest_clvm =
-                    self.lower_stmts(fn_name, rest, env, rec_self, emitted_idempotent)?;
+                let mut cur_env = env.clone();
+                let mut fused_conds = vec![self.lower_expr(fn_name, cond, &cur_env, rec_self)?];
+                let (nt, _) = self.narrow_envs_for_cond(cond, &cur_env);
+                cur_env = nt;
+
+                let mut idx = 0usize;
+                while idx < rest.len() {
+                    if let Stmt::Assert { cond: next_c, .. } = &rest[idx] {
+                        // Stop fusing if `next_c` is a Z3-erasable struct guard `x is StructName`
+                        if matches!(
+                            next_c,
+                            Expr::IsType {
+                                expr: te,
+                                ty: tt,
+                            } if matches!(te.as_ref(), Expr::Ident(_)) && !matches!(tt, TypeExpr::Nil)
+                        ) {
+                            break;
+                        }
+                        fused_conds.push(self.lower_expr(fn_name, next_c, &cur_env, rec_self)?);
+                        let (nt_next, _) = self.narrow_envs_for_cond(next_c, &cur_env);
+                        cur_env = nt_next;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                let combined_cond = if fused_conds.len() == 1 {
+                    fused_conds.pop().unwrap()
+                } else {
+                    ClvmExpr::call_op(op::ALL, fused_conds)
+                };
+                let rest_clvm = self.lower_stmts(
+                    fn_name,
+                    &rest[idx..],
+                    &cur_env,
+                    rec_self,
+                    emitted_idempotent,
+                )?;
                 Ok(make_lazy_if(
-                    cond_clvm,
+                    combined_cond,
                     rest_clvm,
                     ClvmExpr::call_op(op::RAISE, []),
                 ))
@@ -898,8 +1201,13 @@ impl<'a> ClvmLowerer<'a> {
                             }
                         }
                     }
-                    let _ = self.lower_expr(fn_name, expr, env, rec_self)?;
-                    self.lower_stmts(fn_name, rest, env, rec_self, emitted_idempotent)
+                    let val_clvm = self.lower_expr(fn_name, expr, env, rec_self)?;
+                    let rest_clvm =
+                        self.lower_stmts(fn_name, rest, env, rec_self, emitted_idempotent)?;
+                    Ok(ClvmExpr::call_op(
+                        op::IF,
+                        [ClvmExpr::nil(), val_clvm, rest_clvm],
+                    ))
                 }
             }
         }
@@ -1142,7 +1450,49 @@ impl<'a> ClvmLowerer<'a> {
                         cid,
                     ]));
                 }
-                "AssertSecondsAbsolute"
+                "AssertEphemeral" => {
+                    return Ok(build_clvm_runtime_list(vec![ClvmExpr::quote(
+                        ClvmExpr::int(76),
+                    )]));
+                }
+                "Remark" => {
+                    let rest_v = self.lower_expr(
+                        fn_name,
+                        fmap.get("rest").ok_or("Remark missing rest")?,
+                        env,
+                        rec_self,
+                    )?;
+                    return Ok(ClvmExpr::call_op(
+                        op::CONS,
+                        [ClvmExpr::quote(ClvmExpr::int(1)), rest_v],
+                    ));
+                }
+                "RunTailCondition" => {
+                    let rev = self.lower_expr(
+                        fn_name,
+                        fmap.get("tail_reveal")
+                            .ok_or("RunTailCondition missing tail_reveal")?,
+                        env,
+                        rec_self,
+                    )?;
+                    let sol = self.lower_expr(
+                        fn_name,
+                        fmap.get("tail_solution")
+                            .ok_or("RunTailCondition missing tail_solution")?,
+                        env,
+                        rec_self,
+                    )?;
+                    return Ok(build_clvm_runtime_list(vec![
+                        ClvmExpr::quote(ClvmExpr::int(51)),
+                        ClvmExpr::nil(),
+                        ClvmExpr::quote(ClvmExpr::int(-113)),
+                        rev,
+                        sol,
+                    ]));
+                }
+                "AssertMyBirthSeconds"
+                | "AssertMyBirthHeight"
+                | "AssertSecondsAbsolute"
                 | "AssertSecondsRelative"
                 | "AssertHeightAbsolute"
                 | "AssertHeightRelative"
@@ -1151,6 +1501,8 @@ impl<'a> ClvmLowerer<'a> {
                 | "AssertBeforeHeightRelative"
                 | "AssertBeforeHeightAbsolute" => {
                     let code = match name.as_str() {
+                        "AssertMyBirthSeconds" => 74,
+                        "AssertMyBirthHeight" => 75,
                         "AssertSecondsRelative" => 80,
                         "AssertSecondsAbsolute" => 81,
                         "AssertHeightRelative" => 82,
@@ -1304,9 +1656,17 @@ impl<'a> ClvmLowerer<'a> {
                 let struct_name = extract_struct_name(base_ty.as_ref()).ok_or_else(|| {
                     format!("cannot resolve struct type for field '.{field}' in fn '{fn_name}'")
                 })?;
-                let sdecl = self.structs.get(&struct_name).ok_or_else(|| {
-                    format!("unknown struct '{struct_name}' when accessing '.{field}'")
-                })?;
+                let builtin_sdecl;
+                let sdecl = if let Some(sd) = self.structs.get(&struct_name) {
+                    sd
+                } else if let Some(bsd) = builtin_condition_struct(&struct_name) {
+                    builtin_sdecl = bsd;
+                    &builtin_sdecl
+                } else {
+                    return Err(format!(
+                        "unknown struct '{struct_name}' when accessing '.{field}'"
+                    ));
+                };
 
                 let mut cur = self.lower_expr(fn_name, base, env, rec_self)?;
                 for sf in &sdecl.fields {
@@ -1332,25 +1692,66 @@ impl<'a> ClvmLowerer<'a> {
                 ))
             }
 
-            Expr::IsType { expr: inner, ty } => {
-                let v = self.lower_expr(fn_name, inner, env, rec_self)?;
-                match ty {
-                    // In CLVM, `(not x)` returns `1` iff `x` is `()` (`nil`), and costs 1 arg vs `(= x ())`!
-                    TypeExpr::Nil => Ok(ClvmExpr::call_op(op::NOT, [v])),
-                    _ => Ok(ClvmExpr::call_op(op::LISTP, [v])),
+            Expr::Index { base, index } => {
+                let b = self.lower_expr(fn_name, base, env, rec_self)?;
+                if let Some(ClvmExpr::Atom(ib)) = eval_const_expr(index, self.consts) {
+                    let k = decode_clvm_int(&ib);
+                    return Ok(ClvmExpr::call_op(
+                        op::SUBSTR,
+                        [
+                            b,
+                            ClvmExpr::quote(ClvmExpr::int(k)),
+                            ClvmExpr::quote(ClvmExpr::int(k + 1)),
+                        ],
+                    ));
+                }
+                let idx_c = self.lower_expr(fn_name, index, env, rec_self)?;
+                let end_c =
+                    ClvmExpr::call_op(op::ADD, [idx_c.clone(), ClvmExpr::quote(ClvmExpr::int(1))]);
+                Ok(ClvmExpr::call_op(op::SUBSTR, [b, idx_c, end_c]))
+            }
+
+            Expr::Slice { base, start, end } => {
+                let b = self.lower_expr(fn_name, base, env, rec_self)?;
+                let s = match start {
+                    Some(st) => self.lower_expr(fn_name, st, env, rec_self)?,
+                    None => ClvmExpr::nil(),
+                };
+                match end {
+                    Some(en) => {
+                        let e = self.lower_expr(fn_name, en, env, rec_self)?;
+                        Ok(ClvmExpr::call_op(op::SUBSTR, [b, s, e]))
+                    }
+                    None => Ok(ClvmExpr::call_op(op::SUBSTR, [b, s])),
                 }
             }
 
+            Expr::IsType { expr: inner, ty } => {
+                let v = self.lower_expr(fn_name, inner, env, rec_self)?;
+                Ok(self.lower_is_type_check(&v, ty))
+            }
+
             Expr::Unary { op, expr: inner } => {
-                // Peephole: `!(x is nil)` ==> `x` in boolean condition contexts, or `(not (not x))` / `(l x)`
+                // Peepholes on negated type tests:
+                // `!(x is nil)` ==> `x` (truthy check)
+                // `!(x is Bytes)` ==> `(l x)` (pair check)
+                // `!(x is (Any, Any))` ==> `(not (l x))` (atom check)
                 if matches!(op, UnaryOp::Not) {
                     if let Expr::IsType {
                         expr: x,
-                        ty: TypeExpr::Nil,
+                        ty: tested_ty,
                     } = inner.as_ref()
                     {
-                        // Non-nil check: for a list/pair or general atom, `(i x ...)` directly tests truthiness (`!= ()`)!
-                        return self.lower_expr(fn_name, x, env, rec_self);
+                        match tested_ty {
+                            TypeExpr::Nil | TypeExpr::Unit => {
+                                return self.lower_expr(fn_name, x, env, rec_self);
+                            }
+                            TypeExpr::Named(n) if n == "Bytes" || n == "String" => {
+                                let v = self.lower_expr(fn_name, x, env, rec_self)?;
+                                return Ok(ClvmExpr::call_op(op::LISTP, [v]));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 let v = self.lower_expr(fn_name, inner, env, rec_self)?;
@@ -1361,32 +1762,85 @@ impl<'a> ClvmLowerer<'a> {
             }
 
             Expr::Binary { op, left, right } => {
+                // Lazy short-circuit boolean operators (`&&` and `||`) MUST NOT eagerly evaluate `right`!
+                if matches!(op, BinOp::LogAnd) {
+                    let l = self.lower_expr(fn_name, left, env, rec_self)?;
+                    let (t_env, _) = self.narrow_envs_for_cond(left, env);
+                    let r = self.lower_expr(fn_name, right, &t_env, rec_self)?;
+                    return Ok(make_lazy_if(l, r, ClvmExpr::nil()));
+                }
+                if matches!(op, BinOp::LogOr) {
+                    let l = self.lower_expr(fn_name, left, env, rec_self)?;
+                    let (_, e_env) = self.narrow_envs_for_cond(left, env);
+                    let r = self.lower_expr(fn_name, right, &e_env, rec_self)?;
+                    return Ok(make_lazy_if(l, ClvmExpr::quote(ClvmExpr::int(1)), r));
+                }
+
+                let lhs_ty = self.infer_expr_type(left, env);
+                let rhs_ty = self.infer_expr_type(right, env);
                 let l = self.lower_expr(fn_name, left, env, rec_self)?;
                 let r = self.lower_expr(fn_name, right, env, rec_self)?;
+                let is_bytes_ty = |t: &Option<TypeExpr>| {
+                    matches!(
+                        t,
+                        Some(TypeExpr::Named(ref n))
+                            if n == "Bytes" || n == "Bytes32" || n == "PublicKey" || n == "String"
+                    )
+                };
+                let is_int_ty =
+                    |t: &Option<TypeExpr>| matches!(t, Some(TypeExpr::Named(ref n)) if n == "Int");
+
                 match op {
                     BinOp::Add => {
-                        let is_bytes = matches!(
-                            self.infer_expr_type(left, env),
-                            Some(TypeExpr::Named(ref n)) if n == "Bytes" || n == "Bytes32"
-                        ) || matches!(
-                            self.infer_expr_type(right, env),
-                            Some(TypeExpr::Named(ref n)) if n == "Bytes" || n == "Bytes32"
-                        );
-                        Ok(ClvmExpr::call_op(
-                            if is_bytes { op::CONCAT } else { op::ADD },
-                            [l, r],
-                        ))
+                        let is_bytes = is_bytes_ty(&lhs_ty) || is_bytes_ty(&rhs_ty);
+                        if is_bytes {
+                            Ok(ClvmExpr::call_op(op::CONCAT, [l, r]))
+                        } else if l.is_nil() {
+                            Ok(ClvmExpr::call_op(op::ADD, [r]))
+                        } else if r.is_nil() {
+                            Ok(ClvmExpr::call_op(op::ADD, [l]))
+                        } else {
+                            Ok(ClvmExpr::call_op(op::ADD, [l, r]))
+                        }
                     }
                     BinOp::Sub => Ok(ClvmExpr::call_op(op::SUB, [l, r])),
                     BinOp::Mul => Ok(ClvmExpr::call_op(op::MUL, [l, r])),
                     BinOp::Div => Ok(ClvmExpr::call_op(op::DIV, [l, r])),
+                    BinOp::Mod => Ok(ClvmExpr::call_op(
+                        op::REST,
+                        [ClvmExpr::call_op(op::DIVMOD, [l, r])],
+                    )),
+                    BinOp::Shl => Ok(ClvmExpr::call_op(op::ASH, [l, r])),
+                    BinOp::Shr => {
+                        if let Some(ClvmExpr::Atom(rb)) = eval_const_expr(right, self.consts) {
+                            let shift = -decode_clvm_int(&rb);
+                            Ok(ClvmExpr::call_op(
+                                op::ASH,
+                                [l, ClvmExpr::quote(ClvmExpr::int(shift))],
+                            ))
+                        } else {
+                            Ok(ClvmExpr::call_op(
+                                op::ASH,
+                                [l, ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), r])],
+                            ))
+                        }
+                    }
+                    BinOp::UShr => {
+                        if let Some(ClvmExpr::Atom(rb)) = eval_const_expr(right, self.consts) {
+                            let shift = -decode_clvm_int(&rb);
+                            Ok(ClvmExpr::call_op(
+                                op::LSH,
+                                [l, ClvmExpr::quote(ClvmExpr::int(shift))],
+                            ))
+                        } else {
+                            Ok(ClvmExpr::call_op(
+                                op::LSH,
+                                [l, ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), r])],
+                            ))
+                        }
+                    }
                     BinOp::Eq => {
-                        // On canonical `Int` arithmetic values, `x == 0` is `(not x)` (saving `=` + `()` = 2 bytes + 22 cycles,
-                        // and completely vanishing inside `(i (not x) T E) ==> (i x E T)`!)
-                        let lhs_int = matches!(
-                            self.infer_expr_type(left, env),
-                            Some(TypeExpr::Named(ref n)) if n == "Int"
-                        );
+                        let lhs_int = is_int_ty(&lhs_ty);
                         if lhs_int && r.is_nil() {
                             Ok(ClvmExpr::call_op(op::NOT, [l]))
                         } else {
@@ -1394,10 +1848,7 @@ impl<'a> ClvmLowerer<'a> {
                         }
                     }
                     BinOp::Ne => {
-                        let lhs_int = matches!(
-                            self.infer_expr_type(left, env),
-                            Some(TypeExpr::Named(ref n)) if n == "Int"
-                        );
+                        let lhs_int = is_int_ty(&lhs_ty);
                         if lhs_int && r.is_nil() {
                             Ok(ClvmExpr::call_op(
                                 op::NOT,
@@ -1410,19 +1861,43 @@ impl<'a> ClvmLowerer<'a> {
                             ))
                         }
                     }
-                    BinOp::Gt => Ok(ClvmExpr::call_op(op::GT, [l, r])),
-                    BinOp::Lt => Ok(ClvmExpr::call_op(op::GT, [r, l])),
-                    BinOp::Ge => Ok(ClvmExpr::call_op(
-                        op::NOT,
-                        [ClvmExpr::call_op(op::GT, [r, l])],
-                    )),
-                    BinOp::Le => Ok(ClvmExpr::call_op(
-                        op::NOT,
-                        [ClvmExpr::call_op(op::GT, [l, r])],
-                    )),
-                    BinOp::BitAnd => Ok(ClvmExpr::call_op(op::ALL, [l, r])),
-                    BinOp::BitOr => Ok(ClvmExpr::call_op(op::ANY, [l, r])),
+                    BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le => {
+                        let gt_op = if is_bytes_ty(&lhs_ty) || is_bytes_ty(&rhs_ty) {
+                            op::GT_BYTES
+                        } else {
+                            op::GT
+                        };
+                        match op {
+                            BinOp::Gt => Ok(ClvmExpr::call_op(gt_op, [l, r])),
+                            BinOp::Lt => Ok(ClvmExpr::call_op(gt_op, [r, l])),
+                            BinOp::Ge => Ok(ClvmExpr::call_op(
+                                op::NOT,
+                                [ClvmExpr::call_op(gt_op, [r, l])],
+                            )),
+                            _ => Ok(ClvmExpr::call_op(
+                                op::NOT,
+                                [ClvmExpr::call_op(gt_op, [l, r])],
+                            )),
+                        }
+                    }
+                    BinOp::BitAnd => {
+                        let bit_op = if is_int_ty(&lhs_ty) || is_int_ty(&rhs_ty) {
+                            op::LOGAND
+                        } else {
+                            op::ALL
+                        };
+                        Ok(ClvmExpr::call_op(bit_op, [l, r]))
+                    }
+                    BinOp::BitOr => {
+                        let bit_op = if is_int_ty(&lhs_ty) || is_int_ty(&rhs_ty) {
+                            op::LOGIOR
+                        } else {
+                            op::ANY
+                        };
+                        Ok(ClvmExpr::call_op(bit_op, [l, r]))
+                    }
                     BinOp::BitXor => Ok(ClvmExpr::call_op(op::LOGXOR, [l, r])),
+                    BinOp::LogAnd | BinOp::LogOr => unreachable!(),
                 }
             }
 
@@ -1454,10 +1929,7 @@ impl<'a> ClvmLowerer<'a> {
                             if acc.is_nil() {
                                 acc = spread_v;
                             } else {
-                                return Err(
-                                    "list spread `...tail` must be in tail position for zero-copy O(1) CLVM consing"
-                                        .into(),
-                                );
+                                acc = emit_clvm_list_append(spread_v, acc);
                             }
                         }
                     }
@@ -1519,6 +1991,57 @@ impl<'a> ClvmLowerer<'a> {
                 env,
                 rec_self,
             ),
+
+            Expr::ForMap {
+                item_var,
+                list_expr,
+                filter_cond,
+                body_stmts,
+                result_expr,
+            } => self.lower_for_map(
+                fn_name,
+                item_var,
+                list_expr,
+                filter_cond.as_deref(),
+                body_stmts,
+                result_expr,
+                env,
+                rec_self,
+            ),
+
+            Expr::Invoke { callee, args } => {
+                // If `callee` is a known module function called with trailing `...spread`, e.g. `main(a, b, ...sol)`:
+                if let Expr::Ident(cname) = callee.as_ref() {
+                    if self.fns.contains_key(cname) && !env.contains_key(cname) {
+                        let plain_args: Vec<Expr> = args
+                            .iter()
+                            .map(|item| match item {
+                                ListItem::Elem(e) | ListItem::Spread(e) => e.clone(),
+                            })
+                            .collect();
+                        return self.lower_call(fn_name, cname, &plain_args, env, rec_self);
+                    }
+                }
+                let prog = self.lower_expr(fn_name, callee, env, rec_self)?;
+                let mut arg_env = ClvmExpr::nil();
+                for item in args.iter().rev() {
+                    match item {
+                        ListItem::Elem(e) => {
+                            let v = self.lower_expr(fn_name, e, env, rec_self)?;
+                            arg_env = ClvmExpr::call_op(op::CONS, [v, arg_env]);
+                        }
+                        ListItem::Spread(e) => {
+                            let sv = self.lower_expr(fn_name, e, env, rec_self)?;
+                            if arg_env.is_nil() {
+                                arg_env = sv;
+                            } else {
+                                arg_env = emit_clvm_list_append(sv, arg_env);
+                            }
+                        }
+                    }
+                }
+                Ok(ClvmExpr::call_op(op::APPLY, [prog, arg_env]))
+            }
 
             Expr::Call { callee, args } => self.lower_call(fn_name, callee, args, env, rec_self),
         }
@@ -1653,6 +2176,17 @@ impl<'a> ClvmLowerer<'a> {
             _ => {}
         }
 
+        // 2b. First-class CLVM closure variable bound in `env`!
+        if !self.fns.contains_key(callee) && env.contains_key(callee) {
+            let prog = self.lower_expr(fn_name, &Expr::Ident(callee.to_string()), env, rec_self)?;
+            let mut arg_env = ClvmExpr::nil();
+            for a in args.iter().rev() {
+                let v = self.lower_expr(fn_name, a, env, rec_self)?;
+                arg_env = ClvmExpr::call_op(op::CONS, [v, arg_env]);
+            }
+            return Ok(ClvmExpr::call_op(op::APPLY, [prog, arg_env]));
+        }
+
         // 3. Call to another function in the module
         let target = self
             .fns
@@ -1678,12 +2212,8 @@ impl<'a> ClvmLowerer<'a> {
             .values()
             .map(|f| count_fn_calls_in_stmts(&target.name, &f.body))
             .sum();
-        let can_direct_inline = target.is_inline
-            || (total_calls_in_module <= 1
-                && target.params.iter().zip(arg_exprs.iter()).all(|(p, ae)| {
-                    matches!(ae, ClvmExpr::Atom(_))
-                        || count_var_uses_in_stmts(&p.name, &target.body, 1) <= 1
-                }));
+        let can_direct_inline = (target.is_inline || total_calls_in_module <= 1)
+            && arg_exprs.iter().all(is_atom_or_quoted_const);
 
         if can_direct_inline {
             let mut sub_env = BTreeMap::new();
@@ -1699,9 +2229,9 @@ impl<'a> ClvmLowerer<'a> {
             return self.lower_fn_body(&target.name, &target.body, &sub_env, None);
         }
 
-        // Single-call helper with multi-use complex arguments: bind via open `(c ARG 1)` let-frames
-        // so all internal 32-byte constants & combinators stay visible to the root Kraft-6 Constant Pool!
-        if total_calls_in_module <= 1 {
+        // Single-call or `inline fn` helper with complex arguments: bind via open `(c ARG 1)` let-frames
+        // (or zero-overhead direct substitution when straight-line single-use!)
+        if target.is_inline || total_calls_in_module <= 1 {
             let mut open_stmts = Vec::new();
             for (idx, (p, _)) in target.params.iter().zip(args.iter()).enumerate() {
                 open_stmts.push(Stmt::Let {
@@ -1772,12 +2302,15 @@ impl<'a> ClvmLowerer<'a> {
         let mut cur_env = caller_env.clone();
         let mut cur_rec = rec_self.cloned();
         let mut wrappers: Vec<ClvmExpr> = Vec::new();
+        let mut unused_effects: Vec<ClvmExpr> = Vec::new();
         let mut callee_bindings: Vec<(String, VarBinding)> = Vec::new();
+
+        let body_has_branch = stmts_contain_branch(&target.body);
 
         for (p, a_expr) in target.params.iter().zip(args.iter()) {
             let val = self.lower_expr(caller_name, a_expr, &cur_env, cur_rec.as_ref())?;
             let uses = count_var_uses_in_stmts(&p.name, &target.body, 1);
-            if uses <= 1 || matches!(val, ClvmExpr::Atom(_)) {
+            if is_atom_or_quoted_const(&val) || (uses == 1 && !body_has_branch) {
                 callee_bindings.push((
                     p.name.clone(),
                     VarBinding::InlineExpr {
@@ -1785,10 +2318,16 @@ impl<'a> ClvmLowerer<'a> {
                         ty: Some(p.ty.clone()),
                     },
                 ));
+            } else if uses == 0 {
+                // Evaluate strict call argument for any trap/assertion effect before running body
+                unused_effects.push(val);
             } else {
-                // Push open `(c val 1)` frame: shifts all existing `cur_env` and earlier `callee_bindings` into `3`!
+                // Push open `(c val 1)` frame so strict call-by-value argument executes eagerly once at entry!
                 cur_env = shift_env_into_rest(&cur_env);
                 cur_rec = cur_rec.map(|r| r.shift_into_rest());
+                for eff in &mut unused_effects {
+                    *eff = rebase_expr_paths(eff, 3);
+                }
                 for (_, b) in &mut callee_bindings {
                     *b = match b {
                         VarBinding::Path { path, ty } => VarBinding::Path {
@@ -1817,6 +2356,9 @@ impl<'a> ClvmLowerer<'a> {
             target_env.insert(name, b);
         }
         let mut inner = self.lower_fn_body(&target.name, &target.body, &target_env, None)?;
+        for eff in unused_effects.into_iter().rev() {
+            inner = ClvmExpr::call_op(op::IF, [ClvmExpr::nil(), eff, inner]);
+        }
         for val in wrappers.into_iter().rev() {
             inner = ClvmExpr::call_op(
                 op::APPLY,
@@ -1867,7 +2409,7 @@ impl<'a> ClvmLowerer<'a> {
             }
         };
 
-        if items.len() >= 2 {
+        if !items.is_empty() && self.use_q_curry_combinator {
             // Build runtime list of hashes `(c h0 (c h1 ...))` and invoke canonical `Q_CURRY` combinator
             // `(a (q . Q_CURRY) (c mod_h runtime_list))`!
             // Inside `Q_CURRY`: `H1`, `H2`, `H4`, `HNIL` each appear ONCE (`8=H1, 20=H4, 28=HNIL, 6=FOLD_BODY`),
@@ -2262,6 +2804,140 @@ impl<'a> ClvmLowerer<'a> {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lower_for_map(
+        &mut self,
+        fn_name: &str,
+        item_var: &str,
+        list_expr: &Expr,
+        filter_cond: Option<&Expr>,
+        body_stmts: &[Stmt],
+        result_expr: &Expr,
+        env: &BTreeMap<String, VarBinding>,
+        rec_self: Option<&RecursiveSelfInfo>,
+    ) -> Result<ClvmExpr, String> {
+        // Environment inside map/filter loop: `(LOOP . (LIST . OUTER_ENV))`
+        // - `2` = `LOOP`
+        // - `3` = `(LIST . OUTER_ENV)` -> `5` = `LIST`, `7` = `OUTER_ENV`
+        // - `item_var` = `(f LIST)` = `path_first(5)` = `9`, `LIST.rest` = `path_rest(5)` = `13`!
+        let mut loop_env = shift_env_to_base(env, 7);
+        let item_ty = match self.infer_expr_type(list_expr, env) {
+            Some(TypeExpr::List(inner)) => Some(*inner),
+            _ => None,
+        };
+        loop_env.insert(
+            item_var.to_string(),
+            VarBinding::Path {
+                path: path_first(5),
+                ty: item_ty,
+            },
+        );
+
+        let mut step_stmts = body_stmts.to_vec();
+        step_stmts.push(Stmt::Return {
+            value: Some(result_expr.clone()),
+            span: Span::default(),
+        });
+        let elem_clvm = self.lower_fn_body(fn_name, &step_stmts, &loop_env, None)?;
+
+        let rec_tail = ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::path(2),
+                ClvmExpr::call_op(
+                    op::CONS,
+                    [
+                        ClvmExpr::path(2),
+                        ClvmExpr::call_op(
+                            op::CONS,
+                            [ClvmExpr::path(path_rest(5)), ClvmExpr::path(7)],
+                        ),
+                    ],
+                ),
+            ],
+        );
+        let cons_step = ClvmExpr::call_op(op::CONS, [elem_clvm, rec_tail.clone()]);
+        let step_body = if let Some(fc) = filter_cond {
+            let fc_clvm = self.lower_expr(fn_name, fc, &loop_env, None)?;
+            make_lazy_if(fc_clvm, cons_step, rec_tail)
+        } else {
+            cons_step
+        };
+        let loop_body = make_lazy_if(ClvmExpr::path(5), step_body, ClvmExpr::nil());
+
+        let init_list = self.lower_expr(fn_name, list_expr, env, rec_self)?;
+        let tramp = ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(2), ClvmExpr::path(1)]);
+        Ok(ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::quote(tramp),
+                ClvmExpr::call_op(
+                    op::CONS,
+                    [
+                        ClvmExpr::quote(loop_body),
+                        ClvmExpr::call_op(op::CONS, [init_list, ClvmExpr::path(1)]),
+                    ],
+                ),
+            ],
+        ))
+    }
+
+    fn lower_is_type_check(&self, v: &ClvmExpr, ty: &TypeExpr) -> ClvmExpr {
+        match ty {
+            TypeExpr::Nil | TypeExpr::Unit => ClvmExpr::call_op(op::NOT, [v.clone()]),
+            TypeExpr::Named(n) if n == "Any" => ClvmExpr::quote(ClvmExpr::int(1)),
+            TypeExpr::Named(n) if n == "Bytes" || n == "String" => {
+                ClvmExpr::call_op(op::NOT, [ClvmExpr::call_op(op::LISTP, [v.clone()])])
+            }
+            TypeExpr::Named(n) if n == "Bytes32" => make_lazy_if(
+                ClvmExpr::call_op(op::LISTP, [v.clone()]),
+                ClvmExpr::nil(),
+                ClvmExpr::call_op(
+                    op::EQ,
+                    [
+                        ClvmExpr::call_op(op::STRLEN, [v.clone()]),
+                        ClvmExpr::quote(ClvmExpr::int(32)),
+                    ],
+                ),
+            ),
+            TypeExpr::Named(n) if n == "PublicKey" => make_lazy_if(
+                ClvmExpr::call_op(op::LISTP, [v.clone()]),
+                ClvmExpr::nil(),
+                ClvmExpr::call_op(
+                    op::EQ,
+                    [
+                        ClvmExpr::call_op(op::STRLEN, [v.clone()]),
+                        ClvmExpr::quote(ClvmExpr::int(48)),
+                    ],
+                ),
+            ),
+            TypeExpr::Tuple(elems) if elems.len() == 2 => {
+                let both_any = matches!(&elems[0], TypeExpr::Named(n) if n == "Any")
+                    && matches!(&elems[1], TypeExpr::Named(n) if n == "Any");
+                if both_any {
+                    return ClvmExpr::call_op(op::LISTP, [v.clone()]);
+                }
+                let f_v = self.project_first(v);
+                let r_v = self.project_rest(v);
+                let c0 = self.lower_is_type_check(&f_v, &elems[0]);
+                let c1 = self.lower_is_type_check(&r_v, &elems[1]);
+                let both_inner = if matches!(&elems[0], TypeExpr::Named(n) if n == "Any") {
+                    c1
+                } else if matches!(&elems[1], TypeExpr::Named(n) if n == "Any") {
+                    c0
+                } else {
+                    make_lazy_if(c0, c1, ClvmExpr::nil())
+                };
+                make_lazy_if(
+                    ClvmExpr::call_op(op::LISTP, [v.clone()]),
+                    both_inner,
+                    ClvmExpr::nil(),
+                )
+            }
+            _ => ClvmExpr::call_op(op::LISTP, [v.clone()]),
+        }
+    }
+
     // ========================================================================
     // Z3 Crash-Subsumption Prover Hook (`D4` — Zero-Byte Safe Narrowing!)
     // ========================================================================
@@ -2336,30 +3012,140 @@ impl<'a> ClvmLowerer<'a> {
             Expr::Bytes(_) | Expr::Str(_) => Some(TypeExpr::Named("Bytes".into())),
             Expr::Bool(_) => Some(TypeExpr::Named("Bool".into())),
             Expr::Nil => Some(TypeExpr::Nil),
-            Expr::Ident(name) => env.get(name).and_then(|b| match b {
-                VarBinding::Path { ty, .. } | VarBinding::InlineExpr { ty, .. } => ty.clone(),
-            }),
+            Expr::Ident(name) => {
+                if let Some(b) = env.get(name) {
+                    return match b {
+                        VarBinding::Path { ty, .. } | VarBinding::InlineExpr { ty, .. } => {
+                            ty.clone()
+                        }
+                    };
+                }
+                if let Some(ClvmExpr::Atom(bytes)) = self.consts.get(name) {
+                    if bytes.len() == 32 {
+                        return Some(TypeExpr::Named("Bytes32".into()));
+                    } else if bytes.len() > 8 {
+                        return Some(TypeExpr::Named("Bytes".into()));
+                    } else {
+                        return Some(TypeExpr::Named("Int".into()));
+                    }
+                }
+                None
+            }
+            Expr::Index { .. } | Expr::Slice { .. } => Some(TypeExpr::Named("Bytes".into())),
+            Expr::IsType { .. } => Some(TypeExpr::Named("Bool".into())),
+            Expr::Tuple(elems) => {
+                let mut ts = Vec::with_capacity(elems.len());
+                for e in elems {
+                    ts.push(
+                        self.infer_expr_type(e, env)
+                            .unwrap_or_else(|| TypeExpr::Named("Any".into())),
+                    );
+                }
+                Some(TypeExpr::Tuple(ts))
+            }
+            Expr::Unary { op, .. } => match op {
+                UnaryOp::Neg => Some(TypeExpr::Named("Int".into())),
+                UnaryOp::Not => Some(TypeExpr::Named("Bool".into())),
+            },
+            Expr::Binary { op, left, right } => {
+                let lt = self.infer_expr_type(left, env);
+                let rt = self.infer_expr_type(right, env);
+                let is_b = |t: &Option<TypeExpr>| {
+                    matches!(
+                        t,
+                        Some(TypeExpr::Named(ref n))
+                            if n == "Bytes" || n == "Bytes32" || n == "PublicKey" || n == "String"
+                    )
+                };
+                let is_i =
+                    |t: &Option<TypeExpr>| matches!(t, Some(TypeExpr::Named(ref n)) if n == "Int");
+                match op {
+                    BinOp::Add => {
+                        if is_b(&lt) || is_b(&rt) {
+                            Some(TypeExpr::Named("Bytes".into()))
+                        } else {
+                            Some(TypeExpr::Named("Int".into()))
+                        }
+                    }
+                    BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::UShr
+                    | BinOp::BitXor => Some(TypeExpr::Named("Int".into())),
+                    BinOp::BitAnd | BinOp::BitOr => {
+                        if is_i(&lt) || is_i(&rt) {
+                            Some(TypeExpr::Named("Int".into()))
+                        } else {
+                            Some(TypeExpr::Named("Bool".into()))
+                        }
+                    }
+                    BinOp::LogAnd
+                    | BinOp::LogOr
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::Lt
+                    | BinOp::Le => Some(TypeExpr::Named("Bool".into())),
+                }
+            }
             Expr::Cast { ty, .. } => Some(ty.clone()),
             Expr::StructInit { name, .. } => Some(TypeExpr::Named(name.clone())),
+            Expr::Invoke { callee, .. } => match self.infer_expr_type(callee, env) {
+                Some(TypeExpr::Fn { ret, .. }) => Some(*ret),
+                _ => None,
+            },
             Expr::Call { callee, .. } => match callee.as_str() {
                 "sha256" | "tree_hash" | "tree_hash_atom" | "tree_hash_pair"
                 | "curry_tree_hash" | "coinid" => Some(TypeExpr::Named("Bytes32".into())),
                 _ => self.fns.get(callee).and_then(|f| f.ret_ty.clone()),
             },
+            Expr::IfExpr {
+                then_expr,
+                else_expr,
+                ..
+            } => self
+                .infer_expr_type(then_expr, env)
+                .or_else(|| self.infer_expr_type(else_expr, env)),
+            Expr::ForFold { init_expr, .. } => self.infer_expr_type(init_expr, env),
+            Expr::ForMap { result_expr, .. } => {
+                let elem_t = self
+                    .infer_expr_type(result_expr, env)
+                    .unwrap_or_else(|| TypeExpr::Named("Any".into()));
+                Some(TypeExpr::List(Box::new(elem_t)))
+            }
             Expr::Field { base, field } => {
+                if field == "length" {
+                    return Some(TypeExpr::Named("Int".into()));
+                }
                 let bty = self.infer_expr_type(base, env)?;
                 if field == "first" {
-                    if let TypeExpr::List(inner) = bty {
-                        return Some(*inner);
+                    match bty {
+                        TypeExpr::List(inner) => return Some(*inner),
+                        TypeExpr::Tuple(ts) if !ts.is_empty() => return Some(ts[0].clone()),
+                        _ => {}
                     }
                 }
                 if field == "rest" {
-                    if let TypeExpr::List(_) = bty {
-                        return Some(bty);
+                    match bty {
+                        TypeExpr::List(_) => return Some(bty),
+                        TypeExpr::Tuple(ts) if ts.len() == 2 => return Some(ts[1].clone()),
+                        _ => {}
                     }
                 }
                 let sname = extract_struct_name(Some(&bty))?;
-                let sdecl = self.structs.get(&sname)?;
+                let builtin_sd;
+                let sdecl = if let Some(sd) = self.structs.get(&sname) {
+                    sd
+                } else if let Some(bsd) = builtin_condition_struct(&sname) {
+                    builtin_sd = bsd;
+                    &builtin_sd
+                } else {
+                    return None;
+                };
                 sdecl
                     .fields
                     .iter()
@@ -2377,6 +3163,15 @@ impl<'a> ClvmLowerer<'a> {
     ) -> (BTreeMap<String, VarBinding>, BTreeMap<String, VarBinding>) {
         let mut t_env = env.clone();
         let mut e_env = env.clone();
+
+        if let Expr::Unary {
+            op: UnaryOp::Not,
+            expr: neg_inner,
+        } = cond
+        {
+            let (sub_t, sub_e) = self.narrow_envs_for_cond(neg_inner, env);
+            return (sub_e, sub_t);
+        }
 
         if let Expr::IsType {
             expr: inner,
@@ -2483,6 +3278,29 @@ fn expr_preserves_param(fn_name: &str, param_idx: usize, param_name: &str, expr:
                     .iter()
                     .all(|a| expr_preserves_param(fn_name, param_idx, param_name, a))
         }
+        Expr::Invoke { callee, args } => {
+            expr_preserves_param(fn_name, param_idx, param_name, callee)
+                && args.iter().all(|i| match i {
+                    ListItem::Elem(e) | ListItem::Spread(e) => {
+                        expr_preserves_param(fn_name, param_idx, param_name, e)
+                    }
+                })
+        }
+        Expr::Index { base, index } => {
+            expr_preserves_param(fn_name, param_idx, param_name, base)
+                && expr_preserves_param(fn_name, param_idx, param_name, index)
+        }
+        Expr::Slice { base, start, end } => {
+            expr_preserves_param(fn_name, param_idx, param_name, base)
+                && start
+                    .as_deref()
+                    .map(|s| expr_preserves_param(fn_name, param_idx, param_name, s))
+                    .unwrap_or(true)
+                && end
+                    .as_deref()
+                    .map(|e| expr_preserves_param(fn_name, param_idx, param_name, e))
+                    .unwrap_or(true)
+        }
         Expr::Unary { expr: i, .. }
         | Expr::Field { base: i, .. }
         | Expr::IsType { expr: i, .. }
@@ -2526,7 +3344,69 @@ fn rebase_path(mut p: u128, new_root: u128) -> u128 {
     cur
 }
 
+fn is_atom_or_quoted_const(expr: &ClvmExpr) -> bool {
+    match expr {
+        ClvmExpr::Atom(_) => true,
+        ClvmExpr::Pair(h, _) => matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]),
+    }
+}
+
 fn rebase_expr_paths(expr: &ClvmExpr, new_root: u128) -> ClvmExpr {
+    // Preserve canonical lazy `if` `(a (i COND QT QE) 1)` by rebasing inside `QT` and `QE` while keeping `1`!
+    if let ClvmExpr::Pair(h, args) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let ClvmExpr::Pair(prog, tail1) = args.as_ref() {
+                if let ClvmExpr::Pair(env_one, end_nil) = tail1.as_ref() {
+                    if end_nil.is_nil()
+                        && matches!(env_one.as_ref(), ClvmExpr::Atom(b) if b == &[1])
+                    {
+                        if let ClvmExpr::Pair(ih, iargs) = prog.as_ref() {
+                            if matches!(ih.as_ref(), ClvmExpr::Atom(b) if b == &[op::IF]) {
+                                if let ClvmExpr::Pair(c, r1) = iargs.as_ref() {
+                                    if let ClvmExpr::Pair(qt, r2) = r1.as_ref() {
+                                        if let ClvmExpr::Pair(qe, r3) = r2.as_ref() {
+                                            if r3.is_nil() {
+                                                let rebase_q = |q: &ClvmExpr| -> ClvmExpr {
+                                                    if q.is_nil() {
+                                                        ClvmExpr::nil()
+                                                    } else if let ClvmExpr::Pair(qh, qr) = q {
+                                                        if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                                                        {
+                                                            return ClvmExpr::quote(
+                                                                rebase_expr_paths(qr, new_root),
+                                                            );
+                                                        }
+                                                        rebase_expr_paths(q, new_root)
+                                                    } else {
+                                                        rebase_expr_paths(q, new_root)
+                                                    }
+                                                };
+                                                return ClvmExpr::call_op(
+                                                    op::APPLY,
+                                                    [
+                                                        ClvmExpr::call_op(
+                                                            op::IF,
+                                                            [
+                                                                rebase_expr_paths(c, new_root),
+                                                                rebase_q(qt),
+                                                                rebase_q(qe),
+                                                            ],
+                                                        ),
+                                                        ClvmExpr::path(1),
+                                                    ],
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     match expr {
         ClvmExpr::Atom(b) if !b.is_empty() => {
             let v = decode_clvm_int(b);
@@ -2643,6 +3523,40 @@ fn build_clvm_runtime_list(items: Vec<ClvmExpr>) -> ClvmExpr {
     })
 }
 
+/// Emit compact improper-tail recursive list append `(append left right)`:
+/// Env inside `BODY` = `(LOOP . (A . B))` -> `2 = LOOP`, `5 = A` (`9 = (f A)`, `13 = (r A)`), `7 = B`.
+fn emit_clvm_list_append(left: ClvmExpr, right: ClvmExpr) -> ClvmExpr {
+    let rec = ClvmExpr::call_op(
+        op::APPLY,
+        [
+            ClvmExpr::path(2),
+            ClvmExpr::call_op(
+                op::CONS,
+                [
+                    ClvmExpr::path(2),
+                    ClvmExpr::call_op(op::CONS, [ClvmExpr::path(13), ClvmExpr::path(7)]),
+                ],
+            ),
+        ],
+    );
+    let step = ClvmExpr::call_op(op::CONS, [ClvmExpr::path(9), rec]);
+    let body = make_lazy_if(ClvmExpr::path(5), step, ClvmExpr::path(7));
+    let tramp = ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(2), ClvmExpr::path(1)]);
+    ClvmExpr::call_op(
+        op::APPLY,
+        [
+            ClvmExpr::quote(tramp),
+            ClvmExpr::call_op(
+                op::CONS,
+                [
+                    ClvmExpr::quote(body),
+                    ClvmExpr::call_op(op::CONS, [left, right]),
+                ],
+            ),
+        ],
+    )
+}
+
 fn branch_unconditionally_terminates(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match s {
         Stmt::Return { .. } | Stmt::Fail { .. } => true,
@@ -2708,6 +3622,26 @@ fn expr_derefs_field(var_name: &str, expr: &Expr) -> bool {
             expr_derefs_field(var_name, left) || expr_derefs_field(var_name, right)
         }
         Expr::Call { args, .. } => args.iter().any(|a| expr_derefs_field(var_name, a)),
+        Expr::Invoke { callee, args } => {
+            expr_derefs_field(var_name, callee)
+                || args.iter().any(|i| match i {
+                    ListItem::Elem(e) | ListItem::Spread(e) => expr_derefs_field(var_name, e),
+                })
+        }
+        Expr::Index { base, index } => {
+            expr_derefs_field(var_name, base) || expr_derefs_field(var_name, index)
+        }
+        Expr::Slice { base, start, end } => {
+            expr_derefs_field(var_name, base)
+                || start
+                    .as_deref()
+                    .map(|s| expr_derefs_field(var_name, s))
+                    .unwrap_or(false)
+                || end
+                    .as_deref()
+                    .map(|e| expr_derefs_field(var_name, e))
+                    .unwrap_or(false)
+        }
         Expr::StructInit { fields, .. } => {
             fields.iter().any(|(_, v)| expr_derefs_field(var_name, v))
         }
@@ -2751,6 +3685,7 @@ fn detect_direct_recursive_delegate(
                         .zip(target.params.iter())
                         .map(|(pp, tp)| Param {
                             is_curried: pp.is_curried,
+                            is_rest_spread: pp.is_rest_spread,
                             name: tp.name.clone(),
                             ty: tp.ty.clone(),
                         })
@@ -2812,6 +3747,38 @@ fn count_fn_calls_in_expr(target: &str, expr: &Expr) -> usize {
                     .map(|a| count_fn_calls_in_expr(target, a))
                     .sum::<usize>()
         }
+        Expr::Invoke { callee, args } => {
+            count_fn_calls_in_expr(target, callee)
+                + args
+                    .iter()
+                    .map(|i| match i {
+                        ListItem::Elem(e) | ListItem::Spread(e) => {
+                            count_fn_calls_in_expr(target, e)
+                        }
+                    })
+                    .sum::<usize>()
+        }
+        Expr::Index { base, index } => {
+            count_fn_calls_in_expr(target, base) + count_fn_calls_in_expr(target, index)
+        }
+        Expr::Slice { base, start, end } => {
+            count_fn_calls_in_expr(target, base)
+                + start
+                    .as_deref()
+                    .map(|s| count_fn_calls_in_expr(target, s))
+                    .unwrap_or(0)
+                + end
+                    .as_deref()
+                    .map(|e| count_fn_calls_in_expr(target, e))
+                    .unwrap_or(0)
+        }
+        Expr::Tuple(elems) => elems
+            .iter()
+            .map(|e| count_fn_calls_in_expr(target, e))
+            .sum(),
+        Expr::Block { stmts, expr: tail } => {
+            count_fn_calls_in_stmts(target, stmts) + count_fn_calls_in_expr(target, tail)
+        }
         Expr::Unary { expr: i, .. }
         | Expr::Field { base: i, .. }
         | Expr::IsType { expr: i, .. }
@@ -2839,14 +3806,30 @@ fn count_fn_calls_in_expr(target: &str, expr: &Expr) -> usize {
                 + count_fn_calls_in_expr(target, else_expr)
         }
         Expr::ForFold {
+            item_var: _,
             list_expr,
+            acc_var: _,
             init_expr,
+            body_stmts,
+            result_expr,
+        } => {
+            count_fn_calls_in_expr(target, list_expr)
+                + count_fn_calls_in_expr(target, init_expr)
+                + count_fn_calls_in_stmts(target, body_stmts)
+                + count_fn_calls_in_expr(target, result_expr)
+        }
+        Expr::ForMap {
+            list_expr,
+            filter_cond,
             body_stmts,
             result_expr,
             ..
         } => {
             count_fn_calls_in_expr(target, list_expr)
-                + count_fn_calls_in_expr(target, init_expr)
+                + filter_cond
+                    .as_deref()
+                    .map(|fc| count_fn_calls_in_expr(target, fc))
+                    .unwrap_or(0)
                 + count_fn_calls_in_stmts(target, body_stmts)
                 + count_fn_calls_in_expr(target, result_expr)
         }
@@ -2912,6 +3895,38 @@ fn count_var_uses_in_expr(var: &str, expr: &Expr, weight: u64) -> u64 {
             .iter()
             .map(|a| count_var_uses_in_expr(var, a, weight))
             .sum(),
+        Expr::Invoke { callee, args } => {
+            count_var_uses_in_expr(var, callee, weight)
+                + args
+                    .iter()
+                    .map(|i| match i {
+                        ListItem::Elem(e) | ListItem::Spread(e) => {
+                            count_var_uses_in_expr(var, e, weight)
+                        }
+                    })
+                    .sum::<u64>()
+        }
+        Expr::Index { base, index } => {
+            count_var_uses_in_expr(var, base, weight) + count_var_uses_in_expr(var, index, weight)
+        }
+        Expr::Slice { base, start, end } => {
+            count_var_uses_in_expr(var, base, weight)
+                + start
+                    .as_deref()
+                    .map(|s| count_var_uses_in_expr(var, s, weight))
+                    .unwrap_or(0)
+                + end
+                    .as_deref()
+                    .map(|e| count_var_uses_in_expr(var, e, weight))
+                    .unwrap_or(0)
+        }
+        Expr::Tuple(elems) => elems
+            .iter()
+            .map(|e| count_var_uses_in_expr(var, e, weight))
+            .sum(),
+        Expr::Block { stmts, expr: tail } => {
+            count_var_uses_in_stmts(var, stmts, weight) + count_var_uses_in_expr(var, tail, weight)
+        }
         Expr::StructInit { fields, .. } => fields
             .iter()
             .map(|(_, v)| count_var_uses_in_expr(var, v, weight))
@@ -2932,18 +3947,242 @@ fn count_var_uses_in_expr(var: &str, expr: &Expr, weight: u64) -> u64 {
                 + count_var_uses_in_expr(var, else_expr, weight)
         }
         Expr::ForFold {
+            item_var,
+            list_expr,
+            acc_var,
+            init_expr,
+            body_stmts,
+            result_expr,
+        } => {
+            let body_v = if var == item_var || var == acc_var {
+                0
+            } else {
+                count_var_uses_in_stmts(var, body_stmts, weight * 10)
+                    + count_var_uses_in_expr(var, result_expr, weight * 10)
+            };
+            count_var_uses_in_expr(var, list_expr, weight)
+                + count_var_uses_in_expr(var, init_expr, weight)
+                + body_v
+        }
+        Expr::ForMap {
+            item_var,
+            list_expr,
+            filter_cond,
+            body_stmts,
+            result_expr,
+        } => {
+            let body_v = if var == item_var {
+                0
+            } else {
+                filter_cond
+                    .as_deref()
+                    .map(|fc| count_var_uses_in_expr(var, fc, weight * 10))
+                    .unwrap_or(0)
+                    + count_var_uses_in_stmts(var, body_stmts, weight * 10)
+                    + count_var_uses_in_expr(var, result_expr, weight * 10)
+            };
+            count_var_uses_in_expr(var, list_expr, weight) + body_v
+        }
+        _ => 0,
+    }
+}
+
+fn prune_unreachable_fns(root: &FnDecl, fns: &mut BTreeMap<String, FnDecl>) {
+    let all_names: Vec<String> = fns.keys().cloned().collect();
+    let mut reachable = BTreeSet::new();
+    let mut queue = vec![root.name.clone()];
+    reachable.insert(root.name.clone());
+    while let Some(cur) = queue.pop() {
+        let body_opt = if cur == root.name {
+            Some(&root.body)
+        } else {
+            fns.get(&cur).map(|f| &f.body)
+        };
+        if let Some(body) = body_opt {
+            for cand in &all_names {
+                if !reachable.contains(cand) && count_fn_calls_in_stmts(cand, body) > 0 {
+                    reachable.insert(cand.clone());
+                    queue.push(cand.clone());
+                }
+            }
+        }
+    }
+    fns.retain(|k, _| reachable.contains(k));
+}
+
+fn count_curry_args_in_stmts(stmts: &[Stmt]) -> usize {
+    stmts
+        .iter()
+        .map(|s| match s {
+            Stmt::Let { value, .. }
+            | Stmt::Emit {
+                condition: value, ..
+            }
+            | Stmt::Assert { cond: value, .. }
+            | Stmt::Return {
+                value: Some(value), ..
+            }
+            | Stmt::Expr(value) => count_curry_args_in_expr(value),
+            Stmt::Consume { args, .. } => args.iter().map(count_curry_args_in_expr).sum(),
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                count_curry_args_in_expr(cond)
+                    + count_curry_args_in_stmts(then_branch)
+                    + else_branch
+                        .as_ref()
+                        .map(|eb| count_curry_args_in_stmts(eb))
+                        .unwrap_or(0)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn count_curry_args_in_expr(expr: &Expr) -> usize {
+    match expr {
+        Expr::Call { callee, args } => {
+            let own = if callee == "curry_tree_hash" {
+                match args.get(1) {
+                    Some(Expr::ListLit(items)) => items.len(),
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            own + args.iter().map(count_curry_args_in_expr).sum::<usize>()
+        }
+        Expr::Invoke { callee, args } => {
+            count_curry_args_in_expr(callee)
+                + args
+                    .iter()
+                    .map(|i| match i {
+                        ListItem::Elem(e) | ListItem::Spread(e) => count_curry_args_in_expr(e),
+                    })
+                    .sum::<usize>()
+        }
+        Expr::Index { base, index } => {
+            count_curry_args_in_expr(base) + count_curry_args_in_expr(index)
+        }
+        Expr::Slice { base, start, end } => {
+            count_curry_args_in_expr(base)
+                + start.as_deref().map(count_curry_args_in_expr).unwrap_or(0)
+                + end.as_deref().map(count_curry_args_in_expr).unwrap_or(0)
+        }
+        Expr::Tuple(elems) => elems.iter().map(count_curry_args_in_expr).sum(),
+        Expr::Block { stmts, expr: tail } => {
+            count_curry_args_in_stmts(stmts) + count_curry_args_in_expr(tail)
+        }
+        Expr::Unary { expr: i, .. }
+        | Expr::Field { base: i, .. }
+        | Expr::IsType { expr: i, .. }
+        | Expr::Cast { expr: i, .. } => count_curry_args_in_expr(i),
+        Expr::Binary { left, right, .. } => {
+            count_curry_args_in_expr(left) + count_curry_args_in_expr(right)
+        }
+        Expr::StructInit { fields, .. } => fields
+            .iter()
+            .map(|(_, v)| count_curry_args_in_expr(v))
+            .sum(),
+        Expr::ListLit(items) => items
+            .iter()
+            .map(|i| match i {
+                ListItem::Elem(e) | ListItem::Spread(e) => count_curry_args_in_expr(e),
+            })
+            .sum(),
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            count_curry_args_in_expr(cond)
+                + count_curry_args_in_expr(then_expr)
+                + count_curry_args_in_expr(else_expr)
+        }
+        Expr::ForFold {
             list_expr,
             init_expr,
             body_stmts,
             result_expr,
             ..
         } => {
-            count_var_uses_in_expr(var, list_expr, weight)
-                + count_var_uses_in_expr(var, init_expr, weight)
-                + count_var_uses_in_stmts(var, body_stmts, weight * 10)
-                + count_var_uses_in_expr(var, result_expr, weight * 10)
+            count_curry_args_in_expr(list_expr)
+                + count_curry_args_in_expr(init_expr)
+                + count_curry_args_in_stmts(body_stmts)
+                + count_curry_args_in_expr(result_expr)
+        }
+        Expr::ForMap {
+            list_expr,
+            filter_cond,
+            body_stmts,
+            result_expr,
+            ..
+        } => {
+            count_curry_args_in_expr(list_expr)
+                + filter_cond
+                    .as_deref()
+                    .map(count_curry_args_in_expr)
+                    .unwrap_or(0)
+                + count_curry_args_in_stmts(body_stmts)
+                + count_curry_args_in_expr(result_expr)
         }
         _ => 0,
+    }
+}
+
+fn stmts_contain_branch(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::If { .. } => true,
+        Stmt::Let { value, .. }
+        | Stmt::Emit {
+            condition: value, ..
+        }
+        | Stmt::Assert { cond: value, .. }
+        | Stmt::Return {
+            value: Some(value), ..
+        }
+        | Stmt::Expr(value) => expr_contains_branch(value),
+        Stmt::Consume { args, .. } => args.iter().any(expr_contains_branch),
+        _ => false,
+    })
+}
+
+fn expr_contains_branch(expr: &Expr) -> bool {
+    match expr {
+        Expr::IfExpr { .. } | Expr::ForFold { .. } | Expr::ForMap { .. } => true,
+        Expr::Binary { op, left, right } => {
+            matches!(op, BinOp::LogAnd | BinOp::LogOr)
+                || expr_contains_branch(left)
+                || expr_contains_branch(right)
+        }
+        Expr::Unary { expr: i, .. }
+        | Expr::Field { base: i, .. }
+        | Expr::IsType { expr: i, .. }
+        | Expr::Cast { expr: i, .. } => expr_contains_branch(i),
+        Expr::Call { args, .. } | Expr::Tuple(args) => args.iter().any(expr_contains_branch),
+        Expr::Invoke { callee, args } => {
+            expr_contains_branch(callee)
+                || args.iter().any(|i| match i {
+                    ListItem::Elem(e) | ListItem::Spread(e) => expr_contains_branch(e),
+                })
+        }
+        Expr::Index { base, index } => expr_contains_branch(base) || expr_contains_branch(index),
+        Expr::Slice { base, start, end } => {
+            expr_contains_branch(base)
+                || start.as_deref().is_some_and(expr_contains_branch)
+                || end.as_deref().is_some_and(expr_contains_branch)
+        }
+        Expr::Block { stmts, expr: tail } => {
+            stmts_contain_branch(stmts) || expr_contains_branch(tail)
+        }
+        Expr::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_contains_branch(v)),
+        Expr::ListLit(items) => items.iter().any(|i| match i {
+            ListItem::Elem(e) | ListItem::Spread(e) => expr_contains_branch(e),
+        }),
+        _ => false,
     }
 }
 
@@ -3135,5 +4374,54 @@ mod tests {
         ]);
         let res = execute_puzzle(&cm.clvm_expr, &sol, None).unwrap();
         assert_eq!(res.output, ClvmExpr::Atom(expected.to_vec()));
+    }
+
+    #[test]
+    fn test_v060_shrincs_primitives_closures_and_filter_comprehension() {
+        let src = r#"
+            fn shrincs_uint(bytes: Bytes) -> Int {
+                return ((0x00 + bytes) as Int) + 0;
+            }
+            #[puzzle]
+            export fn check_v060(
+                buf: Bytes,
+                idx: Int,
+                nums: List<Int>,
+                cb: fn(...sol: Any) -> Any,
+                cb_sol: Any,
+            ) -> Any {
+                let u = shrincs_uint(buf[0]);
+                let shifted = (idx >>> 1) + (u >> 4);
+                let kept = for x in nums if (x & 1) != 0 { x };
+                return [shifted, buf[1..3], kept, cb(...cb_sol)];
+            }
+        "#;
+        let parsed = Parser::parse_source(src).unwrap();
+        let cm = compile_module("check_v060", &parsed, OptConfig::default()).unwrap();
+
+        // `cb = (q . 99)` -> `(1 . 99)`, `buf = 0xffabcd` (`u = 255`, `u >> 4 = 15`), `idx = 6` (`6 >>> 1 = 3`)
+        let cb_prog = ClvmExpr::quote(ClvmExpr::int(99));
+        let sol = ClvmExpr::list([
+            ClvmExpr::Atom(vec![0xff, 0xab, 0xcd]),
+            ClvmExpr::int(6),
+            ClvmExpr::list([
+                ClvmExpr::int(2),
+                ClvmExpr::int(5),
+                ClvmExpr::int(8),
+                ClvmExpr::int(7),
+            ]),
+            cb_prog,
+            ClvmExpr::nil(),
+        ]);
+        let res = execute_puzzle(&cm.clvm_expr, &sol, None).unwrap();
+        assert_eq!(
+            res.output,
+            ClvmExpr::list([
+                ClvmExpr::int(18),
+                ClvmExpr::Atom(vec![0xab, 0xcd]),
+                ClvmExpr::list([ClvmExpr::int(5), ClvmExpr::int(7)]),
+                ClvmExpr::int(99),
+            ])
+        );
     }
 }

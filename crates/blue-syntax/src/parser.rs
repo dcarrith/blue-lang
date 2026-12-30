@@ -332,11 +332,13 @@ impl Parser {
                 }
                 self.expect(&TokenKind::RBracket)?;
             }
+            let is_rest_spread = self.eat(&TokenKind::DotDotDot);
             let name = self.expect_ident()?;
             self.expect(&TokenKind::Colon)?;
             let ty = self.parse_type()?;
             params.push(Param {
                 is_curried,
+                is_rest_spread,
                 name,
                 ty,
             });
@@ -364,6 +366,17 @@ impl Parser {
     fn parse_single_type(&mut self) -> Result<TypeExpr, String> {
         let mut base = if self.eat(&TokenKind::Nil) {
             TypeExpr::Nil
+        } else if self.eat(&TokenKind::Fn) {
+            let params = self.parse_params()?;
+            let ret = if self.eat(&TokenKind::Arrow) {
+                self.parse_single_type()?
+            } else {
+                TypeExpr::Named("Any".into())
+            };
+            TypeExpr::Fn {
+                params,
+                ret: Box::new(ret),
+            }
         } else if self.eat(&TokenKind::LParen) {
             if self.eat(&TokenKind::RParen) {
                 TypeExpr::Unit
@@ -400,9 +413,23 @@ impl Parser {
     }
 
     fn parse_block_expr(&mut self) -> Result<Expr, String> {
-        let mut all_stmts = self.parse_block()?;
+        let all_stmts = self.parse_block()?;
+        Ok(Self::stmts_to_block_expr(all_stmts))
+    }
+
+    fn stmts_to_block_expr(mut all_stmts: Vec<Stmt>) -> Expr {
         let tail = match all_stmts.pop() {
             Some(Stmt::Expr(e)) | Some(Stmt::Return { value: Some(e), .. }) => e,
+            Some(Stmt::If {
+                cond,
+                then_branch,
+                else_branch: Some(eb),
+                ..
+            }) => Expr::IfExpr {
+                cond: Box::new(cond),
+                then_expr: Box::new(Self::stmts_to_block_expr(then_branch)),
+                else_expr: Box::new(Self::stmts_to_block_expr(eb)),
+            },
             other => {
                 if let Some(s) = other {
                     all_stmts.push(s);
@@ -411,12 +438,12 @@ impl Parser {
             }
         };
         if all_stmts.is_empty() {
-            Ok(tail)
+            tail
         } else {
-            Ok(Expr::Block {
+            Expr::Block {
                 stmts: all_stmts,
                 expr: Box::new(tail),
-            })
+            }
         }
     }
 
@@ -630,6 +657,56 @@ impl Parser {
                 };
                 continue;
             }
+            // Postfix byte indexing `s[i]` or slicing `s[a..b]`, `s[..b]`, `s[a..]`
+            if self.peek() == &TokenKind::LBracket {
+                self.advance();
+                if self.eat(&TokenKind::DotDot) {
+                    let end = if self.peek() != &TokenKind::RBracket {
+                        Some(Box::new(self.parse_expr(0)?))
+                    } else {
+                        None
+                    };
+                    self.expect(&TokenKind::RBracket)?;
+                    lhs = Expr::Slice {
+                        base: Box::new(lhs),
+                        start: None,
+                        end,
+                    };
+                } else {
+                    let first_idx = self.parse_expr(0)?;
+                    if self.eat(&TokenKind::DotDot) {
+                        let end = if self.peek() != &TokenKind::RBracket {
+                            Some(Box::new(self.parse_expr(0)?))
+                        } else {
+                            None
+                        };
+                        self.expect(&TokenKind::RBracket)?;
+                        lhs = Expr::Slice {
+                            base: Box::new(lhs),
+                            start: Some(Box::new(first_idx)),
+                            end,
+                        };
+                    } else {
+                        self.expect(&TokenKind::RBracket)?;
+                        lhs = Expr::Index {
+                            base: Box::new(lhs),
+                            index: Box::new(first_idx),
+                        };
+                    }
+                }
+                continue;
+            }
+            // Postfix dynamic invocation `expr(a, ...rest)` (e.g. `leaf.member_puzzle(dph, ...sol)`)
+            if self.peek() == &TokenKind::LParen {
+                self.advance();
+                let args = self.parse_call_arg_items()?;
+                self.expect(&TokenKind::RParen)?;
+                lhs = Expr::Invoke {
+                    callee: Box::new(lhs),
+                    args,
+                };
+                continue;
+            }
             // Postfix `is Type`
             if self.peek() == &TokenKind::Is && 7 >= min_bp {
                 self.advance();
@@ -671,6 +748,8 @@ impl Parser {
 
     fn peek_binop(&self) -> Option<(BinOp, u8, u8)> {
         match self.peek() {
+            TokenKind::PipePipe => Some((BinOp::LogOr, 1, 2)),
+            TokenKind::AmpAmp => Some((BinOp::LogAnd, 2, 3)),
             TokenKind::Pipe => Some((BinOp::BitOr, 3, 4)),
             TokenKind::Caret => Some((BinOp::BitXor, 4, 5)),
             TokenKind::Amp => Some((BinOp::BitAnd, 5, 6)),
@@ -680,12 +759,31 @@ impl Parser {
             TokenKind::Ge => Some((BinOp::Ge, 7, 8)),
             TokenKind::Lt => Some((BinOp::Lt, 7, 8)),
             TokenKind::Le => Some((BinOp::Le, 7, 8)),
+            TokenKind::LtLt => Some((BinOp::Shl, 8, 9)),
+            TokenKind::GtGt => Some((BinOp::Shr, 8, 9)),
+            TokenKind::GtGtGt => Some((BinOp::UShr, 8, 9)),
             TokenKind::Plus => Some((BinOp::Add, 9, 10)),
             TokenKind::Minus => Some((BinOp::Sub, 9, 10)),
             TokenKind::Star => Some((BinOp::Mul, 11, 12)),
             TokenKind::Slash => Some((BinOp::Div, 11, 12)),
+            TokenKind::Percent => Some((BinOp::Mod, 11, 12)),
             _ => None,
         }
+    }
+
+    fn parse_call_arg_items(&mut self) -> Result<Vec<ListItem>, String> {
+        let mut args = Vec::new();
+        while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+            if self.eat(&TokenKind::DotDotDot) {
+                args.push(ListItem::Spread(self.parse_expr(0)?));
+            } else {
+                args.push(ListItem::Elem(self.parse_expr(0)?));
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(args)
     }
 
     fn parse_prefix(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
@@ -747,15 +845,26 @@ impl Parser {
                 self.expect(&TokenKind::RBracket)?;
                 Ok(Expr::ListLit(items))
             }
+            TokenKind::Inline => {
+                if self.peek() == &TokenKind::If {
+                    self.parse_prefix(allow_struct_lit)
+                } else {
+                    Err(format!(
+                        "expected `if` after expression `inline` at {}:{}",
+                        tok.span.line, tok.span.col
+                    ))
+                }
+            }
             TokenKind::If => {
                 let cond = self.parse_expr_no_struct()?;
                 let then_expr = self.parse_block_expr()?;
                 self.expect(&TokenKind::Else)?;
-                let else_expr = if self.peek() == &TokenKind::If {
-                    self.parse_prefix(allow_struct_lit)?
-                } else {
-                    self.parse_block_expr()?
-                };
+                let else_expr =
+                    if self.peek() == &TokenKind::If || self.peek() == &TokenKind::Inline {
+                        self.parse_prefix(allow_struct_lit)?
+                    } else {
+                        self.parse_block_expr()?
+                    };
                 Ok(Expr::IfExpr {
                     cond: Box::new(cond),
                     then_expr: Box::new(then_expr),
@@ -766,28 +875,50 @@ impl Parser {
                 let item_var = self.expect_ident()?;
                 self.expect(&TokenKind::In)?;
                 let list_expr = self.parse_expr_no_struct()?;
-                self.expect(&TokenKind::Fold)?;
-                let acc_var = self.expect_ident()?;
-                self.expect(&TokenKind::Eq)?;
-                let init_expr = self.parse_expr_no_struct()?;
-                let mut all_stmts = self.parse_block()?;
-                let result_expr = match all_stmts.pop() {
-                    Some(Stmt::Expr(e)) | Some(Stmt::Return { value: Some(e), .. }) => e,
-                    other => {
-                        if let Some(s) = other {
-                            all_stmts.push(s);
-                        }
-                        Expr::Ident(acc_var.clone())
-                    }
-                };
-                Ok(Expr::ForFold {
-                    item_var,
-                    list_expr: Box::new(list_expr),
-                    acc_var,
-                    init_expr: Box::new(init_expr),
-                    body_stmts: all_stmts,
-                    result_expr: Box::new(result_expr),
-                })
+                if self.eat(&TokenKind::Fold) {
+                    let acc_var = self.expect_ident()?;
+                    self.expect(&TokenKind::Eq)?;
+                    let init_expr = self.parse_expr_no_struct()?;
+                    let all_stmts = self.parse_block()?;
+                    let (body_stmts, result_expr) = match Self::stmts_to_block_expr(all_stmts) {
+                        Expr::Block { stmts, expr } => (
+                            stmts,
+                            if matches!(expr.as_ref(), Expr::Nil) {
+                                Box::new(Expr::Ident(acc_var.clone()))
+                            } else {
+                                expr
+                            },
+                        ),
+                        Expr::Nil => (Vec::new(), Box::new(Expr::Ident(acc_var.clone()))),
+                        other => (Vec::new(), Box::new(other)),
+                    };
+                    Ok(Expr::ForFold {
+                        item_var,
+                        list_expr: Box::new(list_expr),
+                        acc_var,
+                        init_expr: Box::new(init_expr),
+                        body_stmts,
+                        result_expr,
+                    })
+                } else {
+                    let filter_cond = if self.eat(&TokenKind::If) {
+                        Some(Box::new(self.parse_expr_no_struct()?))
+                    } else {
+                        None
+                    };
+                    let all_stmts = self.parse_block()?;
+                    let (body_stmts, result_expr) = match Self::stmts_to_block_expr(all_stmts) {
+                        Expr::Block { stmts, expr } => (stmts, expr),
+                        other => (Vec::new(), Box::new(other)),
+                    };
+                    Ok(Expr::ForMap {
+                        item_var,
+                        list_expr: Box::new(list_expr),
+                        filter_cond,
+                        body_stmts,
+                        result_expr,
+                    })
+                }
             }
             TokenKind::Ident(mut name) => {
                 // Turbofish or module qualification `A::B` or `unchecked_cast::<T>(x)`
@@ -810,16 +941,22 @@ impl Parser {
                     }
                 }
 
-                // Function call `foo(a, b)`
+                // Function or closure call `foo(a, b)` or `delegated_puzzle(...sol)`
                 if self.eat(&TokenKind::LParen) {
-                    let mut args = Vec::new();
-                    while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
-                        args.push(self.parse_expr(0)?);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
+                    let items = self.parse_call_arg_items()?;
                     self.expect(&TokenKind::RParen)?;
+                    if items.iter().any(|i| matches!(i, ListItem::Spread(_))) {
+                        return Ok(Expr::Invoke {
+                            callee: Box::new(Expr::Ident(name)),
+                            args: items,
+                        });
+                    }
+                    let args = items
+                        .into_iter()
+                        .map(|i| match i {
+                            ListItem::Elem(e) | ListItem::Spread(e) => e,
+                        })
+                        .collect();
                     return Ok(Expr::Call { callee: name, args });
                 }
 

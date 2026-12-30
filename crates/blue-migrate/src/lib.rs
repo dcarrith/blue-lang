@@ -309,6 +309,27 @@ fn scan_expr(expr: &Expr, needs: &mut BTreeSet<String>, callees: &mut BTreeSet<S
                 scan_expr(a, needs, callees);
             }
         }
+        Expr::Invoke { callee, args } => {
+            scan_expr(callee, needs, callees);
+            for item in args {
+                match item {
+                    ListItem::Elem(e) | ListItem::Spread(e) => scan_expr(e, needs, callees),
+                }
+            }
+        }
+        Expr::Index { base, index } => {
+            scan_expr(base, needs, callees);
+            scan_expr(index, needs, callees);
+        }
+        Expr::Slice { base, start, end } => {
+            scan_expr(base, needs, callees);
+            if let Some(s) = start {
+                scan_expr(s, needs, callees);
+            }
+            if let Some(e) = end {
+                scan_expr(e, needs, callees);
+            }
+        }
         Expr::Unary { expr: i, .. }
         | Expr::Field { base: i, .. }
         | Expr::IsType { expr: i, .. }
@@ -365,13 +386,33 @@ fn scan_expr(expr: &Expr, needs: &mut BTreeSet<String>, callees: &mut BTreeSet<S
             }
             scan_expr(result_expr, needs, callees);
         }
+        Expr::ForMap {
+            list_expr,
+            filter_cond,
+            body_stmts,
+            result_expr,
+            ..
+        } => {
+            scan_expr(list_expr, needs, callees);
+            if let Some(fc) = filter_cond {
+                scan_expr(fc, needs, callees);
+            }
+            for s in body_stmts {
+                if let Stmt::Assert { cond, .. } | Stmt::Expr(cond) = s {
+                    scan_expr(cond, needs, callees);
+                }
+            }
+            scan_expr(result_expr, needs, callees);
+        }
         _ => {}
     }
 }
 
 fn render_blue_module(m: &Module) -> String {
-    let mut out =
-        String::from("// Auto-migrated to blue-lang v0.1.0 (`blue migrate --from-rue`)\n\n");
+    let mut out = format!(
+        "// Auto-migrated to blue-lang v{} (`blue migrate --from-rue`)\n\n",
+        env!("CARGO_PKG_VERSION")
+    );
     for item in &m.items {
         match item {
             Item::Const(c) => {
@@ -437,7 +478,8 @@ fn render_blue_module(m: &Module) -> String {
                     .iter()
                     .map(|p| {
                         let prefix = if p.is_curried { "#[curried] " } else { "" };
-                        format!("{prefix}{}: {}", p.name, p.ty.display_name())
+                        let dots = if p.is_rest_spread { "..." } else { "" };
+                        format!("{prefix}{dots}{}: {}", p.name, p.ty.display_name())
                     })
                     .collect();
                 out.push_str(&format!("fn {}({})", f.name, params.join(", ")));
@@ -550,6 +592,10 @@ fn render_expr(expr: &Expr) -> String {
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
+                BinOp::Mod => "%",
+                BinOp::Shl => "<<",
+                BinOp::Shr => ">>",
+                BinOp::UShr => ">>>",
                 BinOp::Eq => "==",
                 BinOp::Ne => "!=",
                 BinOp::Gt => ">",
@@ -559,15 +605,33 @@ fn render_expr(expr: &Expr) -> String {
                 BinOp::BitAnd => "&",
                 BinOp::BitOr => "|",
                 BinOp::BitXor => "^",
+                BinOp::LogAnd => "&&",
+                BinOp::LogOr => "||",
             };
             format!("({} {sym} {})", render_expr(left), render_expr(right))
         }
         Expr::Field { base, field } => format!("{}.{field}", render_expr(base)),
+        Expr::Index { base, index } => format!("{}[{}]", render_expr(base), render_expr(index)),
+        Expr::Slice { base, start, end } => {
+            let st = start.as_deref().map(render_expr).unwrap_or_default();
+            let en = end.as_deref().map(render_expr).unwrap_or_default();
+            format!("{}[{st}..{en}]", render_expr(base))
+        }
         Expr::IsType { expr: i, ty } => format!("({} is {})", render_expr(i), ty.display_name()),
         Expr::Cast { expr: i, ty } => format!("({} as {})", render_expr(i), ty.display_name()),
         Expr::Call { callee, args } => {
             let a: Vec<String> = args.iter().map(render_expr).collect();
             format!("{callee}({})", a.join(", "))
+        }
+        Expr::Invoke { callee, args } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|item| match item {
+                    ListItem::Elem(e) => render_expr(e),
+                    ListItem::Spread(e) => format!("...{}", render_expr(e)),
+                })
+                .collect();
+            format!("{}({})", render_expr(callee), a.join(", "))
         }
         Expr::StructInit { name, fields } => {
             let fs: Vec<String> = fields
@@ -624,6 +688,27 @@ fn render_expr(expr: &Expr) -> String {
                 "for {item_var} in {} fold {acc_var} = {} {{\n{body}        {}\n    }}",
                 render_expr(list_expr),
                 render_expr(init_expr),
+                render_expr(result_expr)
+            )
+        }
+        Expr::ForMap {
+            item_var,
+            list_expr,
+            filter_cond,
+            body_stmts,
+            result_expr,
+        } => {
+            let mut body = String::new();
+            for s in body_stmts {
+                render_stmt(s, 2, &mut body);
+            }
+            let filt = filter_cond
+                .as_deref()
+                .map(|fc| format!(" if {}", render_expr(fc)))
+                .unwrap_or_default();
+            format!(
+                "for {item_var} in {}{filt} {{\n{body}        {}\n    }}",
+                render_expr(list_expr),
                 render_expr(result_expr)
             )
         }

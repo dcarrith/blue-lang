@@ -3,10 +3,9 @@
 use blue_clvm::{execute_puzzle, ClvmExpr, COST_PER_BYTE};
 use blue_codegen::{generate_chip0043_abi, generate_rust_driver, generate_ts_driver};
 use blue_egraph::OptConfig;
-use blue_hir::compile_module;
+use blue_hir::{compile_module, load_module_with_imports};
 use blue_migrate::migrate_rue_to_blue;
 use blue_store::{CachedArtifact, IncrementalStore};
-use blue_syntax::Parser;
 use blue_types::check_module;
 use blue_verify::VerifyOutcome;
 use clap::{Parser as ClapParser, Subcommand, ValueEnum};
@@ -132,8 +131,7 @@ fn module_stem(path: &Path) -> String {
 
 fn cmd_check(file: &Path) -> Result<(), String> {
     let t0 = Instant::now();
-    let src = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-    let ast = Parser::parse_source(&src)?;
+    let ast = load_module_with_imports(file)?;
     let summary = check_module(&ast).map_err(|errs| errs.join("\n"))?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
@@ -149,9 +147,8 @@ fn cmd_check(file: &Path) -> Result<(), String> {
 
 fn cmd_verify(file: &Path) -> Result<(), String> {
     let t0 = Instant::now();
-    let src = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let name = module_stem(file);
-    let ast = Parser::parse_source(&src)?;
+    let ast = load_module_with_imports(file)?;
     let compiled = compile_module(&name, &ast, OptConfig::default())?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -184,9 +181,8 @@ fn cmd_verify(file: &Path) -> Result<(), String> {
 
 fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode) -> Result<(), String> {
     let t0 = Instant::now();
-    let src = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let name = module_stem(file);
-    let ast = Parser::parse_source(&src)?;
+    let ast = load_module_with_imports(file)?;
     let canonical_ir = serde_json::to_vec(&ast).map_err(|e| e.to_string())?;
 
     let mut store = IncrementalStore::open(".blue-cache")?;
@@ -256,9 +252,8 @@ fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode) -> Result<(), String> {
 }
 
 fn cmd_inspect(file: &Path) -> Result<(), String> {
-    let src = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let name = module_stem(file);
-    let ast = Parser::parse_source(&src)?;
+    let ast = load_module_with_imports(file)?;
     let compiled = compile_module(&name, &ast, OptConfig::default())?;
 
     println!("=== Blue Disassembly & Telemetry: `{name}` ===");
@@ -286,9 +281,8 @@ fn cmd_inspect(file: &Path) -> Result<(), String> {
 
 fn cmd_profile(file: &Path, opt: OptMode) -> Result<(), String> {
     let t0 = Instant::now();
-    let src = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let name = module_stem(file);
-    let ast = Parser::parse_source(&src)?;
+    let ast = load_module_with_imports(file)?;
     let compiled = compile_module(&name, &ast, opt.to_config())?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -367,9 +361,8 @@ fn cmd_bench(chia_dao_dir: &Path) -> Result<(), String> {
     let cold_t0 = Instant::now();
     for m in &modules {
         let p = examples_dir.join(format!("{m}.blue"));
-        let src = fs::read_to_string(&p)
+        let ast = load_module_with_imports(&p)
             .map_err(|e| format!("missing benchmark puzzle {}: {e}", p.display()))?;
-        let ast = Parser::parse_source(&src)?;
         let ir = serde_json::to_vec(&ast).unwrap();
         let key = IncrementalStore::compute_key(&format!("blue-{COMPILER_VER}"), "mempool", &ir);
         let cm = compile_module(m, &ast, OptConfig::default())?;

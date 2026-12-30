@@ -1012,9 +1012,10 @@ fn apply_egraph_algebraic_pass(egraph: &mut ClvmEGraph, max_enodes: usize) -> bo
 /// Applied strictly when `P_pooled` reduces total serialized puzzle bytes (`bytes_after < bytes_before`).
 pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
     let mut freq: BTreeMap<ClvmExpr, u64> = BTreeMap::new();
-    scan_open_quotes(expr, 0, &mut freq);
+    let mut scanned_closures: BTreeSet<ClvmExpr> = BTreeSet::new();
+    scan_poolable_quotes(expr, &mut freq, &mut scanned_closures);
 
-    // Select candidates where `(k - 1) * (S + 1) > 2` (net byte savings)
+    // Select candidates where `(k - 1) * (S + 1) > 3` (net byte savings)
     let candidates: BTreeMap<ClvmExpr, u64> = freq
         .into_iter()
         .filter(|(lit, count)| {
@@ -1030,15 +1031,15 @@ pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
         return expr.clone();
     }
 
-    // Assign stable keys `c0, c1, ...` and build Kraft Depth-6 Length-Limited Huffman tree
-    let mut key_to_lit: BTreeMap<String, ClvmExpr> = BTreeMap::new();
+    // Assign stable keys `k000, k001, ...` and build Kraft Depth-6 Length-Limited Huffman tree
+    let mut raw_key_to_lit: BTreeMap<String, ClvmExpr> = BTreeMap::new();
     let mut lit_to_key: BTreeMap<ClvmExpr, String> = BTreeMap::new();
     let mut weights: BTreeMap<String, u64> = BTreeMap::new();
 
     for (idx, (lit, w)) in candidates.into_iter().enumerate() {
         let key = format!("k{idx:03}");
         weights.insert(key.clone(), w * (lit.serialized_len() as u64));
-        key_to_lit.insert(key.clone(), lit.clone());
+        raw_key_to_lit.insert(key.clone(), lit.clone());
         lit_to_key.insert(lit, key);
     }
 
@@ -1046,7 +1047,6 @@ pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
     let mut rel_paths: BTreeMap<String, u128> = BTreeMap::new();
     layout.assign_paths(1, &mut rel_paths);
 
-    let pool_data = build_static_pool_data(&layout, &key_to_lit);
     let mut lit_to_rel_path: BTreeMap<ClvmExpr, u128> = BTreeMap::new();
     for (lit, key) in &lit_to_key {
         if let Some(&rp) = rel_paths.get(key) {
@@ -1054,7 +1054,30 @@ pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
         }
     }
 
-    let rewritten_body = rewrite_with_pool(expr, 0, &lit_to_rel_path);
+    // Classify which pooled literals are invoked as Form-3 recursive bodies vs Form-4 closed helpers
+    let mut rec_bodies = BTreeSet::new();
+    let mut helper_bodies = BTreeSet::new();
+    classify_closure_bodies(expr, &mut rec_bodies, &mut helper_bodies);
+
+    let ctx = PoolRewriteCtx {
+        pool_paths: &lit_to_rel_path,
+    };
+
+    // Populate `key_to_lit`, rewriting any pooled closure body that transitively contains sub-candidates!
+    let mut key_to_lit: BTreeMap<String, ClvmExpr> = BTreeMap::new();
+    for (key, raw_lit) in &raw_key_to_lit {
+        let final_lit = if rec_bodies.contains(raw_lit) && ctx.has_strict_sub_candidate(raw_lit) {
+            rewrite_rec_body_with_pool(raw_lit, 0, &ctx)
+        } else if helper_bodies.contains(raw_lit) && ctx.has_strict_sub_candidate(raw_lit) {
+            rewrite_open_with_pool(raw_lit, 0, &ctx)
+        } else {
+            raw_lit.clone()
+        };
+        key_to_lit.insert(key.clone(), final_lit);
+    }
+
+    let pool_data = build_static_pool_data(&layout, &key_to_lit);
+    let rewritten_body = rewrite_open_with_pool(expr, 0, &ctx);
     let wrapped = ClvmExpr::call_op(
         op::APPLY,
         [
@@ -1068,6 +1091,77 @@ pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
     } else {
         expr.clone()
     }
+}
+
+struct PoolRewriteCtx<'a> {
+    pool_paths: &'a BTreeMap<ClvmExpr, u128>,
+}
+
+impl<'a> PoolRewriteCtx<'a> {
+    fn has_strict_sub_candidate(&self, body: &ClvmExpr) -> bool {
+        contains_pooled_subquote(body, body, self.pool_paths)
+    }
+}
+
+fn contains_pooled_subquote(
+    expr: &ClvmExpr,
+    root_body: &ClvmExpr,
+    pool_paths: &BTreeMap<ClvmExpr, u128>,
+) -> bool {
+    if let Some((body, val_expr)) = is_open_let_frame(expr) {
+        return contains_pooled_subquote(val_expr, root_body, pool_paths)
+            || contains_pooled_subquote(body, root_body, pool_paths);
+    }
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        if contains_pooled_subquote(cond, root_body, pool_paths) {
+            return true;
+        }
+        if let Some(tb) = unquote(qt) {
+            if !tb.is_nil() && contains_pooled_subquote(&tb, root_body, pool_paths) {
+                return true;
+            }
+        }
+        if let Some(eb) = unquote(qe) {
+            if !eb.is_nil() && contains_pooled_subquote(&eb, root_body, pool_paths) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Some((loop_body, state_expr)) = is_open_loop_trampoline(expr) {
+        return contains_pooled_subquote(state_expr, root_body, pool_paths)
+            || contains_pooled_subquote(loop_body, root_body, pool_paths);
+    }
+    if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
+        if rec_body != root_body && pool_paths.contains_key(rec_body) {
+            return true;
+        }
+        return contains_pooled_subquote(init_args, root_body, pool_paths)
+            || contains_pooled_subquote(rec_body, root_body, pool_paths);
+    }
+    if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
+        if helper_body != root_body && pool_paths.contains_key(helper_body) {
+            return true;
+        }
+        return contains_pooled_subquote(frame_expr, root_body, pool_paths)
+            || contains_pooled_subquote(helper_body, root_body, pool_paths);
+    }
+    if let ClvmExpr::Pair(h, r) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+            return r.as_ref() != root_body && pool_paths.contains_key(r.as_ref());
+        }
+        let mut cursor = r.as_ref();
+        while let ClvmExpr::Pair(arg, next) = cursor {
+            if contains_pooled_subquote(arg, root_body, pool_paths) {
+                return true;
+            }
+            cursor = next;
+        }
+        if !cursor.is_nil() && contains_pooled_subquote(cursor, root_body, pool_paths) {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_static_pool_data(
@@ -1084,6 +1178,29 @@ fn build_static_pool_data(
     }
 }
 
+fn is_cons_with_tail_one(expr: &ClvmExpr) -> bool {
+    if let ClvmExpr::Pair(ch, cargs) = expr {
+        if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+            if let Some([_, tail_one]) = extract_fixed_args::<2>(cargs) {
+                return matches!(tail_one, ClvmExpr::Atom(b) if b == &[1]);
+            }
+        }
+    }
+    false
+}
+
+fn is_trampoline_caller_a_2_1(expr: &ClvmExpr) -> bool {
+    if let ClvmExpr::Pair(ah, aargs) = expr {
+        if matches!(ah.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([p2, p1]) = extract_fixed_args::<2>(aargs) {
+                return matches!(p2, ClvmExpr::Atom(b) if b == &[2])
+                    && matches!(p1, ClvmExpr::Atom(b) if b == &[1]);
+            }
+        }
+    }
+    false
+}
+
 fn is_open_let_frame(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
     // Matches `(a (q . BODY) (c VAL 1))` where `1` passes current open scope into `(r 1)` of `BODY`!
     if let ClvmExpr::Pair(h, args) = expr {
@@ -1094,16 +1211,138 @@ fn is_open_let_frame(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
                         if let ClvmExpr::Pair(ch, cargs) = env_expr {
                             if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
                                 if let Some([val_expr, tail_one]) = extract_fixed_args::<2>(cargs) {
-                                    if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1]) {
-                                        // Only descend if `BODY` is NOT a recursive trampoline `(a 2 1)` / self-calling loop
-                                        // that replaces `1` on subsequent iterations with `(c 2 ...)`!
-                                        if !contains_apply_on_path_two(qr) {
-                                            return Some((qr.as_ref(), val_expr));
+                                    if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1])
+                                        && !is_trampoline_caller_a_2_1(qr)
+                                        && !contains_apply_on_path_two(qr)
+                                    {
+                                        return Some((qr.as_ref(), val_expr));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_lazy_if_apply(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr, &ClvmExpr)> {
+    if let ClvmExpr::Pair(h, args) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([prog, env_one]) = extract_fixed_args::<2>(args) {
+                if matches!(env_one, ClvmExpr::Atom(b) if b == &[1]) {
+                    if let ClvmExpr::Pair(ih, iargs) = prog {
+                        if matches!(ih.as_ref(), ClvmExpr::Atom(b) if b == &[op::IF]) {
+                            if let Some([cond, qt, qe]) = extract_fixed_args::<3>(iargs) {
+                                return Some((cond, qt, qe));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Form 3: Closed recursive trampoline `(a (q . (a 2 1)) (c (q . REC_BODY) INIT_ARGS))`.
+fn is_closed_rec_trampoline(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
+    if let ClvmExpr::Pair(h, args) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([q_tramp, env_expr]) = extract_fixed_args::<2>(args) {
+                if let ClvmExpr::Pair(qh, qr) = q_tramp {
+                    if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                        && is_trampoline_caller_a_2_1(qr)
+                    {
+                        if let ClvmExpr::Pair(ch, cargs) = env_expr {
+                            if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+                                if let Some([q_rec, init_args]) = extract_fixed_args::<2>(cargs) {
+                                    if let ClvmExpr::Pair(rqh, rqr) = q_rec {
+                                        if matches!(rqh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                                            && matches!(rqr.as_ref(), ClvmExpr::Pair(_, _))
+                                            && !matches!(init_args, ClvmExpr::Atom(b) if b == &[1])
+                                            && !is_cons_with_tail_one(init_args)
+                                        {
+                                            return Some((rqr.as_ref(), init_args));
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Form 3b: Open `for_fold` / `for_map` loop trampoline `(a (q . (a 2 1)) (c (q . LOOP_BODY) (c STATE_EXPR 1)))`.
+fn is_open_loop_trampoline(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
+    if let ClvmExpr::Pair(h, args) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([q_tramp, env_expr]) = extract_fixed_args::<2>(args) {
+                if let ClvmExpr::Pair(qh, qr) = q_tramp {
+                    if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                        && is_trampoline_caller_a_2_1(qr)
+                    {
+                        if let ClvmExpr::Pair(ch, cargs) = env_expr {
+                            if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+                                if let Some([q_loop, init_args]) = extract_fixed_args::<2>(cargs) {
+                                    if let ClvmExpr::Pair(lqh, lqr) = q_loop {
+                                        if matches!(lqh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                                            && matches!(lqr.as_ref(), ClvmExpr::Pair(_, _))
+                                        {
+                                            if let ClvmExpr::Pair(ich, icargs) = init_args {
+                                                if matches!(ich.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                                                {
+                                                    if let Some([state_expr, tail_one]) =
+                                                        extract_fixed_args::<2>(icargs)
+                                                    {
+                                                        if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1])
+                                                        {
+                                                            return Some((
+                                                                lqr.as_ref(),
+                                                                state_expr,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Form 4: Closed non-recursive helper call `(a (q . HELPER_BODY) FRAME_EXPR)`.
+fn is_closed_helper_apply(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
+    if is_open_let_frame(expr).is_some()
+        || is_closed_rec_trampoline(expr).is_some()
+        || is_open_loop_trampoline(expr).is_some()
+    {
+        return None;
+    }
+    if let ClvmExpr::Pair(h, args) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([q_body, frame_expr]) = extract_fixed_args::<2>(args) {
+                if let ClvmExpr::Pair(qh, qr) = q_body {
+                    if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                        && matches!(qr.as_ref(), ClvmExpr::Pair(_, _))
+                        && !is_trampoline_caller_a_2_1(qr)
+                        && !matches!(frame_expr, ClvmExpr::Atom(b) if b == &[1])
+                        && !is_cons_with_tail_one(frame_expr)
+                    {
+                        return Some((qr.as_ref(), frame_expr));
                     }
                 }
             }
@@ -1131,39 +1370,58 @@ fn contains_apply_on_path_two(expr: &ClvmExpr) -> bool {
     }
 }
 
-fn scan_open_quotes(expr: &ClvmExpr, depth: u32, freq: &mut BTreeMap<ClvmExpr, u64>) {
+fn scan_poolable_quotes(
+    expr: &ClvmExpr,
+    freq: &mut BTreeMap<ClvmExpr, u64>,
+    scanned_closures: &mut BTreeSet<ClvmExpr>,
+) {
     if let Some((body, val_expr)) = is_open_let_frame(expr) {
-        scan_open_quotes(val_expr, depth, freq);
-        scan_open_quotes(body, depth + 1, freq);
+        scan_poolable_quotes(val_expr, freq, scanned_closures);
+        scan_poolable_quotes(body, freq, scanned_closures);
         return;
     }
 
-    // Lazy `if`: `(a (i COND (q . THEN) (q . ELSE)) 1)` keeps exact same `depth` inside `THEN` & `ELSE`!
-    if let ClvmExpr::Pair(h, args) = expr {
-        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
-            if let Some([prog, env_one]) = extract_fixed_args::<2>(args) {
-                if matches!(env_one, ClvmExpr::Atom(b) if b == &[1]) {
-                    if let ClvmExpr::Pair(ih, iargs) = prog {
-                        if matches!(ih.as_ref(), ClvmExpr::Atom(b) if b == &[op::IF]) {
-                            if let Some([cond, qt, qe]) = extract_fixed_args::<3>(iargs) {
-                                scan_open_quotes(cond, depth, freq);
-                                if let Some(tb) = unquote(qt) {
-                                    if !tb.is_nil() {
-                                        scan_open_quotes(&tb, depth, freq);
-                                    }
-                                }
-                                if let Some(eb) = unquote(qe) {
-                                    if !eb.is_nil() {
-                                        scan_open_quotes(&eb, depth, freq);
-                                    }
-                                }
-                                return;
-                            }
-                        }
-                    }
-                }
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        scan_poolable_quotes(cond, freq, scanned_closures);
+        if let Some(tb) = unquote(qt) {
+            if !tb.is_nil() {
+                scan_poolable_quotes(&tb, freq, scanned_closures);
             }
         }
+        if let Some(eb) = unquote(qe) {
+            if !eb.is_nil() {
+                scan_poolable_quotes(&eb, freq, scanned_closures);
+            }
+        }
+        return;
+    }
+
+    if let Some((loop_body, state_expr)) = is_open_loop_trampoline(expr) {
+        scan_poolable_quotes(state_expr, freq, scanned_closures);
+        scan_poolable_quotes(loop_body, freq, scanned_closures);
+        return;
+    }
+
+    if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
+        if rec_body.serialized_len() >= 6 {
+            *freq.entry(rec_body.clone()).or_insert(0) += 1;
+        }
+        scan_poolable_quotes(init_args, freq, scanned_closures);
+        if scanned_closures.insert(rec_body.clone()) {
+            scan_poolable_quotes(rec_body, freq, scanned_closures);
+        }
+        return;
+    }
+
+    if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
+        if helper_body.serialized_len() >= 6 {
+            *freq.entry(helper_body.clone()).or_insert(0) += 1;
+        }
+        scan_poolable_quotes(frame_expr, freq, scanned_closures);
+        if scanned_closures.insert(helper_body.clone()) {
+            scan_poolable_quotes(helper_body, freq, scanned_closures);
+        }
+        return;
     }
 
     if let ClvmExpr::Pair(h, r) = expr {
@@ -1175,8 +1433,67 @@ fn scan_open_quotes(expr: &ClvmExpr, depth: u32, freq: &mut BTreeMap<ClvmExpr, u
         }
         let mut cursor = r.as_ref();
         while let ClvmExpr::Pair(arg, next) = cursor {
-            scan_open_quotes(arg, depth, freq);
+            scan_poolable_quotes(arg, freq, scanned_closures);
             cursor = next;
+        }
+        if !cursor.is_nil() {
+            scan_poolable_quotes(cursor, freq, scanned_closures);
+        }
+    }
+}
+
+fn classify_closure_bodies(
+    expr: &ClvmExpr,
+    rec_bodies: &mut BTreeSet<ClvmExpr>,
+    helper_bodies: &mut BTreeSet<ClvmExpr>,
+) {
+    if let Some((body, val_expr)) = is_open_let_frame(expr) {
+        classify_closure_bodies(val_expr, rec_bodies, helper_bodies);
+        classify_closure_bodies(body, rec_bodies, helper_bodies);
+        return;
+    }
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        classify_closure_bodies(cond, rec_bodies, helper_bodies);
+        if let Some(tb) = unquote(qt) {
+            if !tb.is_nil() {
+                classify_closure_bodies(&tb, rec_bodies, helper_bodies);
+            }
+        }
+        if let Some(eb) = unquote(qe) {
+            if !eb.is_nil() {
+                classify_closure_bodies(&eb, rec_bodies, helper_bodies);
+            }
+        }
+        return;
+    }
+    if let Some((loop_body, state_expr)) = is_open_loop_trampoline(expr) {
+        classify_closure_bodies(state_expr, rec_bodies, helper_bodies);
+        classify_closure_bodies(loop_body, rec_bodies, helper_bodies);
+        return;
+    }
+    if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
+        rec_bodies.insert(rec_body.clone());
+        classify_closure_bodies(init_args, rec_bodies, helper_bodies);
+        classify_closure_bodies(rec_body, rec_bodies, helper_bodies);
+        return;
+    }
+    if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
+        helper_bodies.insert(helper_body.clone());
+        classify_closure_bodies(frame_expr, rec_bodies, helper_bodies);
+        classify_closure_bodies(helper_body, rec_bodies, helper_bodies);
+        return;
+    }
+    if let ClvmExpr::Pair(h, r) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+            return;
+        }
+        let mut cursor = r.as_ref();
+        while let ClvmExpr::Pair(arg, next) = cursor {
+            classify_closure_bodies(arg, rec_bodies, helper_bodies);
+            cursor = next;
+        }
+        if !cursor.is_nil() {
+            classify_closure_bodies(cursor, rec_bodies, helper_bodies);
         }
     }
 }
@@ -1207,14 +1524,88 @@ fn shift_open_path(q: u128, depth: u32) -> u128 {
     }
 }
 
-fn rewrite_with_pool(
-    expr: &ClvmExpr,
-    depth: u32,
-    pool_paths: &BTreeMap<ClvmExpr, u128>,
+fn emit_pooled_rec_trampoline(
+    rec_body: &ClvmExpr,
+    new_init_args: ClvmExpr,
+    cur_pool_path: u128,
+    ctx: &PoolRewriteCtx<'_>,
 ) -> ClvmExpr {
+    let opened = ctx.has_strict_sub_candidate(rec_body);
+    if opened {
+        if let Some(&rel_p) = ctx.pool_paths.get(rec_body) {
+            let abs_rec = ClvmExpr::path(rebase_rel_path(rel_p, cur_pool_path));
+            let self_pair =
+                ClvmExpr::call_op(op::CONS, [abs_rec.clone(), ClvmExpr::path(cur_pool_path)]);
+            return ClvmExpr::call_op(
+                op::APPLY,
+                [
+                    abs_rec,
+                    ClvmExpr::call_op(op::CONS, [self_pair, new_init_args]),
+                ],
+            );
+        }
+        let new_rec = rewrite_rec_body_with_pool(rec_body, 0, ctx);
+        let tramp4 = ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(4), ClvmExpr::path(1)]);
+        let self_pair = ClvmExpr::call_op(
+            op::CONS,
+            [ClvmExpr::quote(new_rec), ClvmExpr::path(cur_pool_path)],
+        );
+        ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::quote(tramp4),
+                ClvmExpr::call_op(op::CONS, [self_pair, new_init_args]),
+            ],
+        )
+    } else if let Some(&rel_p) = ctx.pool_paths.get(rec_body) {
+        let abs_rec = ClvmExpr::path(rebase_rel_path(rel_p, cur_pool_path));
+        ClvmExpr::call_op(
+            op::APPLY,
+            [
+                abs_rec.clone(),
+                ClvmExpr::call_op(op::CONS, [abs_rec, new_init_args]),
+            ],
+        )
+    } else {
+        let tramp2 = ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(2), ClvmExpr::path(1)]);
+        ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::quote(tramp2),
+                ClvmExpr::call_op(op::CONS, [ClvmExpr::quote(rec_body.clone()), new_init_args]),
+            ],
+        )
+    }
+}
+
+fn emit_pooled_helper_apply(
+    helper_body: &ClvmExpr,
+    new_frame: ClvmExpr,
+    cur_pool_path: u128,
+    ctx: &PoolRewriteCtx<'_>,
+) -> ClvmExpr {
+    let opened = ctx.has_strict_sub_candidate(helper_body);
+    if opened {
+        let env_with_pool = ClvmExpr::call_op(op::CONS, [ClvmExpr::path(cur_pool_path), new_frame]);
+        if let Some(&rel_p) = ctx.pool_paths.get(helper_body) {
+            let abs_h = ClvmExpr::path(rebase_rel_path(rel_p, cur_pool_path));
+            ClvmExpr::call_op(op::APPLY, [abs_h, env_with_pool])
+        } else {
+            let new_h = rewrite_open_with_pool(helper_body, 0, ctx);
+            ClvmExpr::call_op(op::APPLY, [ClvmExpr::quote(new_h), env_with_pool])
+        }
+    } else if let Some(&rel_p) = ctx.pool_paths.get(helper_body) {
+        let abs_h = ClvmExpr::path(rebase_rel_path(rel_p, cur_pool_path));
+        ClvmExpr::call_op(op::APPLY, [abs_h, new_frame])
+    } else {
+        ClvmExpr::call_op(op::APPLY, [ClvmExpr::quote(helper_body.clone()), new_frame])
+    }
+}
+
+fn rewrite_open_with_pool(expr: &ClvmExpr, depth: u32, ctx: &PoolRewriteCtx<'_>) -> ClvmExpr {
     if let Some((body, val_expr)) = is_open_let_frame(expr) {
-        let new_val = rewrite_with_pool(val_expr, depth, pool_paths);
-        let new_body = rewrite_with_pool(body, depth + 1, pool_paths);
+        let new_val = rewrite_open_with_pool(val_expr, depth, ctx);
+        let new_body = rewrite_open_with_pool(body, depth + 1, ctx);
         return ClvmExpr::call_op(
             op::APPLY,
             [
@@ -1224,46 +1615,64 @@ fn rewrite_with_pool(
         );
     }
 
-    // Lazy `if` `(a (i COND (q . THEN) (q . ELSE)) 1)`
-    if let ClvmExpr::Pair(h, args) = expr {
-        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
-            if let Some([prog, env_one]) = extract_fixed_args::<2>(args) {
-                if matches!(env_one, ClvmExpr::Atom(b) if b == &[1]) {
-                    if let ClvmExpr::Pair(ih, iargs) = prog {
-                        if matches!(ih.as_ref(), ClvmExpr::Atom(b) if b == &[op::IF]) {
-                            if let Some([cond, qt, qe]) = extract_fixed_args::<3>(iargs) {
-                                let new_c = rewrite_with_pool(cond, depth, pool_paths);
-                                let new_qt = if let Some(tb) = unquote(qt) {
-                                    if tb.is_nil() {
-                                        ClvmExpr::nil()
-                                    } else {
-                                        ClvmExpr::quote(rewrite_with_pool(&tb, depth, pool_paths))
-                                    }
-                                } else {
-                                    rewrite_with_pool(qt, depth, pool_paths)
-                                };
-                                let new_qe = if let Some(eb) = unquote(qe) {
-                                    if eb.is_nil() {
-                                        ClvmExpr::nil()
-                                    } else {
-                                        ClvmExpr::quote(rewrite_with_pool(&eb, depth, pool_paths))
-                                    }
-                                } else {
-                                    rewrite_with_pool(qe, depth, pool_paths)
-                                };
-                                return ClvmExpr::call_op(
-                                    op::APPLY,
-                                    [
-                                        ClvmExpr::call_op(op::IF, [new_c, new_qt, new_qe]),
-                                        ClvmExpr::path(1),
-                                    ],
-                                );
-                            }
-                        }
-                    }
-                }
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        let new_c = rewrite_open_with_pool(cond, depth, ctx);
+        let new_qt = if let Some(tb) = unquote(qt) {
+            if tb.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                ClvmExpr::quote(rewrite_open_with_pool(&tb, depth, ctx))
             }
-        }
+        } else {
+            rewrite_open_with_pool(qt, depth, ctx)
+        };
+        let new_qe = if let Some(eb) = unquote(qe) {
+            if eb.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                ClvmExpr::quote(rewrite_open_with_pool(&eb, depth, ctx))
+            }
+        } else {
+            rewrite_open_with_pool(qe, depth, ctx)
+        };
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::call_op(op::IF, [new_c, new_qt, new_qe]),
+                ClvmExpr::path(1),
+            ],
+        );
+    }
+
+    if let Some((loop_body, state_expr)) = is_open_loop_trampoline(expr) {
+        let new_state = rewrite_open_with_pool(state_expr, depth, ctx);
+        let new_loop_body = rewrite_open_loop_body_with_pool(loop_body, depth, 0, ctx);
+        let tramp2 = ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(2), ClvmExpr::path(1)]);
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::quote(tramp2),
+                ClvmExpr::call_op(
+                    op::CONS,
+                    [
+                        ClvmExpr::quote(new_loop_body),
+                        ClvmExpr::call_op(op::CONS, [new_state, ClvmExpr::path(1)]),
+                    ],
+                ),
+            ],
+        );
+    }
+
+    let cur_pool = pool_base_at_depth(depth);
+
+    if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
+        let new_init = rewrite_open_with_pool(init_args, depth, ctx);
+        return emit_pooled_rec_trampoline(rec_body, new_init, cur_pool, ctx);
+    }
+
+    if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
+        let new_frame = rewrite_open_with_pool(frame_expr, depth, ctx);
+        return emit_pooled_helper_apply(helper_body, new_frame, cur_pool, ctx);
     }
 
     match expr {
@@ -1278,23 +1687,307 @@ fn rewrite_with_pool(
         ClvmExpr::Atom(_) => expr.clone(),
         ClvmExpr::Pair(h, r) => {
             if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
-                if let Some(&rel_p) = pool_paths.get(r.as_ref()) {
-                    let abs_p = rebase_rel_path(rel_p, pool_base_at_depth(depth));
+                if let Some(&rel_p) = ctx.pool_paths.get(r.as_ref()) {
+                    let abs_p = rebase_rel_path(rel_p, cur_pool);
                     return ClvmExpr::path(abs_p);
                 }
-                // Even if this closed function body isn't itself repeated, recursively pool-optimize INSIDE it if closed!
                 return expr.clone();
             }
             let mut items = Vec::new();
             let mut cursor = r.as_ref();
             while let ClvmExpr::Pair(arg, next) = cursor {
-                items.push(rewrite_with_pool(arg, depth, pool_paths));
+                items.push(rewrite_open_with_pool(arg, depth, ctx));
                 cursor = next;
             }
             let tail = if cursor.is_nil() {
                 ClvmExpr::nil()
             } else {
-                rewrite_with_pool(cursor, depth, pool_paths)
+                rewrite_open_with_pool(cursor, depth, ctx)
+            };
+            ClvmExpr::pair((**h).clone(), ClvmExpr::improper_list(items, tail))
+        }
+    }
+}
+
+/// Rewrite a Form-3 recursive body `REC_BODY` whose frame is `((CODE . POOL) . ARGS)`:
+/// - Argument paths rooted at `3` (`(r 1)`) and internal `let` bindings are 100% UNCHANGED!
+/// - At internal `let`-depth `k`, `self_slot = pool_base_at_depth(k)` holds `(CODE . POOL)`:
+///   - `CODE` = `path_first(self_slot)` (`4` at `k = 0`)
+///   - `POOL` = `path_rest(self_slot)` (`6` at `k = 0`)
+fn rewrite_rec_body_with_pool(expr: &ClvmExpr, k: u32, ctx: &PoolRewriteCtx<'_>) -> ClvmExpr {
+    if let Some((body, val_expr)) = is_open_let_frame(expr) {
+        let new_val = rewrite_rec_body_with_pool(val_expr, k, ctx);
+        let new_body = rewrite_rec_body_with_pool(body, k + 1, ctx);
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::quote(new_body),
+                ClvmExpr::call_op(op::CONS, [new_val, ClvmExpr::path(1)]),
+            ],
+        );
+    }
+
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        let new_c = rewrite_rec_body_with_pool(cond, k, ctx);
+        let new_qt = if let Some(tb) = unquote(qt) {
+            if tb.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                ClvmExpr::quote(rewrite_rec_body_with_pool(&tb, k, ctx))
+            }
+        } else {
+            rewrite_rec_body_with_pool(qt, k, ctx)
+        };
+        let new_qe = if let Some(eb) = unquote(qe) {
+            if eb.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                ClvmExpr::quote(rewrite_rec_body_with_pool(&eb, k, ctx))
+            }
+        } else {
+            rewrite_rec_body_with_pool(qe, k, ctx)
+        };
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::call_op(op::IF, [new_c, new_qt, new_qe]),
+                ClvmExpr::path(1),
+            ],
+        );
+    }
+
+    if let Some((loop_body, state_expr)) = is_open_loop_trampoline(expr) {
+        let new_state = rewrite_rec_body_with_pool(state_expr, k, ctx);
+        let new_loop_body = rewrite_rec_body_with_pool(loop_body, k + 2, ctx);
+        let tramp2 = ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(2), ClvmExpr::path(1)]);
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::quote(tramp2),
+                ClvmExpr::call_op(
+                    op::CONS,
+                    [
+                        ClvmExpr::quote(new_loop_body),
+                        ClvmExpr::call_op(op::CONS, [new_state, ClvmExpr::path(1)]),
+                    ],
+                ),
+            ],
+        );
+    }
+
+    let self_slot = pool_base_at_depth(k);
+    let code_path = path_first(self_slot);
+    let cur_pool = path_rest(self_slot);
+
+    if let Some((inner_rec, inner_init)) = is_closed_rec_trampoline(expr) {
+        let new_init = rewrite_rec_body_with_pool(inner_init, k, ctx);
+        return emit_pooled_rec_trampoline(inner_rec, new_init, cur_pool, ctx);
+    }
+
+    if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
+        let new_frame = rewrite_rec_body_with_pool(frame_expr, k, ctx);
+        return emit_pooled_helper_apply(helper_body, new_frame, cur_pool, ctx);
+    }
+
+    // Recursive self-call `(a S NEXT_ENV)` where `S == ClvmExpr::path(self_slot)`:
+    // Replace code target `S` with `code_path`, while preserving `S` inside `NEXT_ENV` (`(c S NEXT_ARGS)`)!
+    if let ClvmExpr::Pair(h, args) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([prog, next_env]) = extract_fixed_args::<2>(args) {
+                let target_self = ClvmExpr::path(self_slot);
+                if prog == &target_self {
+                    let new_env = rewrite_rec_body_with_pool(next_env, k, ctx);
+                    return ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(code_path), new_env]);
+                }
+            }
+        }
+    }
+
+    match expr {
+        ClvmExpr::Atom(_) => expr.clone(),
+        ClvmExpr::Pair(h, r) => {
+            if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+                if let Some(&rel_p) = ctx.pool_paths.get(r.as_ref()) {
+                    let abs_p = rebase_rel_path(rel_p, cur_pool);
+                    return ClvmExpr::path(abs_p);
+                }
+                return expr.clone();
+            }
+            let mut items = Vec::new();
+            let mut cursor = r.as_ref();
+            while let ClvmExpr::Pair(arg, next) = cursor {
+                items.push(rewrite_rec_body_with_pool(arg, k, ctx));
+                cursor = next;
+            }
+            let tail = if cursor.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                rewrite_rec_body_with_pool(cursor, k, ctx)
+            };
+            ClvmExpr::pair((**h).clone(), ClvmExpr::improper_list(items, tail))
+        }
+    }
+}
+
+fn extract_loop_self_step(expr: &ClvmExpr, loop_self: u128, outer_ptr: u128) -> Option<&ClvmExpr> {
+    if let ClvmExpr::Pair(ah, aargs) = expr {
+        if matches!(ah.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([prog, env_arg]) = extract_fixed_args::<2>(aargs) {
+                if prog == &ClvmExpr::path(loop_self) {
+                    if let ClvmExpr::Pair(ch1, cargs1) = env_arg {
+                        if matches!(ch1.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+                            if let Some([self_arg, rest_arg]) = extract_fixed_args::<2>(cargs1) {
+                                if self_arg == &ClvmExpr::path(loop_self) {
+                                    if let ClvmExpr::Pair(ch2, cargs2) = rest_arg {
+                                        if matches!(ch2.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                                        {
+                                            if let Some([next_state, tail_ptr]) =
+                                                extract_fixed_args::<2>(cargs2)
+                                            {
+                                                if tail_ptr == &ClvmExpr::path(outer_ptr) {
+                                                    return Some(next_state);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_open_loop_body_with_pool(
+    expr: &ClvmExpr,
+    outer_depth: u32,
+    m: u32,
+    ctx: &PoolRewriteCtx<'_>,
+) -> ClvmExpr {
+    let total_depth = outer_depth + 2 + m;
+
+    if let Some((body, val_expr)) = is_open_let_frame(expr) {
+        let new_val = rewrite_open_loop_body_with_pool(val_expr, outer_depth, m, ctx);
+        let new_body = rewrite_open_loop_body_with_pool(body, outer_depth, m + 1, ctx);
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::quote(new_body),
+                ClvmExpr::call_op(op::CONS, [new_val, ClvmExpr::path(1)]),
+            ],
+        );
+    }
+
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        let new_c = rewrite_open_loop_body_with_pool(cond, outer_depth, m, ctx);
+        let new_qt = if let Some(tb) = unquote(qt) {
+            if tb.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                ClvmExpr::quote(rewrite_open_loop_body_with_pool(&tb, outer_depth, m, ctx))
+            }
+        } else {
+            rewrite_open_loop_body_with_pool(qt, outer_depth, m, ctx)
+        };
+        let new_qe = if let Some(eb) = unquote(qe) {
+            if eb.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                ClvmExpr::quote(rewrite_open_loop_body_with_pool(&eb, outer_depth, m, ctx))
+            }
+        } else {
+            rewrite_open_loop_body_with_pool(qe, outer_depth, m, ctx)
+        };
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::call_op(op::IF, [new_c, new_qt, new_qe]),
+                ClvmExpr::path(1),
+            ],
+        );
+    }
+
+    if let Some((inner_loop, inner_state)) = is_open_loop_trampoline(expr) {
+        let new_state = rewrite_open_loop_body_with_pool(inner_state, outer_depth, m, ctx);
+        let new_inner = rewrite_open_loop_body_with_pool(inner_loop, total_depth, 0, ctx);
+        let tramp2 = ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(2), ClvmExpr::path(1)]);
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::quote(tramp2),
+                ClvmExpr::call_op(
+                    op::CONS,
+                    [
+                        ClvmExpr::quote(new_inner),
+                        ClvmExpr::call_op(op::CONS, [new_state, ClvmExpr::path(1)]),
+                    ],
+                ),
+            ],
+        );
+    }
+
+    let loop_self = pool_base_at_depth(m);
+    let outer_ptr = (7u128 << m) | ((1u128 << m) - 1);
+    if let Some(next_state) = extract_loop_self_step(expr, loop_self, outer_ptr) {
+        let new_next = rewrite_open_loop_body_with_pool(next_state, outer_depth, m, ctx);
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::path(loop_self),
+                ClvmExpr::call_op(
+                    op::CONS,
+                    [
+                        ClvmExpr::path(loop_self),
+                        ClvmExpr::call_op(op::CONS, [new_next, ClvmExpr::path(outer_ptr)]),
+                    ],
+                ),
+            ],
+        );
+    }
+
+    let cur_pool = pool_base_at_depth(total_depth);
+
+    if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
+        let new_init = rewrite_open_loop_body_with_pool(init_args, outer_depth, m, ctx);
+        return emit_pooled_rec_trampoline(rec_body, new_init, cur_pool, ctx);
+    }
+
+    if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
+        let new_frame = rewrite_open_loop_body_with_pool(frame_expr, outer_depth, m, ctx);
+        return emit_pooled_helper_apply(helper_body, new_frame, cur_pool, ctx);
+    }
+
+    match expr {
+        ClvmExpr::Atom(b) if !b.is_empty() => {
+            let v = decode_clvm_int(b);
+            if v >= 1 {
+                ClvmExpr::path(shift_open_path(v as u128, total_depth))
+            } else {
+                expr.clone()
+            }
+        }
+        ClvmExpr::Atom(_) => expr.clone(),
+        ClvmExpr::Pair(h, r) => {
+            if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+                if let Some(&rel_p) = ctx.pool_paths.get(r.as_ref()) {
+                    let abs_p = rebase_rel_path(rel_p, cur_pool);
+                    return ClvmExpr::path(abs_p);
+                }
+                return expr.clone();
+            }
+            let mut items = Vec::new();
+            let mut cursor = r.as_ref();
+            while let ClvmExpr::Pair(arg, next) = cursor {
+                items.push(rewrite_open_loop_body_with_pool(arg, outer_depth, m, ctx));
+                cursor = next;
+            }
+            let tail = if cursor.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                rewrite_open_loop_body_with_pool(cursor, outer_depth, m, ctx)
             };
             ClvmExpr::pair((**h).clone(), ClvmExpr::improper_list(items, tail))
         }

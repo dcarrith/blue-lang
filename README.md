@@ -18,17 +18,23 @@ Blue fuses **Blood's** core language innovations—explicit typed effects (`need
 
 ## Verified Benchmark Results (`chia-dao-v1` Golden Corpus, `clvmr 0.22.0`)
 
-| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.5.5`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
+Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.6.0`** compiles to **`25,548 B`** total — outperforming both **Chialisp 26 (`31,764 B`, `-19.57%`)** and **Rue `0.13.1` (`25,554 B`)**, with **`34,485,849`** mean total mempool cost (`-15.82%` vs. Chialisp 26, `-0.28%` vs. Rue `0.13.1`).
+
+| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.6.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | [`dao_mint_eve`](examples/chia_dao_v1/dao_mint_eve.blue) | `273 B` | `192 B` | **`166 B`** | **`-39.19%`** | **`-13.54%`** |
 | [`dao_vault_payout`](examples/chia_dao_v1/dao_vault_payout.blue) | `417 B` | `288 B` | **`232 B`** | **`-44.36%`** | **`-19.44%`** |
-| [`dao_escrow`](examples/chia_dao_v1/dao_escrow.blue) (`0` `unchecked_cast`s) | `2,550 B` | `2,020 B` | **`1,994 B`** | **`-21.80%`** | **`-1.29%`** |
-| **Total (3 Reference Modules)** | `3,240 B` | `2,500 B` | **`2,392 B`** | **`-26.17%`** | **`-4.32%`** |
+| [`dao_escrow`](examples/chia_dao_v1/dao_escrow.blue) (`0` `unchecked_cast`s) | `2,550 B` | `2,020 B` | **`2,010 B`** | **`-21.18%`** | **`-0.50%`** |
+| [`dao_proposal`](examples/chia_dao_v1/dao_proposal.blue) | `4,701 B` | `3,755 B` | **`3,648 B`** | **`-22.40%`** | **`-2.85%`** |
+| [`dao_treasury`](examples/chia_dao_v1/dao_treasury.blue) | `6,156 B` | `4,861 B` | **`4,660 B`** | **`-24.30%`** | **`-4.13%`** |
+| [`dao_shrincs_member`](examples/chia_dao_v1/dao_shrincs_member.blue) (Post-Quantum) | `4,846 B` | `3,861 B` | **`3,829 B`** | **`-20.99%`** | **`-0.83%`** |
+| **All 13 Core `chia-dao-v1` Modules** | `31,764 B` | `25,554 B` | **`25,548 B`** | **`-19.57%`** | **`-0.02%`** |
 
 - **Runtime CLVM & Total Mempool Cost (`Exec + 12,000/Byte`):**
   - `dao_mint_eve` (Single Mint): **`-8.97%` raw CLVM exec cost** (`3,980` → `3,623`), **`-9.63%` total mempool cost** vs. Rue `0.13.1` (`100%` byte-for-byte identical consensus conditions).
   - `dao_vault_payout` (4-Recipient Split + Change): **`-9.53%` raw CLVM exec cost** (`16,711` → `15,118`), **`-10.83%` total mempool cost** vs. Rue `0.13.1`.
-  - `dao_escrow` (Tranche Release): **`-6.42%` raw CLVM exec cost** (`95,390` → `89,262`), **`-1.18%` total mempool cost** vs. Rue `0.13.1` — with **`0` `unchecked_cast`s** (`7` Layer-1 union guards formally proven crash-subsumed by Z3).
+  - `dao_escrow` (Tranche Release): **`-8.80%` raw CLVM exec cost** (`95,390` → `86,993`), **`-0.48%` total mempool cost** vs. Rue `0.13.1` — with **`0` `unchecked_cast`s** (Layer-1 union guards formally proven crash-subsumed by Z3).
+  - `dao_treasury` (Governance Execute + Quorum Snapshot): **`-11.89%` raw CLVM exec cost** (`285,744` → `251,784`), **`-3.73%` total mempool cost** vs. Rue `0.13.1` (`-22.16%` vs. Chialisp 26).
 - **Compiler & Z3 Proof Velocity:**
   - Cold Build + Z3 SMT Verification + E-Graph Saturation (3 modules): **`150.7 ms`** (vs. `1,407.8 ms` in `rue-cli 0.13.1` — **`9.3x` faster** while also proving formal Z3 invariants).
   - Content-Addressed Incremental Store Hit: **`0.16 ms`** across all 3 modules (`< 0.1 ms` per module).
@@ -68,7 +74,7 @@ cargo run -p blue-cli -- inspect examples/chia_dao_v1/dao_vault_payout.blue
 # 7. Migrate an existing Rue 0.13.x puzzle into idiomatic Blue
 cargo run -p blue-cli -- migrate /path/to/puzzle.rue -o migrated.blue
 
-# 8. Run 3-way consensus benchmark (Chialisp 26 vs. Rue 0.13.1 vs. Blue 0.5.5)
+# 8. Run 3-way consensus benchmark (Chialisp 26 vs. Rue 0.13.1 vs. Blue 0.6.0)
 cargo run --release -p blue-cli -- bench
 ```
 

@@ -2,7 +2,8 @@
 // ===========================================================================
 // Permissionless CAT2 issuance eve puzzle (`chia-dao-v1` Module #9) in Blue.
 // Demonstrates Blood-style `needs`/`fails` capabilities, 7-byte `(a 2 1)`
-// identity trampoline, and totality-guided strict `i` lowering.
+// identity trampoline, Z3 positive-issuance verification, and totality-guided
+// strict `i` lowering.
 // ===========================================================================
 
 export struct MintOutput {

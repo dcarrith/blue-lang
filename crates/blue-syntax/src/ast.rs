@@ -76,6 +76,8 @@ pub enum PuzzleAbi {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Param {
     pub is_curried: bool,
+    #[serde(default)]
+    pub is_rest_spread: bool,
     pub name: String,
     pub ty: TypeExpr,
 }
@@ -127,6 +129,10 @@ pub enum TypeExpr {
     List(Box<TypeExpr>),
     Tuple(Vec<TypeExpr>),
     Union(Vec<TypeExpr>),
+    Fn {
+        params: Vec<Param>,
+        ret: Box<TypeExpr>,
+    },
 }
 
 impl TypeExpr {
@@ -145,6 +151,16 @@ impl TypeExpr {
                 .map(Self::display_name)
                 .collect::<Vec<_>>()
                 .join(" | "),
+            Self::Fn { params, ret } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| {
+                        let dots = if p.is_rest_spread { "..." } else { "" };
+                        format!("{dots}{}: {}", p.name, p.ty.display_name())
+                    })
+                    .collect();
+                format!("fn({}) -> {}", ps.join(", "), ret.display_name())
+            }
         }
     }
 }
@@ -199,6 +215,10 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Mod,
+    Shl,
+    Shr,
+    UShr,
     Eq,
     Ne,
     Gt,
@@ -208,6 +228,8 @@ pub enum BinOp {
     BitAnd,
     BitOr,
     BitXor,
+    LogAnd,
+    LogOr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +265,17 @@ pub enum Expr {
         base: Box<Expr>,
         field: String,
     },
+    /// Byte indexing `s[i]` -> `(substr s i (+ i 1))`.
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// Byte slice `s[a..b]`, `s[..b]`, `s[a..]` -> `(substr s ...)`.
+    Slice {
+        base: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+    },
     /// Type test `x is nil` or `x is StructName` (eligible for Z3 crash-subsumption erasure!).
     IsType {
         expr: Box<Expr>,
@@ -255,6 +288,11 @@ pub enum Expr {
     Call {
         callee: String,
         args: Vec<Expr>,
+    },
+    /// First-class CLVM closure / delegated puzzle application `callee(a, ...rest)`.
+    Invoke {
+        callee: Box<Expr>,
+        args: Vec<ListItem>,
     },
     StructInit {
         name: String,
@@ -277,6 +315,14 @@ pub enum Expr {
         list_expr: Box<Expr>,
         acc_var: String,
         init_expr: Box<Expr>,
+        body_stmts: Vec<Stmt>,
+        result_expr: Box<Expr>,
+    },
+    /// List comprehension / filter-map: `for item in list [if cond] { stmts... elem_expr }`
+    ForMap {
+        item_var: String,
+        list_expr: Box<Expr>,
+        filter_cond: Option<Box<Expr>>,
         body_stmts: Vec<Stmt>,
         result_expr: Box<Expr>,
     },

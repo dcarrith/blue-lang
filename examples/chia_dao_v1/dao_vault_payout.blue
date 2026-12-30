@@ -2,8 +2,8 @@
 // ===========================================================================
 // Anti-skimming DAO vault delegated payout puzzle (`chia-dao-v1` Module #7).
 // Demonstrates Z3 value-conservation verification (`no_value_skimming`),
-// automatic destination-passing `needs` condition fusion (eliminating Rue's
-// manual `PayAccumulator` heap struct), and loop-invariant improper-tail sharing.
+// automatic destination-passing `needs` condition fusion, and loop-invariant
+// improper-tail sharing.
 // ===========================================================================
 
 export struct PayoutSpec {

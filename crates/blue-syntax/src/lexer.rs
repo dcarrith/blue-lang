@@ -55,21 +55,29 @@ pub enum TokenKind {
     ColonColon,
     Semi,
     Dot,
+    DotDot,
     DotDotDot,
-    Arrow,  // ->
-    Eq,     // =
-    EqEq,   // ==
-    BangEq, // !=
+    Arrow,    // ->
+    FatArrow, // =>
+    Eq,       // =
+    EqEq,     // ==
+    BangEq,   // !=
     Gt,
     Ge,
     Lt,
     Le,
+    LtLt,   // <<
+    GtGt,   // >>
+    GtGtGt, // >>>
     Plus,
     Minus,
     Star,
     Slash,
+    Percent,
     Amp,
+    AmpAmp,
     Pipe,
+    PipePipe,
     Caret,
     Bang,
     Question,
@@ -196,9 +204,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 if raw.is_empty() {
                     return Err(format!("empty hex literal at {line}:{start_col}"));
                 }
-                // Short hex (`<= 8` hex chars) that isn't even-32-byte hash: if odd length or <= 8 digits,
-                // parse as integer if <= 16 chars and odd/small, UNLESS 64 chars (Bytes32) or 96 chars (PublicKey).
-                if raw.len() >= 16 && raw.len() % 2 == 0 {
+                // Preserve exact big-endian bytes for hashes/pubkeys (`>= 16` hex digits) AND
+                // explicit leading-zero byte buffers (`0x00`, `0x0000`, `0x00000000` in SHRINCS).
+                if raw.len().is_multiple_of(2) && (raw.len() >= 16 || raw.starts_with("00")) {
                     let decoded = hex::decode(&raw)
                         .map_err(|e| format!("invalid hex literal at {line}:{start_col}: {e}"))?;
                     tokens.push(Token {
@@ -279,27 +287,39 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
         }
 
         // Multi-char operators
-        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"..." {
-            i += 3;
-            col += 3;
-            tokens.push(Token {
-                kind: TokenKind::DotDotDot,
-                span: make_span(i),
-            });
-            continue;
+        if i + 2 < bytes.len() {
+            let three = &bytes[i..i + 3];
+            let matched3 = match three {
+                b"..." => Some(TokenKind::DotDotDot),
+                b">>>" => Some(TokenKind::GtGtGt),
+                _ => None,
+            };
+            if let Some(kind) = matched3 {
+                i += 3;
+                col += 3;
+                tokens.push(Token {
+                    kind,
+                    span: make_span(i),
+                });
+                continue;
+            }
         }
 
         if i + 1 < bytes.len() {
             let two = &bytes[i..i + 2];
             let matched = match two {
+                b".." => Some(TokenKind::DotDot),
                 b"::" => Some(TokenKind::ColonColon),
                 b"->" => Some(TokenKind::Arrow),
+                b"=>" => Some(TokenKind::FatArrow),
                 b"==" => Some(TokenKind::EqEq),
                 b"!=" => Some(TokenKind::BangEq),
                 b">=" => Some(TokenKind::Ge),
                 b"<=" => Some(TokenKind::Le),
-                b"&&" => Some(TokenKind::Amp),
-                b"||" => Some(TokenKind::Pipe),
+                b"<<" => Some(TokenKind::LtLt),
+                b">>" => Some(TokenKind::GtGt),
+                b"&&" => Some(TokenKind::AmpAmp),
+                b"||" => Some(TokenKind::PipePipe),
                 _ => None,
             };
             if let Some(kind) = matched {
@@ -331,6 +351,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             b'-' => TokenKind::Minus,
             b'*' => TokenKind::Star,
             b'/' => TokenKind::Slash,
+            b'%' => TokenKind::Percent,
             b'&' => TokenKind::Amp,
             b'|' => TokenKind::Pipe,
             b'^' => TokenKind::Caret,

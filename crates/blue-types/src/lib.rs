@@ -35,11 +35,14 @@ pub fn condition_capability(struct_name: &str) -> Option<&'static str> {
         "AssertMyPuzzleHash" => Some("Coin.AssertPuzzleHash"),
         "AssertMyParentId" => Some("Coin.AssertParentId"),
         "AssertMyCoinId" => Some("Coin.AssertCoinId"),
+        "AssertEphemeral" => Some("Coin.AssertEphemeral"),
         "ReceiveMessage" => Some("Msg.Receive"),
         "SendMessage" => Some("Msg.Send"),
         "AggSigMe" => Some("Sig.AggSigMe"),
         "AggSigUnsafe" => Some("Sig.AggSigUnsafe"),
-        "AssertSecondsRelative"
+        "AssertMyBirthSeconds"
+        | "AssertMyBirthHeight"
+        | "AssertSecondsRelative"
         | "AssertSecondsAbsolute"
         | "AssertHeightRelative"
         | "AssertHeightAbsolute"
@@ -386,8 +389,29 @@ fn check_expr(expr: &Expr, line: usize, ctx: &mut FnCheckCtx<'_>) {
                 check_expr(base, line, ctx);
             }
         }
+        Expr::Index { base, index } => {
+            check_expr(base, line, ctx);
+            check_expr(index, line, ctx);
+        }
+        Expr::Slice { base, start, end } => {
+            check_expr(base, line, ctx);
+            if let Some(s) = start {
+                check_expr(s, line, ctx);
+            }
+            if let Some(e) = end {
+                check_expr(e, line, ctx);
+            }
+        }
         Expr::IsType { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
             check_expr(inner, line, ctx)
+        }
+        Expr::Invoke { callee, args } => {
+            check_expr(callee, line, ctx);
+            for item in args {
+                match item {
+                    ListItem::Elem(e) | ListItem::Spread(e) => check_expr(e, line, ctx),
+                }
+            }
         }
         Expr::Call { callee, args } => {
             for a in args {
@@ -445,6 +469,20 @@ fn check_expr(expr: &Expr, line: usize, ctx: &mut FnCheckCtx<'_>) {
         } => {
             check_expr(list_expr, line, ctx);
             check_expr(init_expr, line, ctx);
+            let _ = check_block(body_stmts, ctx);
+            check_expr(result_expr, line, ctx);
+        }
+        Expr::ForMap {
+            list_expr,
+            filter_cond,
+            body_stmts,
+            result_expr,
+            ..
+        } => {
+            check_expr(list_expr, line, ctx);
+            if let Some(fc) = filter_cond {
+                check_expr(fc, line, ctx);
+            }
             let _ = check_block(body_stmts, ctx);
             check_expr(result_expr, line, ctx);
         }

@@ -37,7 +37,10 @@ pub mod op {
     pub const SUB: u8 = 17; // -
     pub const MUL: u8 = 18; // *
     pub const DIV: u8 = 19; // /
+    pub const DIVMOD: u8 = 20; // divmod
     pub const GT: u8 = 21; // >
+    pub const ASH: u8 = 22; // ash
+    pub const LSH: u8 = 23; // lsh
     pub const LOGAND: u8 = 24; // logand
     pub const LOGIOR: u8 = 25; // logior
     pub const LOGXOR: u8 = 26; // logxor
@@ -205,25 +208,47 @@ impl ClvmExpr {
 
     /// Readable LISP disassembly for `blue inspect`.
     pub fn disassemble(&self) -> String {
+        self.disassemble_pos(false)
+    }
+
+    fn disassemble_pos(&self, is_op_head: bool) -> String {
         match self {
             Self::Atom(b) if b.is_empty() => "()".to_string(),
-            Self::Atom(b) if b.len() == 1 && b[0] <= 34 => match b[0] {
-                op::QUOTE => "q".to_string(),
-                op::APPLY => "a".to_string(),
-                op::IF => "i".to_string(),
-                op::CONS => "c".to_string(),
-                op::FIRST => "f".to_string(),
-                op::REST => "r".to_string(),
-                op::LISTP => "l".to_string(),
-                op::RAISE => "x".to_string(),
-                op::EQ => "=".to_string(),
-                op::SHA256 => "sha256".to_string(),
-                op::ADD => "+".to_string(),
-                op::SUB => "-".to_string(),
-                op::MUL => "*".to_string(),
-                op::GT => ">".to_string(),
-                v => format!("{v}"),
-            },
+            Self::Atom(b) if is_op_head && b.len() == 1 && (b[0] <= 34 || b[0] == op::COINID) => {
+                match b[0] {
+                    op::QUOTE => "q".to_string(),
+                    op::APPLY => "a".to_string(),
+                    op::IF => "i".to_string(),
+                    op::CONS => "c".to_string(),
+                    op::FIRST => "f".to_string(),
+                    op::REST => "r".to_string(),
+                    op::LISTP => "l".to_string(),
+                    op::RAISE => "x".to_string(),
+                    op::EQ => "=".to_string(),
+                    op::GT_BYTES => ">s".to_string(),
+                    op::SHA256 => "sha256".to_string(),
+                    op::SUBSTR => "substr".to_string(),
+                    op::STRLEN => "strlen".to_string(),
+                    op::CONCAT => "concat".to_string(),
+                    op::ADD => "+".to_string(),
+                    op::SUB => "-".to_string(),
+                    op::MUL => "*".to_string(),
+                    op::DIV => "/".to_string(),
+                    op::DIVMOD => "divmod".to_string(),
+                    op::GT => ">".to_string(),
+                    op::ASH => "ash".to_string(),
+                    op::LSH => "lsh".to_string(),
+                    op::LOGAND => "logand".to_string(),
+                    op::LOGIOR => "logior".to_string(),
+                    op::LOGXOR => "logxor".to_string(),
+                    op::LOGNOT => "lognot".to_string(),
+                    op::NOT => "not".to_string(),
+                    op::ANY => "any".to_string(),
+                    op::ALL => "all".to_string(),
+                    op::COINID => "coinid".to_string(),
+                    v => format!("{v}"),
+                }
+            }
             Self::Atom(b) => {
                 if b.len() <= 8 {
                     format!("{}", decode_clvm_int(b))
@@ -233,18 +258,18 @@ impl ClvmExpr {
             }
             Self::Pair(l, r) => {
                 if matches!(l.as_ref(), Self::Atom(b) if b == &[op::QUOTE]) {
-                    return format!("(q . {})", r.disassemble());
+                    return format!("(q . {})", r.disassemble_pos(false));
                 }
-                let mut items = vec![l.disassemble()];
+                let mut items = vec![l.disassemble_pos(true)];
                 let mut cursor = r.as_ref();
                 while let Self::Pair(cl, cr) = cursor {
-                    items.push(cl.disassemble());
+                    items.push(cl.disassemble_pos(false));
                     cursor = cr.as_ref();
                 }
                 if cursor.is_nil() {
                     format!("({})", items.join(" "))
                 } else {
-                    format!("({} . {})", items.join(" "), cursor.disassemble())
+                    format!("({} . {})", items.join(" "), cursor.disassemble_pos(false))
                 }
             }
         }

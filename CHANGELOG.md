@@ -5,6 +5,16 @@ All notable changes to **Blue** (`blue-lang`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-30
+
+### Added
+- Complete 15-puzzle **Chia DAO Standard (`chia-dao-v1`)** + **Daether (`aether_*`)** reference suite in `examples/chia_dao_v1/` (`18` `.blue` modules including shared `dao_lib.blue`, `lockup_lib.blue`, and post-quantum `shrincs_lib.blue`), passing `140/140` `chia_rs` `MEMPOOL_MODE` consensus & adversarial tests, `31/31` exact condition-set equivalence scenarios, and live SpendBundle execution on Chia `testnet11`.
+- Cross-module `import <module>::*;` resolution (`load_module_with_imports`), `inline fn` / `inline const`, spread struct rest fields (`...tail`), hexadecimal integer literals, and `Bytes32 | nil` union narrowing across `blue-syntax`, `blue-types`, `blue-hir`, `blue-codegen`, `blue-migrate`, and `blue-cli`.
+
+### Changed
+- Upgraded `blue-egraph` zero-allocation `(CODE . POOL)` pair-slot constant-pool hoisting with open-loop `for ... fold` / `for ... map` pool rebasing (`is_open_loop_trampoline` + `rewrite_open_loop_body_with_pool`), compiling all 13 core `chia-dao-v1` puzzles to **`25,548 B`** total — smaller than both **Rue `0.13.1` (`25,554 B`)** and **Chialisp 26 (`31,764 B`, `-19.57%`)**, with **`34,485,849`** mean total mempool cost across 31 spend scenarios (`-15.82%` vs. Chialisp 26, `-0.28%` vs. Rue `0.13.1`).
+- Added entry-point reachability pruning (`prune_unreachable_fns`), straight-line `inline fn` direct expression substitution, and `total_curry_args >= 3` `Q_CURRY` combinator gating in `blue-hir`.
+
 ## [0.5.5] - 2026-12-29
 
 ### Added
