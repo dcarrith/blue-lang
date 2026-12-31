@@ -504,7 +504,7 @@ fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode) -> Result<(), String> {
     let ast = load_module_with_imports(file)?;
     let canonical_ir = serde_json::to_vec(&ast).map_err(|e| e.to_string())?;
 
-    let mut store = IncrementalStore::open(".blue-cache")?;
+    let mut store = IncrementalStore::open_resilient(".blue-cache");
     let key =
         IncrementalStore::compute_key(&format!("blue-{COMPILER_VER}"), opt.tag(), &canonical_ir);
     let cache_hit = store.get(&key).is_some();

@@ -32,10 +32,43 @@ impl IncrementalStore {
         let dir = root_dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create incremental store {}: {e}", dir.display()))?;
+        let probe_path = dir.join(format!(".write-probe-{}", std::process::id()));
+        fs::write(&probe_path, b"ok").map_err(|e| {
+            format!(
+                "incremental store {} is not writable: {e}",
+                dir.display()
+            )
+        })?;
+        let _ = fs::remove_file(&probe_path);
         Ok(Self {
             root_dir: Some(dir),
             memory_cache: BTreeMap::new(),
         })
+    }
+
+    /// Opens an incremental cache store honoring `BLUE_CACHE_DIR` and falling back
+    /// transparently to `std::env::temp_dir().join("blue-cache")` or `Self::in_memory()`
+    /// when running inside a `readOnlyRootFilesystem: true` container or sandbox (`EROFS`).
+    pub fn open_resilient(preferred_dir: impl AsRef<Path>) -> Self {
+        if let Ok(raw_env) = std::env::var("BLUE_CACHE_DIR") {
+            let trimmed = raw_env.trim();
+            if trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("memory")
+                || trimmed == "0"
+            {
+                return Self::in_memory();
+            }
+            if !trimmed.is_empty() {
+                if let Ok(store) = Self::open(PathBuf::from(trimmed)) {
+                    return store;
+                }
+            }
+        } else if let Ok(store) = Self::open(preferred_dir) {
+            return store;
+        }
+
+        let tmp_fallback = std::env::temp_dir().join("blue-cache");
+        Self::open(tmp_fallback).unwrap_or_else(|_| Self::in_memory())
     }
 
     pub fn in_memory() -> Self {
@@ -76,10 +109,53 @@ impl IncrementalStore {
             let path = dir.join(format!("{key}.json"));
             let json = serde_json::to_vec_pretty(&artifact)
                 .map_err(|e| format!("serialize cache entry failed: {e}"))?;
-            fs::write(&path, json)
-                .map_err(|e| format!("write cache entry {} failed: {e}", path.display()))?;
+            if let Err(err) = fs::write(&path, json) {
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(30)
+                {
+                    self.root_dir = None;
+                } else {
+                    return Err(format!("write cache entry {} failed: {err}", path.display()));
+                }
+            }
         }
         self.memory_cache.insert(key, artifact);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_artifact(hash: &str) -> CachedArtifact {
+        CachedArtifact {
+            content_hash: hash.to_string(),
+            module_name: "demo".to_string(),
+            mod_hash: "aa".repeat(32),
+            clvm_hex: "80".to_string(),
+            puzzle_bytes: 1,
+            verified_invariants: vec!["inv".to_string()],
+            erased_guards: 0,
+        }
+    }
+
+    #[test]
+    fn open_resilient_falls_back_when_target_is_unwritable() {
+        // `/dev/null/impossible-subdir` cannot be created on Unix (`ENOTDIR` / `EROFS` class),
+        // exercising automatic fallback to `temp_dir()/blue-cache` or `in_memory()`.
+        let mut store = IncrementalStore::open_resilient("/dev/null/blue-readonly-cache");
+        let key = IncrementalStore::compute_key("blue-0.12.1", "mempool", b"ast");
+        store.put(sample_artifact(&key)).expect("put succeeds via resilient fallback");
+        assert!(store.get(&key).is_some());
+    }
+
+    #[test]
+    fn in_memory_store_round_trips_artifacts() {
+        let mut store = IncrementalStore::in_memory();
+        let key = IncrementalStore::compute_key("blue-0.12.1", "size", b"ir");
+        assert!(store.get(&key).is_none());
+        store.put(sample_artifact(&key)).expect("in-memory put");
+        assert_eq!(store.get(&key).unwrap().clvm_hex, "80");
     }
 }
