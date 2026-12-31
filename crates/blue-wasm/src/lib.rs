@@ -5,7 +5,7 @@
 //! runs the REAL Rust `Blue` compiler, `clvmr 0.22.0` consensus VM profiler, `blue-fmt`, `blue-lint`,
 //! `blue test`, and `blue migrate` natively in the browser with 0 `wasm-bindgen-cli` version lock!
 
-use blue_clvm::{COST_PER_BYTE, MAX_BLOCK_COST};
+use blue_clvm::{trace_puzzle_execution, ClvmExpr, COST_PER_BYTE, MAX_BLOCK_COST};
 use blue_codegen::{generate_chip0043_abi, generate_rust_driver, generate_ts_driver};
 use blue_egraph::OptConfig;
 use blue_fmt::format_source;
@@ -37,6 +37,15 @@ pub enum WasmRequest {
     },
     MigrateRue {
         rue_source: String,
+    },
+    TraceExecution {
+        puzzle_hex: Option<String>,
+        solution_hex: Option<String>,
+        source: Option<String>,
+        module_name: Option<String>,
+        curried_args_hex: Option<Vec<String>>,
+        opt_mode: Option<String>,
+        max_steps: Option<usize>,
     },
 }
 
@@ -158,7 +167,156 @@ pub fn handle_json_request(req_json: &str) -> String {
             })
             .to_string(),
         },
+        Ok(WasmRequest::TraceExecution {
+            puzzle_hex,
+            solution_hex,
+            source,
+            module_name,
+            curried_args_hex,
+            opt_mode,
+            max_steps,
+        }) => match handle_trace_execution(
+            puzzle_hex.as_deref(),
+            solution_hex.as_deref(),
+            source.as_deref(),
+            module_name.as_deref(),
+            curried_args_hex.as_deref(),
+            opt_mode.as_deref(),
+            max_steps.unwrap_or(640),
+        ) {
+            Ok(val) => val.to_string(),
+            Err(err) => serde_json::json!({
+                "ok": false,
+                "compiler": concat!("Blue/", env!("CARGO_PKG_VERSION")),
+                "error": err
+            })
+            .to_string(),
+        },
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceLineAnchor {
+    line: usize,
+    tag: String,
+    snippet: String,
+}
+
+fn extract_source_anchors(src: &str) -> Vec<SourceLineAnchor> {
+    let mut out = Vec::new();
+    for (idx, raw_line) in src.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let tag = if trimmed.contains("CreateCoin") || trimmed.contains("advance(") {
+            Some("CREATE_COIN")
+        } else if trimmed.contains("AggSigMe") {
+            Some("AGG_SIG_ME")
+        } else if trimmed.contains("AggSigUnsafe") {
+            Some("AGG_SIG_UNSAFE")
+        } else if trimmed.contains("ReserveFee") {
+            Some("RESERVE_FEE")
+        } else if trimmed.contains("CreateCoinAnnouncement") {
+            Some("CREATE_COIN_ANNOUNCEMENT")
+        } else if trimmed.contains("AssertCoinAnnouncement") {
+            Some("ASSERT_COIN_ANNOUNCEMENT")
+        } else if trimmed.contains("CreatePuzzleAnnouncement") {
+            Some("CREATE_PUZZLE_ANNOUNCEMENT")
+        } else if trimmed.contains("AssertPuzzleAnnouncement") {
+            Some("ASSERT_PUZZLE_ANNOUNCEMENT")
+        } else if trimmed.contains("AssertMyAmount") {
+            Some("ASSERT_MY_AMOUNT")
+        } else if trimmed.contains("AssertMyCoinId") {
+            Some("ASSERT_MY_COIN_ID")
+        } else if trimmed.contains("AssertMyPuzzlehash") {
+            Some("ASSERT_MY_PUZZLEHASH")
+        } else if trimmed.contains("AssertMyParentId") {
+            Some("ASSERT_MY_PARENT_ID")
+        } else if trimmed.contains("AssertSecondsRelative") {
+            Some("ASSERT_SECONDS_RELATIVE")
+        } else if trimmed.contains("AssertHeightRelative") {
+            Some("ASSERT_HEIGHT_RELATIVE")
+        } else if trimmed.contains("melt(") {
+            Some("MELT_SINGLETON")
+        } else if trimmed.starts_with("assert ") {
+            Some("GUARD_ASSERT")
+        } else if trimmed.starts_with("verify ") {
+            Some("Z3_VERIFY")
+        } else if trimmed.contains("sha256") || trimmed.contains("curry_tree_hash") {
+            Some("HASH_COMMIT")
+        } else if trimmed.starts_with("export fn ") || trimmed.starts_with("fn ") {
+            Some("ENTRYPOINT")
+        } else if trimmed.starts_with("let ") {
+            Some("BINDING")
+        } else {
+            None
+        };
+        if let Some(t) = tag {
+            out.push(SourceLineAnchor {
+                line: idx + 1,
+                tag: t.to_string(),
+                snippet: trimmed.chars().take(120).collect(),
+            });
+        }
+    }
+    out
+}
+
+fn handle_trace_execution(
+    puzzle_hex: Option<&str>,
+    solution_hex: Option<&str>,
+    source: Option<&str>,
+    module_name: Option<&str>,
+    curried_args_hex: Option<&[String]>,
+    opt_mode: Option<&str>,
+    max_steps: usize,
+) -> Result<serde_json::Value, String> {
+    let clean_sol_hex = solution_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("80")
+        .trim_start_matches("0x");
+    let solution = ClvmExpr::from_hex(clean_sol_hex)?;
+
+    let (puzzle_expr, base_bytes, mod_hash, anchors) = if let Some(p_hex) =
+        puzzle_hex.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let expr = ClvmExpr::from_hex(p_hex.trim_start_matches("0x"))?;
+        let mh = format!("0x{}", hex::encode(expr.sha256tree()));
+        let anchors = source.map(extract_source_anchors).unwrap_or_default();
+        (expr, None, mh, anchors)
+    } else if let Some(src) = source {
+        let mname = module_name.unwrap_or("benchmark");
+        let ast = Parser::parse_source(src)?;
+        let cm = compile_module(mname, &ast, parse_opt_mode(opt_mode))?;
+        let mut expr = cm.clvm_expr.clone();
+        if let Some(c_args) = curried_args_hex {
+            if !c_args.is_empty() {
+                let mut decoded_args = Vec::with_capacity(c_args.len());
+                for item in c_args {
+                    decoded_args.push(ClvmExpr::from_hex(item.trim().trim_start_matches("0x"))?);
+                }
+                expr = expr.curry(&decoded_args);
+            }
+        }
+        let mh = format!("0x{}", cm.mod_hash);
+        (expr, Some(cm.puzzle_bytes), mh, extract_source_anchors(src))
+    } else {
+        return Err(
+            "Either 'puzzle_hex' or 'source' must be supplied for trace_execution.".to_string(),
+        );
+    };
+
+    let trace = trace_puzzle_execution(&puzzle_expr, &solution, base_bytes, max_steps)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "compiler": concat!("Blue/", env!("CARGO_PKG_VERSION")),
+        "modHash": mod_hash,
+        "trace": trace,
+        "sourceAnchors": anchors
+    }))
 }
 
 pub fn compile_and_profile_source(
@@ -326,5 +484,22 @@ mod tests {
         assert_eq!(resp["tests"].as_array().unwrap().len(), 2);
         assert_eq!(resp["tests"][0]["passed"], true);
         assert_eq!(resp["tests"][1]["passed"], true);
+
+        let ph_hex = ClvmExpr::Atom(vec![0x11; 32]).to_hex().unwrap();
+        let sol_hex = ClvmExpr::list([ClvmExpr::int(500)]).to_hex().unwrap();
+        let trace_req = serde_json::json!({
+            "action": "trace_execution",
+            "module_name": "demo_vault",
+            "source": req["source"],
+            "curried_args_hex": [ph_hex],
+            "solution_hex": sol_hex
+        });
+        let trace_resp: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&trace_req.to_string())).unwrap();
+        assert_eq!(trace_resp["ok"], true);
+        assert_eq!(
+            trace_resp["trace"]["emittedConditions"][0]["conditionName"],
+            "CREATE_COIN"
+        );
     }
 }

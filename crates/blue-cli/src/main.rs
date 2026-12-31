@@ -1,6 +1,6 @@
 //! `blue` CLI — Agent-Native, Z3-Verified, E-Graph Superoptimizing CLVM & Driver Toolchain.
 
-use blue_clvm::{execute_puzzle, ClvmExpr, COST_PER_BYTE};
+use blue_clvm::{execute_puzzle, trace_puzzle_execution, ClvmExpr, COST_PER_BYTE};
 use blue_codegen::{generate_chip0043_abi, generate_rust_driver, generate_ts_driver};
 use blue_egraph::OptConfig;
 use blue_fmt::format_source;
@@ -138,6 +138,18 @@ enum Commands {
         #[arg(long)]
         dapps: bool,
     },
+    /// Execute a CLVM puzzle + solution on `clvmr 0.22.0` and emit JSON Reverse-Causality Time-Warp provenance.
+    Trace {
+        /// Hex-encoded serialized CLVM puzzle reveal.
+        #[arg(long)]
+        puzzle_hex: String,
+        /// Hex-encoded serialized CLVM solution (defaults to `80` / `()`).
+        #[arg(long, default_value = "80")]
+        solution_hex: String,
+        /// Maximum number of reduction steps returned in `steps[]` (condition causal cones are always retained).
+        #[arg(long, default_value_t = 640)]
+        max_steps: usize,
+    },
 }
 
 fn main() {
@@ -177,6 +189,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 cmd_bench(&chia_dao_dir)
             }
         }
+        Commands::Trace {
+            puzzle_hex,
+            solution_hex,
+            max_steps,
+        } => cmd_trace(&puzzle_hex, &solution_hex, max_steps),
     }
 }
 
@@ -999,4 +1016,23 @@ fn load_hex_size(p: &Path) -> Option<usize> {
     let s = fs::read_to_string(p).ok()?;
     let bytes = hex::decode(s.trim()).ok()?;
     Some(bytes.len())
+}
+
+fn cmd_trace(puzzle_hex: &str, solution_hex: &str, max_steps: usize) -> Result<(), String> {
+    let p_clean = puzzle_hex.trim().trim_start_matches("0x");
+    let s_clean = solution_hex.trim().trim_start_matches("0x");
+    let puzzle = ClvmExpr::from_hex(p_clean)?;
+    let solution = ClvmExpr::from_hex(if s_clean.is_empty() { "80" } else { s_clean })?;
+    let trace = trace_puzzle_execution(&puzzle, &solution, None, max_steps)?;
+    let out = serde_json::json!({
+        "ok": true,
+        "compiler": format!("Blue/{COMPILER_VER}"),
+        "modHash": format!("0x{}", hex::encode(puzzle.sha256tree())),
+        "trace": trace
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&out).map_err(|e| format!("serialize trace json: {e}"))?
+    );
+    Ok(())
 }

@@ -26,3 +26,4 @@ blue-types = { path = "../blue-types" }
 blue-verify = { path = "../blue-verify" }
 serde.workspace = true
 serde_json.workspace = true
+hex.workspace = true

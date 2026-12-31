@@ -5,6 +5,14 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-31
+
+### Added
+- **Reverse-Causality CLVM Time-Warp Stepper (`TracingChiaDialect` in `blue-clvm`, `blue-wasm`, and `blue-cli`):**
+  - Added `trace_puzzle_execution` (`TracingChiaDialect` wrapping `clvmr 0.22.0` `ChiaDialect` with stable `NodePtr` provenance) recording per-step operator execution costs, operand/output S-expression previews, dataflow `parentSteps` edges, and solution `@path` subtree provenance.
+  - Automatically computes Reverse-Causality provenance cones (`EmittedConditionProvenance`) starting at each top-level emitted Chia consensus condition (`CREATE_COIN`, `AGG_SIG_ME`, `RESERVE_FEE`, `ASSERT_COIN_ANNOUNCEMENT`, `ASSERT_MY_AMOUNT`, etc.) and unwinding backwards through cons spines, arithmetic/hash operators, and Kraft-6 Huffman environment lookups to solution inputs and `.blue` source anchors.
+  - Exposed via `WasmRequest::TraceExecution` in `blue-wasm` and `blue trace --puzzle-hex ... --solution-hex ...` in `blue-cli` to power `https://benchmark.proven.blue`.
+
 ## [0.11.0] - 2026-12-31
 
 ### Added

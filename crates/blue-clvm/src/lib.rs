@@ -5,12 +5,15 @@
 use clvmr::allocator::{Allocator, NodePtr, SExp};
 use clvmr::chia_dialect::{ChiaDialect, ClvmFlags};
 use clvmr::cost::Cost;
+use clvmr::dialect::{Dialect, OperatorSet};
+use clvmr::reduction::{Reduction, Response};
 use clvmr::run_program::run_program;
 use clvmr::serde::{node_from_bytes, node_to_bytes};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Consensus byte cost multiplier on Chia (`12,000` cost per serialized generator/puzzle byte).
 pub const COST_PER_BYTE: u64 = 12_000;
@@ -621,6 +624,573 @@ pub fn execute_puzzle(
     })
 }
 
+// ============================================================================
+// Reverse-Causality CLVM Time-Warp Stepper (`TracingChiaDialect`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpcodeCostBucket {
+    pub count: usize,
+    pub total_cost: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalReductionStep {
+    pub step_index: usize,
+    pub op_name: String,
+    pub opcode_hex: String,
+    pub args_preview: Vec<String>,
+    pub result_preview: String,
+    pub step_cost: u64,
+    pub cumulative_op_cost: u64,
+    pub parent_steps: Vec<usize>,
+    pub input_solution_paths: Vec<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmittedConditionProvenance {
+    pub condition_index: usize,
+    pub condition_code: i128,
+    pub condition_name: String,
+    pub condition_sexp: String,
+    pub producer_step: Option<usize>,
+    pub spine_step: Option<usize>,
+    pub reverse_causal_steps: Vec<usize>,
+    pub origin_solution_paths: Vec<u128>,
+    pub causal_op_cost: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalExecutionTrace {
+    pub puzzle_bytes: usize,
+    pub solution_bytes: usize,
+    pub exec_cost: u64,
+    pub operator_cost_total: u64,
+    pub vm_traversal_cost: u64,
+    pub byte_cost: u64,
+    pub total_mempool_cost: u64,
+    pub total_ops_executed: usize,
+    pub truncated: bool,
+    pub output_disassembly: String,
+    pub opcode_histogram: BTreeMap<String, OpcodeCostBucket>,
+    pub emitted_conditions: Vec<EmittedConditionProvenance>,
+    pub steps: Vec<CausalReductionStep>,
+}
+
+pub fn chia_condition_name(code: i128) -> Option<&'static str> {
+    match code {
+        -113 => Some("MELT_SINGLETON"),
+        1 => Some("REMARK"),
+        49 => Some("AGG_SIG_UNSAFE"),
+        50 => Some("AGG_SIG_ME"),
+        51 => Some("CREATE_COIN"),
+        52 => Some("RESERVE_FEE"),
+        60 => Some("CREATE_COIN_ANNOUNCEMENT"),
+        61 => Some("ASSERT_COIN_ANNOUNCEMENT"),
+        62 => Some("CREATE_PUZZLE_ANNOUNCEMENT"),
+        63 => Some("ASSERT_PUZZLE_ANNOUNCEMENT"),
+        64 => Some("ASSERT_CONCURRENT_SPEND"),
+        65 => Some("ASSERT_CONCURRENT_PUZZLE"),
+        66 => Some("SEND_MESSAGE"),
+        67 => Some("RECEIVE_MESSAGE"),
+        70 => Some("ASSERT_MY_COIN_ID"),
+        71 => Some("ASSERT_MY_PARENT_ID"),
+        72 => Some("ASSERT_MY_PUZZLEHASH"),
+        73 => Some("ASSERT_MY_AMOUNT"),
+        74 => Some("ASSERT_MY_BIRTH_SECONDS"),
+        75 => Some("ASSERT_MY_BIRTH_HEIGHT"),
+        76 => Some("ASSERT_EPHEMERAL"),
+        80 => Some("ASSERT_SECONDS_RELATIVE"),
+        81 => Some("ASSERT_SECONDS_ABSOLUTE"),
+        82 => Some("ASSERT_HEIGHT_RELATIVE"),
+        83 => Some("ASSERT_HEIGHT_ABSOLUTE"),
+        84 => Some("ASSERT_BEFORE_SECONDS_RELATIVE"),
+        85 => Some("ASSERT_BEFORE_SECONDS_ABSOLUTE"),
+        86 => Some("ASSERT_BEFORE_HEIGHT_RELATIVE"),
+        87 => Some("ASSERT_BEFORE_HEIGHT_ABSOLUTE"),
+        90 => Some("SOFTFORK"),
+        _ => None,
+    }
+}
+
+fn decode_op_label(op_bytes: &[u8]) -> (String, String) {
+    let hex_str = if op_bytes.is_empty() {
+        "0x00".to_string()
+    } else {
+        format!("0x{}", hex::encode(op_bytes))
+    };
+    let name = if op_bytes.len() == 1 {
+        match op_bytes[0] {
+            op::QUOTE => "q",
+            op::APPLY => "a",
+            op::IF => "i",
+            op::CONS => "c",
+            op::FIRST => "f",
+            op::REST => "r",
+            op::LISTP => "l",
+            op::RAISE => "x",
+            op::EQ => "=",
+            op::GT_BYTES => ">s",
+            op::SHA256 => "sha256",
+            op::SUBSTR => "substr",
+            op::STRLEN => "strlen",
+            op::CONCAT => "concat",
+            op::ADD => "+",
+            op::SUB => "-",
+            op::MUL => "*",
+            op::DIV => "/",
+            op::DIVMOD => "divmod",
+            op::GT => ">",
+            op::ASH => "ash",
+            op::LSH => "lsh",
+            op::LOGAND => "logand",
+            op::LOGIOR => "logior",
+            op::LOGXOR => "logxor",
+            op::LOGNOT => "lognot",
+            29 => "point_add",
+            30 => "pubkey_for_exp",
+            op::NOT => "not",
+            op::ANY => "any",
+            op::ALL => "all",
+            op::SOFTFORK => "softfork",
+            op::COINID => "coinid",
+            49 => "bls_g1_subtract",
+            50 => "bls_g1_multiply",
+            51 => "bls_g1_negate",
+            52 => "bls_g2_add",
+            53 => "bls_g2_subtract",
+            54 => "bls_g2_multiply",
+            55 => "bls_g2_negate",
+            56 => "bls_g1_map",
+            57 => "bls_g2_map",
+            58 => "bls_pairing_identity",
+            59 => "bls_verify",
+            op::KECCAK256 => "keccak256",
+            other => return (format!("op_{other}"), hex_str),
+        }
+        .to_string()
+    } else if op_bytes == op::SECP256K1_VERIFY {
+        "secp256k1_verify".to_string()
+    } else if op_bytes == op::SECP256R1_VERIFY {
+        "secp256r1_verify".to_string()
+    } else {
+        hex_str.clone()
+    };
+    (name, hex_str)
+}
+
+fn preview_node(allocator: &Allocator, ptr: NodePtr, max_chars: usize) -> String {
+    fn fmt_rec(allocator: &Allocator, ptr: NodePtr, depth: usize) -> String {
+        if depth > 4 {
+            return "...".to_string();
+        }
+        match allocator.sexp(ptr) {
+            SExp::Atom => {
+                let atom = allocator.atom(ptr);
+                let b = atom.as_ref();
+                if b.is_empty() {
+                    "()".to_string()
+                } else if b.len() <= 8 {
+                    format!("{}", decode_clvm_int(b))
+                } else if b.len() <= 10 {
+                    format!("0x{}", hex::encode(b))
+                } else {
+                    let h = hex::encode(b);
+                    format!("0x{}..{}", &h[..10], &h[h.len() - 6..])
+                }
+            }
+            SExp::Pair(l, r) => {
+                let mut items = vec![fmt_rec(allocator, l, depth + 1)];
+                let mut cur = r;
+                let mut count = 0usize;
+                while let SExp::Pair(cl, cr) = allocator.sexp(cur) {
+                    if count >= 4 {
+                        items.push("...".to_string());
+                        cur = allocator.nil();
+                        break;
+                    }
+                    items.push(fmt_rec(allocator, cl, depth + 1));
+                    cur = cr;
+                    count += 1;
+                }
+                let is_nil = matches!(allocator.sexp(cur), SExp::Atom)
+                    && allocator.atom(cur).as_ref().is_empty();
+                if is_nil {
+                    format!("({})", items.join(" "))
+                } else {
+                    format!(
+                        "({} . {})",
+                        items.join(" "),
+                        fmt_rec(allocator, cur, depth + 1)
+                    )
+                }
+            }
+        }
+    }
+
+    let raw = fmt_rec(allocator, ptr, 0);
+    if raw.len() <= max_chars {
+        raw
+    } else {
+        format!("{}...", &raw[..max_chars.saturating_sub(3)])
+    }
+}
+
+fn should_track_node_identity(allocator: &Allocator, ptr: NodePtr) -> bool {
+    match allocator.sexp(ptr) {
+        SExp::Pair(_, _) => true,
+        SExp::Atom => allocator.atom(ptr).as_ref().len() >= 2,
+    }
+}
+
+fn index_solution_subtrees(
+    allocator: &Allocator,
+    ptr: NodePtr,
+    path: u128,
+    depth: usize,
+    out: &mut HashMap<NodePtr, u128>,
+) {
+    if depth > 14 || out.len() >= 2048 {
+        return;
+    }
+    match allocator.sexp(ptr) {
+        SExp::Atom => {
+            if !allocator.atom(ptr).as_ref().is_empty()
+                && (allocator.atom(ptr).as_ref().len() >= 2 || depth <= 4)
+            {
+                out.entry(ptr).or_insert(path);
+            }
+        }
+        SExp::Pair(l, r) => {
+            out.entry(ptr).or_insert(path);
+            index_solution_subtrees(allocator, l, path_first(path), depth + 1, out);
+            index_solution_subtrees(allocator, r, path_rest(path), depth + 1, out);
+        }
+    }
+}
+
+struct TraceState {
+    cumulative_op_cost: u64,
+    steps: Vec<CausalReductionStep>,
+    producer_by_node: HashMap<NodePtr, usize>,
+    solution_paths: HashMap<NodePtr, u128>,
+    histogram: BTreeMap<String, OpcodeCostBucket>,
+}
+
+struct TracingChiaDialect {
+    inner: ChiaDialect,
+    state: RefCell<TraceState>,
+}
+
+impl Dialect for TracingChiaDialect {
+    fn quote_kw(&self) -> u32 {
+        self.inner.quote_kw()
+    }
+
+    fn apply_kw(&self) -> u32 {
+        self.inner.apply_kw()
+    }
+
+    fn softfork_kw(&self) -> u32 {
+        self.inner.softfork_kw()
+    }
+
+    fn softfork_extension(&self, ext: u32) -> OperatorSet {
+        self.inner.softfork_extension(ext)
+    }
+
+    fn flags(&self) -> ClvmFlags {
+        self.inner.flags()
+    }
+
+    fn gc_candidate(&self, _allocator: &Allocator, _op: NodePtr) -> bool {
+        // Keep intermediate NodePtr handles stable for exact causal provenance tracking.
+        false
+    }
+
+    fn allow_unknown_ops(&self) -> bool {
+        self.inner.allow_unknown_ops()
+    }
+
+    fn op(
+        &self,
+        allocator: &mut Allocator,
+        op: NodePtr,
+        args: NodePtr,
+        max_cost: Cost,
+        extensions: OperatorSet,
+    ) -> Response {
+        let op_bytes = match allocator.sexp(op) {
+            SExp::Atom => allocator.atom(op).as_ref().to_vec(),
+            SExp::Pair(_, _) => Vec::new(),
+        };
+        let (op_name, opcode_hex) = decode_op_label(&op_bytes);
+
+        let mut args_preview = Vec::new();
+        let mut arg_ptrs = Vec::new();
+        let mut cursor = args;
+        let mut arg_idx = 0usize;
+        while let SExp::Pair(head, tail) = allocator.sexp(cursor) {
+            arg_ptrs.push(head);
+            if arg_idx < 6 {
+                args_preview.push(preview_node(allocator, head, 72));
+            }
+            cursor = tail;
+            arg_idx += 1;
+            if arg_idx >= 32 {
+                break;
+            }
+        }
+
+        let resp = self.inner.op(allocator, op, args, max_cost, extensions);
+        if let Ok(Reduction(step_cost, out_ptr)) = &resp {
+            let mut st = self.state.borrow_mut();
+            let step_index = st.steps.len();
+            st.cumulative_op_cost = st.cumulative_op_cost.saturating_add(*step_cost);
+            let cumulative_op_cost = st.cumulative_op_cost;
+
+            let bucket = st
+                .histogram
+                .entry(op_name.clone())
+                .or_insert(OpcodeCostBucket {
+                    count: 0,
+                    total_cost: 0,
+                });
+            bucket.count += 1;
+            bucket.total_cost = bucket.total_cost.saturating_add(*step_cost);
+
+            let mut parent_steps = Vec::new();
+            let mut input_solution_paths = Vec::new();
+            for &ap in &arg_ptrs {
+                if let Some(&p_step) = st.producer_by_node.get(&ap) {
+                    if !parent_steps.contains(&p_step) {
+                        parent_steps.push(p_step);
+                    }
+                } else if let SExp::Pair(al, ar) = allocator.sexp(ap) {
+                    for child in [al, ar] {
+                        if let Some(&p_step) = st.producer_by_node.get(&child) {
+                            if !parent_steps.contains(&p_step) {
+                                parent_steps.push(p_step);
+                            }
+                        }
+                    }
+                }
+                if let Some(&sol_p) = st.solution_paths.get(&ap) {
+                    if !input_solution_paths.contains(&sol_p) {
+                        input_solution_paths.push(sol_p);
+                    }
+                }
+            }
+
+            if should_track_node_identity(allocator, *out_ptr) {
+                st.producer_by_node.insert(*out_ptr, step_index);
+            }
+
+            let result_preview = preview_node(allocator, *out_ptr, 96);
+            st.steps.push(CausalReductionStep {
+                step_index,
+                op_name,
+                opcode_hex,
+                args_preview,
+                result_preview,
+                step_cost: *step_cost,
+                cumulative_op_cost,
+                parent_steps,
+                input_solution_paths,
+                condition_tag: None,
+            });
+        }
+        resp
+    }
+}
+
+/// Execute `puzzle` against `solution` on `clvmr 0.22.0` while recording full causal
+/// operator provenance and reverse-causality chains from every emitted Chia condition.
+pub fn trace_puzzle_execution(
+    puzzle: &ClvmExpr,
+    solution: &ClvmExpr,
+    unroll_base_puzzle_bytes: Option<usize>,
+    max_returned_steps: usize,
+) -> Result<CausalExecutionTrace, String> {
+    let mut allocator = Allocator::new();
+    let puzzle_ptr = puzzle.to_node_ptr(&mut allocator)?;
+    let sol_ptr = solution.to_node_ptr(&mut allocator)?;
+
+    let mut solution_paths = HashMap::new();
+    index_solution_subtrees(&allocator, sol_ptr, 1, 0, &mut solution_paths);
+
+    let tracer = TracingChiaDialect {
+        inner: ChiaDialect::new(ClvmFlags::empty()),
+        state: RefCell::new(TraceState {
+            cumulative_op_cost: 0,
+            steps: Vec::new(),
+            producer_by_node: HashMap::new(),
+            solution_paths,
+            histogram: BTreeMap::new(),
+        }),
+    };
+
+    let reduction = run_program(
+        &mut allocator,
+        &tracer,
+        puzzle_ptr,
+        sol_ptr,
+        MAX_BLOCK_COST as Cost,
+    )
+    .map_err(|e| format!("CLVM execution raised/failed: {e:?}"))?;
+
+    let exec_cost = reduction.0;
+    let out_ptr = reduction.1;
+    let output_expr = ClvmExpr::from_node_ptr(&allocator, out_ptr);
+    let output_disassembly = output_expr.disassemble();
+
+    let mut st = tracer.state.into_inner();
+    let total_ops_executed = st.steps.len();
+    let operator_cost_total = st.cumulative_op_cost;
+    let vm_traversal_cost = exec_cost.saturating_sub(operator_cost_total);
+
+    // Walk top-level condition spine `(cond_0 cond_1 ...)` and compute Reverse-Causality cones
+    let mut emitted_conditions = Vec::new();
+    let mut protected_steps = BTreeSet::new();
+    let mut spine_cursor = out_ptr;
+    let mut cond_idx = 0usize;
+
+    while let SExp::Pair(cond_ptr, next_spine_ptr) = allocator.sexp(spine_cursor) {
+        let spine_step = st.producer_by_node.get(&spine_cursor).copied();
+        let producer_step = st.producer_by_node.get(&cond_ptr).copied();
+
+        let (condition_code, condition_name) = match allocator.sexp(cond_ptr) {
+            SExp::Pair(code_ptr, _) => match allocator.sexp(code_ptr) {
+                SExp::Atom => {
+                    let code = decode_clvm_int(allocator.atom(code_ptr).as_ref());
+                    let label = chia_condition_name(code)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("CONDITION_{code}"));
+                    (code, label)
+                }
+                SExp::Pair(_, _) => (0, "COMPOUND_OUTPUT".to_string()),
+            },
+            SExp::Atom => (0, "ATOM_OUTPUT".to_string()),
+        };
+
+        if let Some(p_idx) = producer_step {
+            if let Some(step) = st.steps.get_mut(p_idx) {
+                step.condition_tag = Some(format!("{condition_name} ({condition_code})"));
+            }
+        }
+        if let Some(s_idx) = spine_step {
+            if Some(s_idx) != producer_step {
+                if let Some(step) = st.steps.get_mut(s_idx) {
+                    if step.condition_tag.is_none() {
+                        step.condition_tag = Some(format!("SPINE_EMIT -> {condition_name}"));
+                    }
+                }
+            }
+        }
+
+        // BFS/DFS backwards from (spine_step, producer_step) to gather full causal cone
+        let mut cone = BTreeSet::new();
+        let mut stack = Vec::new();
+        if let Some(s_idx) = spine_step {
+            stack.push(s_idx);
+        }
+        if let Some(p_idx) = producer_step {
+            stack.push(p_idx);
+        }
+        while let Some(curr) = stack.pop() {
+            if cone.insert(curr) {
+                if let Some(step_ref) = st.steps.get(curr) {
+                    for &parent in &step_ref.parent_steps {
+                        if !cone.contains(&parent) {
+                            stack.push(parent);
+                        }
+                    }
+                }
+            }
+        }
+
+        let reverse_causal_steps: Vec<usize> = cone.iter().rev().copied().collect();
+        let mut origin_paths_set = BTreeSet::new();
+        let mut causal_op_cost = 0u64;
+        for &idx in &reverse_causal_steps {
+            protected_steps.insert(idx);
+            if let Some(step_ref) = st.steps.get(idx) {
+                causal_op_cost = causal_op_cost.saturating_add(step_ref.step_cost);
+                for &sp in &step_ref.input_solution_paths {
+                    origin_paths_set.insert(sp);
+                }
+            }
+        }
+
+        let cond_expr = ClvmExpr::from_node_ptr(&allocator, cond_ptr);
+        emitted_conditions.push(EmittedConditionProvenance {
+            condition_index: cond_idx,
+            condition_code,
+            condition_name,
+            condition_sexp: cond_expr.disassemble(),
+            producer_step,
+            spine_step,
+            reverse_causal_steps,
+            origin_solution_paths: origin_paths_set.into_iter().collect(),
+            causal_op_cost,
+        });
+
+        spine_cursor = next_spine_ptr;
+        cond_idx += 1;
+        if cond_idx >= 128 {
+            break;
+        }
+    }
+
+    let cap = max_returned_steps.max(32);
+    let (returned_steps, truncated) = if st.steps.len() <= cap {
+        (st.steps, false)
+    } else {
+        let mut keep = protected_steps;
+        let stride = (st.steps.len() / cap.max(1)).max(1);
+        for idx in (0..st.steps.len()).step_by(stride) {
+            if keep.len() >= cap {
+                break;
+            }
+            keep.insert(idx);
+        }
+        keep.insert(0);
+        keep.insert(st.steps.len() - 1);
+        let filtered: Vec<CausalReductionStep> = st
+            .steps
+            .into_iter()
+            .filter(|s| keep.contains(&s.step_index))
+            .collect();
+        (filtered, true)
+    };
+
+    let puzzle_bytes = unroll_base_puzzle_bytes.unwrap_or_else(|| puzzle.serialized_len());
+    let solution_bytes = solution.serialized_len();
+    let byte_cost = ((puzzle_bytes + solution_bytes) as u64) * COST_PER_BYTE;
+
+    Ok(CausalExecutionTrace {
+        puzzle_bytes,
+        solution_bytes,
+        exec_cost,
+        operator_cost_total,
+        vm_traversal_cost,
+        byte_cost,
+        total_mempool_cost: exec_cost + byte_cost,
+        total_ops_executed,
+        truncated,
+        output_disassembly,
+        opcode_histogram: st.histogram,
+        emitted_conditions,
+        steps: returned_steps,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +1246,55 @@ mod tests {
                 "var {name} got path {p} exceeding 1-byte atom limit!"
             );
         }
+    }
+
+    #[test]
+    fn test_trace_puzzle_execution_records_reverse_causality_to_solution_paths() {
+        // Simple puzzle: `(c (c (q . 51) (c 2 (c (+ 5 (q . 100)) ()))) ())`
+        // Solution: `(0xabababababababababababababababababababababababababababababababab 900)`
+        let puzzle = ClvmExpr::call_op(
+            op::CONS,
+            [
+                ClvmExpr::call_op(
+                    op::CONS,
+                    [
+                        ClvmExpr::quote(ClvmExpr::int(51)),
+                        ClvmExpr::call_op(
+                            op::CONS,
+                            [
+                                ClvmExpr::path(2),
+                                ClvmExpr::call_op(
+                                    op::CONS,
+                                    [
+                                        ClvmExpr::call_op(
+                                            op::ADD,
+                                            [
+                                                ClvmExpr::path(5),
+                                                ClvmExpr::quote(ClvmExpr::int(100)),
+                                            ],
+                                        ),
+                                        ClvmExpr::nil(),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                ClvmExpr::nil(),
+            ],
+        );
+        let sol = ClvmExpr::list([ClvmExpr::Atom(vec![0xab; 32]), ClvmExpr::int(900)]);
+
+        let trace = trace_puzzle_execution(&puzzle, &sol, None, 256).unwrap();
+        assert_eq!(trace.total_ops_executed, 5);
+        assert_eq!(trace.emitted_conditions.len(), 1);
+        let cond = &trace.emitted_conditions[0];
+        assert_eq!(cond.condition_code, 51);
+        assert_eq!(cond.condition_name, "CREATE_COIN");
+        assert!(cond.reverse_causal_steps.len() >= 4);
+        // Reverse causal chain starts at final spine step and unwinds back to step 0 (`+`)
+        assert_eq!(*cond.reverse_causal_steps.last().unwrap(), 0);
+        assert!(cond.origin_solution_paths.contains(&2));
+        assert!(cond.origin_solution_paths.contains(&5));
     }
 }

@@ -3,6 +3,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Learn](https://img.shields.io/badge/learn-learn.proven.blue-2563eb.svg)](https://learn.proven.blue)
 [![Verify](https://img.shields.io/badge/verify-verify.proven.blue-7c3aed.svg)](https://verify.proven.blue)
+[![Benchmark](https://img.shields.io/badge/benchmark-benchmark.proven.blue-0ea5e9.svg)](https://benchmark.proven.blue)
 
 > **Etymology:** **Bl**ood ([blood-lang.org](https://blood-lang.org)) + R**ue** ([rue-lang.com](https://rue-lang.com)) = **Blue**
 
@@ -13,14 +14,15 @@ Blue fuses **Blood's** core language innovations—explicit typed effects (`need
 - **Website:** [https://proven.blue](https://proven.blue)
 - **Learn (Language Reference & Compiler Guide):** [https://learn.proven.blue](https://learn.proven.blue)
 - **Verify (Formal Verifier, Playground & Real-Time Profiler):** [https://verify.proven.blue](https://verify.proven.blue)
+- **Benchmark (Live `testnet11` Runner & Reverse-Causality Time-Warp Studio):** [https://benchmark.proven.blue](https://benchmark.proven.blue)
 
 ---
 
 ## Verified Benchmark Results (`chia-dao-v1` Golden Corpus, `clvmr 0.22.0`)
 
-Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.11.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%`** and **Chialisp 26 `27,369 B`, `-24.60%`**, all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks**.
+Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.12.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%`** and **Chialisp 26 `27,369 B`, `-24.60%`**, all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks** — all interactively executable and inspectable backwards via the **Reverse-Causality Time-Warp** engine at [`https://benchmark.proven.blue`](https://benchmark.proven.blue).
 
-| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.11.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
+| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.12.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | [`dao_mint_eve`](examples/chia_dao_v1/dao_mint_eve.blue) | `273 B` | `192 B` | **`166 B`** | **`-39.19%`** | **`-13.54%`** |
 | [`dao_vault_payout`](examples/chia_dao_v1/dao_vault_payout.blue) | `417 B` | `288 B` | **`232 B`** | **`-44.36%`** | **`-19.44%`** |
@@ -86,6 +88,9 @@ cargo run -p blue-cli -- vp examples/chia_dao_v1
 cargo run --release -p blue-cli -- bench
 cargo run --release -p blue-cli -- bench --chips
 cargo run --release -p blue-cli -- bench --dapps
+
+# 10. Emit a consensus-exact Reverse-Causality Time-Warp trace JSON for any CLVM puzzle + solution
+cargo run --release -p blue-cli -- trace --puzzle-hex <PUZZLE_HEX> --solution-hex <SOLUTION_HEX>
 ```
 
 ---
@@ -99,15 +104,15 @@ cargo run --release -p blue-cli -- bench --dapps
 | [`crates/blue-verify`](crates/blue-verify) | Deterministic Z3 (`:rlimit 500000`) SMT-LIB2 invariant prover, Z3 `ClvmVal` Fault-Equivalence Guard-Elision Prover, E-Graph Translation Validation Prover, and Pure-Rust `wasm32` algebraic prover. |
 | [`crates/blue-hir`](crates/blue-hir) | High-level IR, partial `sha256tree` constant folder, single-spine `needs` output threader, unified 76-byte `Q_CURRY` combinator, Kraft Depth-6 Huffman frame lowerer, `clvmr` inline `test` runner, and `blue vp` SpendBundle protocol verifier. |
 | [`crates/blue-egraph`](crates/blue-egraph) | Deterministic `BTreeMap` Two-Sorted Evaluated-AST E-Graph Superoptimizer (`7`-byte `(a 2 1)` identity trampolines, totality-guided strict `i` lowering, variadic `sha256`/`concat` constant coalescing, small-preimage digest compression, and Kraft-6 `(CODE . POOL)` hoisting). |
-| [`crates/blue-clvm`](crates/blue-clvm) | Closed-form `O(1)` path composition, Kraft-invariant Depth-6 Length-Limited Huffman packer, `sha256tree` `mod_hash`, standard `curry`, and `clvmr 0.22.0` `ChiaDialect` profiler. |
+| [`crates/blue-clvm`](crates/blue-clvm) | Closed-form `O(1)` path composition, Kraft-invariant Depth-6 Length-Limited Huffman packer, `sha256tree` `mod_hash`, standard `curry`, `clvmr 0.22.0` `ChiaDialect` profiler, and `TracingChiaDialect` Reverse-Causality Time-Warp stepper. |
 | [`crates/blue-store`](crates/blue-store) | Domain-separated `SHA-256` content-addressed Merkle compilation & Z3 proof certificate store (`.blue-cache/`). |
 | [`crates/blue-codegen`](crates/blue-codegen) | Unified Dual-Target Driver & Clear-Signing Codegen: `<name>.driver.rs`, `<name>.driver.ts` (zero-dependency), and `<name>.abi.json` (`SEP-2640` & `CHIP-0043` with Z3 translation proof receipts). |
 | [`crates/blue-migrate`](crates/blue-migrate) | Automated `.rue` → `.blue` AST-to-AST source migrator (`blue migrate`), inferring `needs`/`fails`, `#[curried]`, and upgrading `unchecked_cast` to Z3 crash-subsumed guards. |
 | [`crates/blue-fmt`](crates/blue-fmt) | Lossless comment-preserving canonical `.blue` code formatter (`blue fmt` / `blue fmt --check`) with fail-closed AST round-trip verification. |
 | [`crates/blue-lint`](crates/blue-lint) | Chia consensus security, least-authority `needs` hygiene, replay-anchor, and Kraft Depth-6 mempool-cliff linter (`blue lint`). |
 | [`crates/blue-lsp`](crates/blue-lsp) | Language Server Protocol (`LSP 3.17`) server (`blue-lsp`) providing real-time diagnostics, context-aware auto-suggestions (`textDocument/completion`), active parameter hints (`signatureHelp`), quick-fix code actions, semantic tokens, Z3/mempool cost hovers, formatting, and symbol navigation for [`editors/oh-my-pi`](editors/oh-my-pi) (`oh-my-pi` / `omp`), [`editors/vim`](editors/vim) (`vi`, `Vim` & `Neovim`), and [`editors/vscode`](editors/vscode) (VS Code, Antigravity & Cursor). |
-| [`crates/blue-wasm`](crates/blue-wasm) | WebAssembly (`wasm32-unknown-unknown`) in-browser compiler, `clvmr 0.22.0` profiler, formatter, linter, test runner, and Rue migrator powering `verify.proven.blue`. |
-| [`crates/blue-cli`](crates/blue-cli) | `blue` CLI binary (`check`, `fmt`, `lint`, `test`, `verify`, `vp`, `build`, `inspect`, `profile`, `migrate`, `bench`). |
+| [`crates/blue-wasm`](crates/blue-wasm) | WebAssembly (`wasm32-unknown-unknown`) in-browser compiler, `clvmr 0.22.0` profiler, Reverse-Causality Time-Warp tracer (`trace_execution`), formatter, linter, test runner, and Rue migrator powering `verify.proven.blue` and `benchmark.proven.blue`. |
+| [`crates/blue-cli`](crates/blue-cli) | `blue` CLI binary (`check`, `fmt`, `lint`, `test`, `verify`, `vp`, `build`, `inspect`, `profile`, `migrate`, `bench`, `trace`). |
 
 ---
 
