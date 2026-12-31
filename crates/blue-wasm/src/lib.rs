@@ -5,11 +5,15 @@
 //! runs the REAL Rust `Blue` compiler, `clvmr 0.22.0` consensus VM profiler, `blue-fmt`, `blue-lint`,
 //! `blue test`, and `blue migrate` natively in the browser with 0 `wasm-bindgen-cli` version lock!
 
-use blue_clvm::{trace_puzzle_execution, ClvmExpr, COST_PER_BYTE, MAX_BLOCK_COST};
+use blue_clvm::{
+    trace_puzzle_execution_resilient, ClvmExpr, COST_PER_BYTE, MAX_BLOCK_COST,
+};
 use blue_codegen::{generate_chip0043_abi, generate_rust_driver, generate_ts_driver};
 use blue_egraph::OptConfig;
 use blue_fmt::format_source;
-use blue_hir::{compile_module, run_module_tests, TestCaseResult};
+use blue_hir::{
+    compile_module, run_module_tests, synthesize_direct_trace_inputs, TestCaseResult,
+};
 use blue_lint::{lint_module, LintDiagnostic};
 use blue_migrate::migrate_rue_to_blue;
 use blue_syntax::Parser;
@@ -273,47 +277,66 @@ fn handle_trace_execution(
     opt_mode: Option<&str>,
     max_steps: usize,
 ) -> Result<serde_json::Value, String> {
-    let clean_sol_hex = solution_hex
+    let explicit_sol_hex = solution_hex
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("80")
-        .trim_start_matches("0x");
-    let solution = ClvmExpr::from_hex(clean_sol_hex)?;
+        .map(|s| s.trim_start_matches("0x"));
 
-    let (puzzle_expr, base_bytes, mod_hash, anchors) = if let Some(p_hex) =
-        puzzle_hex.map(str::trim).filter(|s| !s.is_empty())
-    {
-        let expr = ClvmExpr::from_hex(p_hex.trim_start_matches("0x"))?;
-        let mh = format!("0x{}", hex::encode(expr.sha256tree()));
-        let anchors = source.map(extract_source_anchors).unwrap_or_default();
-        (expr, None, mh, anchors)
-    } else if let Some(src) = source {
-        let mname = module_name.unwrap_or("benchmark");
-        let ast = Parser::parse_source(src)?;
-        let cm = compile_module(mname, &ast, parse_opt_mode(opt_mode))?;
-        let mut expr = cm.clvm_expr.clone();
-        if let Some(c_args) = curried_args_hex {
-            if !c_args.is_empty() {
-                let mut decoded_args = Vec::with_capacity(c_args.len());
-                for item in c_args {
-                    decoded_args.push(ClvmExpr::from_hex(item.trim().trim_start_matches("0x"))?);
+    let (puzzle_expr, solution, base_bytes, mod_hash, anchors, synth_hex, synth_lisp) =
+        if let Some(p_hex) = puzzle_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            let expr = ClvmExpr::from_hex(p_hex.trim_start_matches("0x"))?;
+            let sol = ClvmExpr::from_hex(explicit_sol_hex.unwrap_or("80"))?;
+            let mh = format!("0x{}", hex::encode(expr.sha256tree()));
+            let anchors = source.map(extract_source_anchors).unwrap_or_default();
+            (expr, sol, None, mh, anchors, None, None)
+        } else if let Some(src) = source {
+            let mname = module_name.unwrap_or("benchmark");
+            let ast = Parser::parse_source(src)?;
+            let cm = compile_module(mname, &ast, parse_opt_mode(opt_mode))?;
+            let (synth_curried, synth_sol) = synthesize_direct_trace_inputs(&ast, &cm);
+            let mut expr = cm.clvm_expr.clone();
+            if let Some(c_args) = curried_args_hex {
+                if !c_args.is_empty() {
+                    let mut decoded_args = Vec::with_capacity(c_args.len());
+                    for item in c_args {
+                        decoded_args
+                            .push(ClvmExpr::from_hex(item.trim().trim_start_matches("0x"))?);
+                    }
+                    expr = expr.curry(&decoded_args);
                 }
-                expr = expr.curry(&decoded_args);
+            } else if !synth_curried.is_empty() {
+                expr = expr.curry(&synth_curried);
             }
-        }
-        let mh = format!("0x{}", cm.mod_hash);
-        (expr, Some(cm.puzzle_bytes), mh, extract_source_anchors(src))
-    } else {
-        return Err(
-            "Either 'puzzle_hex' or 'source' must be supplied for trace_execution.".to_string(),
-        );
-    };
+            let sol = if let Some(user_sol) = explicit_sol_hex {
+                ClvmExpr::from_hex(user_sol)?
+            } else {
+                synth_sol.clone()
+            };
+            let s_hex = synth_sol.to_hex().ok();
+            let s_lisp = Some(synth_sol.disassemble());
+            let mh = format!("0x{}", cm.mod_hash);
+            (
+                expr,
+                sol,
+                Some(cm.puzzle_bytes),
+                mh,
+                extract_source_anchors(src),
+                s_hex,
+                s_lisp,
+            )
+        } else {
+            return Err(
+                "Either 'puzzle_hex' or 'source' must be supplied for trace_execution.".to_string(),
+            );
+        };
 
-    let trace = trace_puzzle_execution(&puzzle_expr, &solution, base_bytes, max_steps)?;
+    let trace = trace_puzzle_execution_resilient(&puzzle_expr, &solution, base_bytes, max_steps)?;
     Ok(serde_json::json!({
         "ok": true,
         "compiler": concat!("Blue/", env!("CARGO_PKG_VERSION")),
         "modHash": mod_hash,
+        "synthesizedSolutionHex": synth_hex,
+        "synthesizedSolutionLisp": synth_lisp,
         "trace": trace,
         "sourceAnchors": anchors
     }))

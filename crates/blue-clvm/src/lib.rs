@@ -678,6 +678,8 @@ pub struct CausalExecutionTrace {
     pub total_ops_executed: usize,
     pub truncated: bool,
     pub output_disassembly: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halted_error: Option<String>,
     pub opcode_histogram: BTreeMap<String, OpcodeCostBucket>,
     pub emitted_conditions: Vec<EmittedConditionProvenance>,
     pub steps: Vec<CausalReductionStep>,
@@ -1018,6 +1020,42 @@ pub fn trace_puzzle_execution(
     unroll_base_puzzle_bytes: Option<usize>,
     max_returned_steps: usize,
 ) -> Result<CausalExecutionTrace, String> {
+    trace_puzzle_execution_internal(puzzle, solution, unroll_base_puzzle_bytes, max_returned_steps, false)
+}
+
+/// Resilient direct-puzzle tracer: executes `puzzle` against `solution` on `clvmr 0.22.0`
+/// and preserves all causal reduction steps executed prior to an on-chain `(x)` guard revert
+/// or solution structural mismatch instead of discarding the trace.
+pub fn trace_puzzle_execution_resilient(
+    puzzle: &ClvmExpr,
+    solution: &ClvmExpr,
+    unroll_base_puzzle_bytes: Option<usize>,
+    max_returned_steps: usize,
+) -> Result<CausalExecutionTrace, String> {
+    trace_puzzle_execution_internal(puzzle, solution, unroll_base_puzzle_bytes, max_returned_steps, true)
+}
+
+fn format_friendly_clvm_halt(raw_err: &str, steps_executed: usize) -> String {
+    if raw_err.contains("Raise") {
+        format!(
+            "On-chain assertion guard halted via CLVM (x) raise after {steps_executed} operator steps (sample or custom solution did not satisfy an invariant, signature, or lineage check)."
+        )
+    } else if raw_err.contains("PathIntoAtom") {
+        format!(
+            "CLVM PathIntoAtom after {steps_executed} operator steps: solution tree has an atom where a cons pair/tuple was expected."
+        )
+    } else {
+        format!("CLVM execution halted after {steps_executed} operator steps: {raw_err}")
+    }
+}
+
+fn trace_puzzle_execution_internal(
+    puzzle: &ClvmExpr,
+    solution: &ClvmExpr,
+    unroll_base_puzzle_bytes: Option<usize>,
+    max_returned_steps: usize,
+    allow_halt: bool,
+) -> Result<CausalExecutionTrace, String> {
     let mut allocator = Allocator::new();
     let puzzle_ptr = puzzle.to_node_ptr(&mut allocator)?;
     let sol_ptr = solution.to_node_ptr(&mut allocator)?;
@@ -1036,29 +1074,44 @@ pub fn trace_puzzle_execution(
         }),
     };
 
-    let reduction = run_program(
+    let run_res = run_program(
         &mut allocator,
         &tracer,
         puzzle_ptr,
         sol_ptr,
         MAX_BLOCK_COST as Cost,
-    )
-    .map_err(|e| format!("CLVM execution raised/failed: {e:?}"))?;
-
-    let exec_cost = reduction.0;
-    let out_ptr = reduction.1;
-    let output_expr = ClvmExpr::from_node_ptr(&allocator, out_ptr);
-    let output_disassembly = output_expr.disassemble();
+    );
 
     let mut st = tracer.state.into_inner();
     let total_ops_executed = st.steps.len();
     let operator_cost_total = st.cumulative_op_cost;
+
+    let (exec_cost, out_ptr_opt, output_disassembly, halted_error) = match run_res {
+        Ok(Reduction(cost, ptr)) => {
+            let out_expr = ClvmExpr::from_node_ptr(&allocator, ptr);
+            (cost, Some(ptr), out_expr.disassemble(), None)
+        }
+        Err(e) => {
+            let raw = format!("{e:?}");
+            if !allow_halt {
+                return Err(format!("CLVM execution raised/failed: {raw}"));
+            }
+            let friendly = format_friendly_clvm_halt(&raw, total_ops_executed);
+            (
+                operator_cost_total,
+                None,
+                format!(";; HALTED: {friendly}"),
+                Some(friendly),
+            )
+        }
+    };
+
     let vm_traversal_cost = exec_cost.saturating_sub(operator_cost_total);
 
     // Walk top-level condition spine `(cond_0 cond_1 ...)` and compute Reverse-Causality cones
     let mut emitted_conditions = Vec::new();
     let mut protected_steps = BTreeSet::new();
-    let mut spine_cursor = out_ptr;
+    let mut spine_cursor = out_ptr_opt.unwrap_or_else(|| allocator.nil());
     let mut cond_idx = 0usize;
 
     while let SExp::Pair(cond_ptr, next_spine_ptr) = allocator.sexp(spine_cursor) {
@@ -1185,6 +1238,7 @@ pub fn trace_puzzle_execution(
         total_ops_executed,
         truncated,
         output_disassembly,
+        halted_error,
         opcode_histogram: st.histogram,
         emitted_conditions,
         steps: returned_steps,

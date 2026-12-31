@@ -1,11 +1,15 @@
 //! `blue` CLI — Agent-Native, Z3-Verified, E-Graph Superoptimizing CLVM & Driver Toolchain.
 
-use blue_clvm::{execute_puzzle, trace_puzzle_execution, ClvmExpr, COST_PER_BYTE};
+use blue_clvm::{
+    execute_puzzle, trace_puzzle_execution, trace_puzzle_execution_resilient, ClvmExpr,
+    COST_PER_BYTE,
+};
 use blue_codegen::{generate_chip0043_abi, generate_rust_driver, generate_ts_driver};
 use blue_egraph::OptConfig;
 use blue_fmt::format_source;
 use blue_hir::{
-    compile_module, load_module_with_imports, run_module_tests, verify_protocol_directory,
+    compile_module, load_module_with_imports, run_module_tests, synthesize_direct_trace_inputs,
+    verify_protocol_directory,
 };
 use blue_lint::{lint_module, LintSeverity};
 use blue_migrate::migrate_rue_to_blue;
@@ -140,11 +144,14 @@ enum Commands {
     },
     /// Execute a CLVM puzzle + solution on `clvmr 0.22.0` and emit JSON Reverse-Causality Time-Warp provenance.
     Trace {
-        /// Hex-encoded serialized CLVM puzzle reveal.
+        /// Optional `.blue` source file to compile, auto-curry, and synthesize typed solution args for direct tracing.
         #[arg(long)]
+        file: Option<PathBuf>,
+        /// Hex-encoded serialized CLVM puzzle reveal (used when `--file` is not specified).
+        #[arg(long, default_value = "")]
         puzzle_hex: String,
-        /// Hex-encoded serialized CLVM solution (defaults to `80` / `()`).
-        #[arg(long, default_value = "80")]
+        /// Hex-encoded serialized CLVM solution (auto-synthesized from `.blue` parameter types when `--file` is set and empty).
+        #[arg(long, default_value = "")]
         solution_hex: String,
         /// Maximum number of reduction steps returned in `steps[]` (condition causal cones are always retained).
         #[arg(long, default_value_t = 640)]
@@ -190,10 +197,11 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::Trace {
+            file,
             puzzle_hex,
             solution_hex,
             max_steps,
-        } => cmd_trace(&puzzle_hex, &solution_hex, max_steps),
+        } => cmd_trace(file.as_deref(), &puzzle_hex, &solution_hex, max_steps),
     }
 }
 
@@ -1018,9 +1026,56 @@ fn load_hex_size(p: &Path) -> Option<usize> {
     Some(bytes.len())
 }
 
-fn cmd_trace(puzzle_hex: &str, solution_hex: &str, max_steps: usize) -> Result<(), String> {
-    let p_clean = puzzle_hex.trim().trim_start_matches("0x");
+fn cmd_trace(
+    file: Option<&Path>,
+    puzzle_hex: &str,
+    solution_hex: &str,
+    max_steps: usize,
+) -> Result<(), String> {
     let s_clean = solution_hex.trim().trim_start_matches("0x");
+    if let Some(src_file) = file {
+        let name = module_stem(src_file);
+        let ast = load_module_with_imports(src_file)?;
+        let compiled = compile_module(&name, &ast, OptConfig::default())?;
+        let (curried_args, synth_sol) = synthesize_direct_trace_inputs(&ast, &compiled);
+        let puzzle = if curried_args.is_empty() {
+            compiled.clvm_expr.clone()
+        } else {
+            compiled.clvm_expr.curry(&curried_args)
+        };
+        let solution = if s_clean.is_empty() {
+            synth_sol.clone()
+        } else {
+            ClvmExpr::from_hex(s_clean)?
+        };
+        let trace = trace_puzzle_execution_resilient(
+            &puzzle,
+            &solution,
+            Some(compiled.puzzle_bytes),
+            max_steps,
+        )?;
+        let out = serde_json::json!({
+            "ok": true,
+            "compiler": format!("Blue/{COMPILER_VER}"),
+            "modHash": format!("0x{}", compiled.mod_hash),
+            "compiledPuzzleBytes": compiled.puzzle_bytes,
+            "synthesizedSolutionHex": synth_sol.to_hex()?,
+            "synthesizedSolutionLisp": synth_sol.disassemble(),
+            "activeSolutionHex": solution.to_hex()?,
+            "activeSolutionLisp": solution.disassemble(),
+            "trace": trace
+        });
+        println!(
+            "{}",
+            serde_json::to_string(&out).map_err(|e| format!("serialize trace json: {e}"))?
+        );
+        return Ok(());
+    }
+
+    let p_clean = puzzle_hex.trim().trim_start_matches("0x");
+    if p_clean.is_empty() {
+        return Err("either --file <path.blue> or --puzzle-hex <hex> is required".to_string());
+    }
     let puzzle = ClvmExpr::from_hex(p_clean)?;
     let solution = ClvmExpr::from_hex(if s_clean.is_empty() { "80" } else { s_clean })?;
     let trace = trace_puzzle_execution(&puzzle, &solution, None, max_steps)?;

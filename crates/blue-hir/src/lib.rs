@@ -566,6 +566,370 @@ pub fn compile_module(
     })
 }
 
+/// Synthesizes structurally valid `(curried_args, solution_expr)` matching a compiled
+/// `.blue` puzzle's `#[curried]` and runtime solution parameter AST signatures so direct
+/// puzzle traces never fail with `PathIntoAtom` when no manual solution hex is provided.
+pub fn synthesize_direct_trace_inputs(
+    module: &Module,
+    compiled: &CompiledModule,
+) -> (Vec<ClvmExpr>, ClvmExpr) {
+    let mut aliases = BTreeMap::new();
+    let mut consts = builtin_constants();
+    let mut param_cast_hints = BTreeMap::new();
+
+    fn collect_cast_hints_in_expr(e: &Expr, out: &mut BTreeMap<String, TypeExpr>) {
+        match e {
+            Expr::Cast { expr, ty } => {
+                if let Expr::Ident(name) = expr.as_ref() {
+                    out.entry(name.clone()).or_insert_with(|| ty.clone());
+                }
+                collect_cast_hints_in_expr(expr, out);
+            }
+            Expr::Call { args, .. } | Expr::Tuple(args) => {
+                for a in args {
+                    collect_cast_hints_in_expr(a, out);
+                }
+            }
+            Expr::ListLit(items) => {
+                for it in items {
+                    match it {
+                        ListItem::Elem(a) | ListItem::Spread(a) => {
+                            collect_cast_hints_in_expr(a, out);
+                        }
+                    }
+                }
+            }
+            Expr::Invoke { callee, args } => {
+                collect_cast_hints_in_expr(callee, out);
+                for it in args {
+                    match it {
+                        ListItem::Elem(a) | ListItem::Spread(a) => {
+                            collect_cast_hints_in_expr(a, out);
+                        }
+                    }
+                }
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, fe) in fields {
+                    collect_cast_hints_in_expr(fe, out);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                collect_cast_hints_in_expr(left, out);
+                collect_cast_hints_in_expr(right, out);
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::Field { base: inner, .. }
+            | Expr::IsType { expr: inner, .. } => {
+                collect_cast_hints_in_expr(inner, out);
+            }
+            Expr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                collect_cast_hints_in_expr(cond, out);
+                collect_cast_hints_in_expr(then_expr, out);
+                collect_cast_hints_in_expr(else_expr, out);
+            }
+            Expr::Block { stmts, expr } => {
+                collect_cast_hints_in_stmts(stmts, out);
+                collect_cast_hints_in_expr(expr, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_cast_hints_in_stmts(stmts: &[Stmt], out: &mut BTreeMap<String, TypeExpr>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { value, .. } => collect_cast_hints_in_expr(value, out),
+                Stmt::Return { value: Some(v), .. }
+                | Stmt::Emit { condition: v, .. }
+                | Stmt::Expr(v) => {
+                    collect_cast_hints_in_expr(v, out);
+                }
+                Stmt::Assert { cond, .. } => collect_cast_hints_in_expr(cond, out),
+                Stmt::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    collect_cast_hints_in_expr(cond, out);
+                    collect_cast_hints_in_stmts(then_branch, out);
+                    if let Some(eb) = else_branch {
+                        collect_cast_hints_in_stmts(eb, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for item in &module.items {
+        match item {
+            Item::TypeAlias(ta) => {
+                aliases.insert(ta.name.clone(), ta.target.clone());
+            }
+            Item::Const(c) => {
+                if let Some(v) = eval_const_expr(&c.value, &consts) {
+                    consts.insert(c.name.clone(), v);
+                }
+            }
+            Item::Fn(f) if f.name == compiled.puzzle_fn_name => {
+                collect_cast_hints_in_stmts(&f.body, &mut param_cast_hints);
+            }
+            _ => {}
+        }
+    }
+
+    let self_mod_hash_bytes = hex::decode(&compiled.mod_hash)
+        .ok()
+        .filter(|b| b.len() == 32)
+        .unwrap_or_else(|| vec![0x11; 32]);
+
+    struct SynthCtx<'a> {
+        structs: &'a BTreeMap<String, StructDecl>,
+        aliases: &'a BTreeMap<String, TypeExpr>,
+        consts: &'a BTreeMap<String, ClvmExpr>,
+        param_cast_hints: &'a BTreeMap<String, TypeExpr>,
+        self_mod_hash: Vec<u8>,
+    }
+
+    fn callable_inner_puzzle() -> ClvmExpr {
+        // `(q . ((51 0x2222... 1)))` — valid quoted inner puzzle emitting a 1-mojo odd CREATE_COIN
+        ClvmExpr::quote(ClvmExpr::list([ClvmExpr::list([
+            ClvmExpr::int(51),
+            ClvmExpr::Atom(vec![0x22; 32]),
+            ClvmExpr::int(1),
+        ])]))
+    }
+
+    fn deep_dummy_tree(depth: usize) -> ClvmExpr {
+        if depth == 0 {
+            ClvmExpr::Atom(vec![0x22; 32])
+        } else {
+            let sub = deep_dummy_tree(depth - 1);
+            ClvmExpr::improper_list([sub.clone(), sub.clone(), sub.clone()], sub)
+        }
+    }
+
+    fn synth_int_by_name(hint: &str) -> i128 {
+        let h = hint.to_ascii_lowercase();
+        if h.contains("exp") || h.contains("end") || h.contains("deadline") || h.contains("unlock")
+        {
+            2_000_000_000
+        } else if h.contains("now") || h.contains("time") || h.contains("start") {
+            1_750_000_000
+        } else if h.contains("bid") || h.contains("new_amount") {
+            12_000
+        } else if h.contains("my_amount")
+            || h.contains("balance")
+            || h.contains("total")
+            || h.contains("principal")
+            || h.contains("reserve")
+        {
+            1_000
+        } else if h.contains("payout")
+            || h.contains("to_pay")
+            || h.contains("share")
+            || h.contains("amount")
+            || h.contains("price")
+            || h.contains("fee")
+        {
+            100
+        } else if h.contains("dir") || h.contains("index") || h.contains("offset") {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn synth_ty(ctx: &SynthCtx<'_>, ty: &TypeExpr, hint: &str, depth: usize) -> ClvmExpr {
+        if depth > 6 {
+            return ClvmExpr::nil();
+        }
+        let h = hint.to_ascii_lowercase();
+        match ty {
+            TypeExpr::Nil | TypeExpr::Unit => ClvmExpr::nil(),
+            TypeExpr::Fn { .. } => callable_inner_puzzle(),
+            TypeExpr::Tuple(elems) => {
+                if elems.is_empty() {
+                    ClvmExpr::nil()
+                } else {
+                    let mut built: Vec<ClvmExpr> = elems
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| synth_ty(ctx, t, &format!("{hint}_{i}"), depth + 1))
+                        .collect();
+                    let last = built.pop().unwrap();
+                    ClvmExpr::improper_list(built, last)
+                }
+            }
+            TypeExpr::List(inner) => {
+                if depth <= 2
+                    && (h.contains("payment")
+                        || h.contains("output")
+                        || h.contains("payout")
+                        || h.contains("split"))
+                {
+                    ClvmExpr::list([synth_ty(ctx, inner, &format!("{hint}_item"), depth + 1)])
+                } else {
+                    ClvmExpr::nil()
+                }
+            }
+            TypeExpr::Union(variants) => {
+                for v in variants {
+                    if !matches!(v, TypeExpr::Nil | TypeExpr::Unit) {
+                        return synth_ty(ctx, v, hint, depth + 1);
+                    }
+                }
+                ClvmExpr::nil()
+            }
+            TypeExpr::Named(name) => {
+                if let Some(target) = ctx.aliases.get(name) {
+                    return synth_ty(ctx, target, hint, depth + 1);
+                }
+                match name.as_str() {
+                    "Int" | "MojoBalance" => ClvmExpr::int(synth_int_by_name(hint)),
+                    "Bool" => ClvmExpr::int(if h.contains("hidden") || h.contains("revoke") {
+                        0
+                    } else {
+                        1
+                    }),
+                    "Bytes32" => {
+                        if h.contains("mod_hash") && !h.contains("hash_hash") {
+                            ClvmExpr::Atom(ctx.self_mod_hash.clone())
+                        } else if h.contains("hash_hash") {
+                            ClvmExpr::Atom(
+                                ClvmExpr::Atom(ctx.self_mod_hash.clone())
+                                    .sha256tree()
+                                    .to_vec(),
+                            )
+                        } else {
+                            ClvmExpr::Atom(vec![0x22; 32])
+                        }
+                    }
+                    "PublicKey" => ClvmExpr::Atom(vec![0x88; 48]),
+                    "K1PublicKey" | "R1PublicKey" => {
+                        let mut pk = vec![0x02];
+                        pk.extend_from_slice(&[0x55; 32]);
+                        ClvmExpr::Atom(pk)
+                    }
+                    "K1Signature" | "R1Signature" => ClvmExpr::Atom(vec![0x33; 64]),
+                    "Signature" => ClvmExpr::Atom(vec![0x99; 96]),
+                    "Bytes" | "String" => ClvmExpr::Atom(b"blue".to_vec()),
+                    "Program" => callable_inner_puzzle(),
+                    "SingletonLineage" => ClvmExpr::list([
+                        ClvmExpr::Atom(vec![0x11; 32]),
+                        ClvmExpr::Atom(vec![0x22; 32]),
+                        ClvmExpr::int(1),
+                    ]),
+                    "Condition" => ClvmExpr::list([
+                        ClvmExpr::int(51),
+                        ClvmExpr::Atom(vec![0x22; 32]),
+                        ClvmExpr::int(1),
+                    ]),
+                    "Any" => {
+                        if let Some(cast_ty) = ctx.param_cast_hints.get(hint) {
+                            return synth_ty(ctx, cast_ty, hint, depth + 1);
+                        }
+                        if (h.contains("puzzle")
+                            || h.contains("prog")
+                            || h.contains("tail")
+                            || h.contains("reveal")
+                            || h.contains("finalizer")
+                            || h.contains("member"))
+                            && !h.contains("hash")
+                            && !h.contains("sol")
+                        {
+                            callable_inner_puzzle()
+                        } else if h.contains("truth")
+                            || h.contains("ephemeral")
+                            || h.contains("state")
+                            || h.contains("args")
+                            || h.contains("proof")
+                        {
+                            deep_dummy_tree(3)
+                        } else {
+                            ClvmExpr::nil()
+                        }
+                    }
+                    other => {
+                        if let Some(sd) = ctx.structs.get(other) {
+                            build_struct_expr(ctx, &sd.fields, depth + 1)
+                        } else {
+                            ClvmExpr::nil()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_struct_expr(
+        ctx: &SynthCtx<'_>,
+        fields: &[StructField],
+        depth: usize,
+    ) -> ClvmExpr {
+        if fields.is_empty() {
+            return ClvmExpr::nil();
+        }
+        let mut vals = Vec::with_capacity(fields.len());
+        for f in fields {
+            let v = if let Some(fixed) = &f.fixed_value {
+                eval_const_expr(fixed, ctx.consts).unwrap_or_else(ClvmExpr::nil)
+            } else if let Some(fty) = &f.ty {
+                synth_ty(ctx, fty, &f.name, depth + 1)
+            } else {
+                ClvmExpr::nil()
+            };
+            vals.push(v);
+        }
+        if fields.last().is_some_and(|f| f.is_rest_spread) && vals.len() >= 1 {
+            let tail = vals.pop().unwrap();
+            ClvmExpr::improper_list(vals, tail)
+        } else {
+            ClvmExpr::list(vals)
+        }
+    }
+
+    fn build_param_list(ctx: &SynthCtx<'_>, params: &[Param]) -> (Vec<ClvmExpr>, ClvmExpr) {
+        if params.is_empty() {
+            return (Vec::new(), ClvmExpr::nil());
+        }
+        let mut vals: Vec<ClvmExpr> = params
+            .iter()
+            .map(|p| synth_ty(ctx, &p.ty, &p.name, 0))
+            .collect();
+        let list_expr = if params.last().is_some_and(|p| p.is_rest_spread) {
+            let mut head = vals.clone();
+            let tail = head.pop().unwrap();
+            ClvmExpr::improper_list(head, tail)
+        } else {
+            ClvmExpr::list(vals.clone())
+        };
+        if params.last().is_some_and(|p| p.is_rest_spread) && vals.last().is_some_and(ClvmExpr::is_nil)
+        {
+            vals.pop();
+        }
+        (vals, list_expr)
+    }
+
+    let ctx = SynthCtx {
+        structs: &compiled.checked_summary.struct_defs,
+        aliases: &aliases,
+        consts: &consts,
+        param_cast_hints: &param_cast_hints,
+        self_mod_hash: self_mod_hash_bytes,
+    };
+
+    let (curried_args, _) = build_param_list(&ctx, &compiled.curried_params);
+    let (_, solution_expr) = build_param_list(&ctx, &compiled.solution_params);
+    (curried_args, solution_expr)
+}
+
 // ============================================================================
 // Compile-Time Constant & Partial `sha256tree` Folder
 // ============================================================================
