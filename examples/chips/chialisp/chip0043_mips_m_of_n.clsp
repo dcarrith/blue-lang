@@ -1,0 +1,50 @@
+(mod (
+    M_REQUIRED
+    MERKLE_ROOT
+    delegated_puzzle_hash
+    member_proof
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun merge_list (list_a list_b)
+    (if list_a
+        (c (f list_a) (merge_list (r list_a) list_b))
+        list_b
+    )
+  )
+
+  (defun handle_branch (branch dph)
+    (if (l branch)
+        (hash_and_run branch dph)
+        (list branch () 0)
+    )
+  )
+
+  (defun hash_and_run (tree dph)
+    (if (f tree)
+        (assign
+          left_res (handle_branch (f tree) dph)
+          right_res (handle_branch (r tree) dph)
+          (list
+            (sha256 2 (f left_res) (f right_res))
+            (merge_list (f (r left_res)) (f (r right_res)))
+            (+ (f (r (r left_res))) (f (r (r right_res))))
+          )
+        )
+        (list
+          (sha256 1 (sha256tree (f (r tree))))
+          (a (f (r tree)) (c dph (r (r tree))))
+          1
+        )
+    )
+  )
+
+  (assign
+    res (hash_and_run member_proof delegated_puzzle_hash)
+    (if (all (= M_REQUIRED (f (r (r res)))) (= MERKLE_ROOT (f res)))
+        (f (r res))
+        (x)
+    )
+  )
+)

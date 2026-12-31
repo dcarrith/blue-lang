@@ -263,6 +263,28 @@ pub fn tokenize_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Comment>), S
                 continue;
             }
 
+            if b == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'b' || bytes[i + 1] == b'B') {
+                i += 2;
+                col += 2;
+                let bin_start = i;
+                while i < bytes.len() && (bytes[i] == b'0' || bytes[i] == b'1' || bytes[i] == b'_')
+                {
+                    i += 1;
+                    col += 1;
+                }
+                let raw: String = src[bin_start..i].chars().filter(|&c| c != '_').collect();
+                if raw.is_empty() {
+                    return Err(format!("empty binary literal at {line}:{start_col}"));
+                }
+                let val = i128::from_str_radix(&raw, 2)
+                    .map_err(|e| format!("invalid binary int at {line}:{start_col}: {e}"))?;
+                tokens.push(Token {
+                    kind: TokenKind::IntLit(val),
+                    span: make_span(i),
+                });
+                continue;
+            }
+
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                 i += 1;
                 col += 1;

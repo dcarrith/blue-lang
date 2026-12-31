@@ -1,0 +1,85 @@
+// CHIP-0066: DOG Token Anti-Collusion Holder-Change-Exempt Transfer-Fee Layer (Blue)
+inline const BASIS_POINTS: Int = 10000;
+
+export struct Layer {
+    mod_hash: Bytes32,
+    mod_hash_hash: Bytes32,
+    issuer_puzzle_hash_hash: Bytes32,
+    fee_basis_points_hash: Bytes32,
+}
+
+export struct Wrapped {
+    conditions: List<Condition>,
+    ...kept: Int,
+}
+
+verify ceiling_transfer_fee_positive_for_small_send(sent: Int, fee_bps: Int) {
+    assume sent >= 1;
+    assume fee_bps >= 1;
+    assert sent * fee_bps + 9999 >= 10000;
+}
+
+inline fn layer_puzzle_hash(layer: Layer, inner_puzzle_hash: Bytes32) -> Bytes32 {
+    return curry_tree_hash(
+        layer.mod_hash,
+        [
+            layer.mod_hash_hash,
+            layer.issuer_puzzle_hash_hash,
+            layer.fee_basis_points_hash,
+            inner_puzzle_hash,
+        ],
+    );
+}
+
+fn wrap(layer: Layer, my_inner_puzzle_hash: Bytes32, conditions: List<Condition>) -> Wrapped
+  needs { Ledger.CreateCoin } {
+    if conditions is nil {
+        return Wrapped { conditions: nil, kept: 0 };
+    }
+    let condition: Condition = conditions.first;
+    let wrapped = wrap(layer, my_inner_puzzle_hash, conditions.rest);
+    if condition is CreateCoin {
+        let kept = if condition.puzzle_hash == my_inner_puzzle_hash { wrapped.kept + condition.amount } else { wrapped.kept };
+        let created = CreateCoin { ...condition, puzzle_hash: layer_puzzle_hash(layer, condition.puzzle_hash) };
+        return Wrapped { conditions: [created, ...wrapped.conditions], kept };
+    }
+    return Wrapped { conditions: [condition, ...wrapped.conditions], kept: wrapped.kept };
+}
+
+#[puzzle]
+#[max_cost(20000000)]
+export fn chip0066_dog_transfer_fee(
+    #[curried] mod_hash: Bytes32,
+    #[curried] issuer_puzzle_hash: Bytes32,
+    #[curried] fee_basis_points: Int,
+    #[curried] inner_puzzle: fn(...solution: Any) -> List<Condition>,
+    my_amount: Int,
+    inner_solution: Any,
+) -> List<Condition>
+  needs { Coin.AssertAmount, Ledger.CreateCoin } {
+    let layer = Layer {
+        mod_hash,
+        mod_hash_hash: tree_hash_atom(mod_hash),
+        issuer_puzzle_hash_hash: tree_hash_atom(issuer_puzzle_hash),
+        fee_basis_points_hash: tree_hash_atom(fee_basis_points as Bytes),
+    };
+    let my_inner_puzzle_hash = tree_hash(inner_puzzle);
+    let wrapped = wrap(layer, my_inner_puzzle_hash, inner_puzzle(...inner_solution));
+    let conditions = [AssertMyAmount { amount: my_amount }, ...wrapped.conditions];
+    if my_inner_puzzle_hash == issuer_puzzle_hash {
+        return conditions;
+    }
+    let sent = my_amount - wrapped.kept;
+    let fee_amt = if sent > 0 { (sent * fee_basis_points + BASIS_POINTS - 1) / BASIS_POINTS } else { 0 };
+    if fee_amt == 0 {
+        return conditions;
+    }
+    return [
+        CreateCoin {
+            puzzle_hash: layer_puzzle_hash(layer, issuer_puzzle_hash),
+            amount: fee_amt,
+            memos: Memos { value: [issuer_puzzle_hash] },
+        },
+        ...conditions,
+    ];
+}

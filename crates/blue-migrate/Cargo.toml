@@ -14,3 +14,9 @@ documentation.workspace = true
 blue-syntax = { path = "../blue-syntax" }
 blue-types = { path = "../blue-types" }
 hex.workspace = true
+
+[dev-dependencies]
+blue-clvm = { path = "../blue-clvm" }
+blue-egraph = { path = "../blue-egraph" }
+blue-fmt = { path = "../blue-fmt" }
+blue-hir = { path = "../blue-hir" }

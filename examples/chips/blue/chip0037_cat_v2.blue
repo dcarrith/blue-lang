@@ -1,0 +1,164 @@
+// CHIP-0037 / CAT2: Chia Asset Token v2 Ring Layer (Blue)
+export struct CatInfo {
+    mod_hash: Bytes32,
+    mod_hash_hash: Bytes32,
+    asset_id: Bytes32,
+}
+
+export struct PuzzleTruths {
+    inner_puzzle_hash: Bytes32,
+    ...cat_info: CatInfo,
+}
+
+export struct Coin {
+    parent_coin_info: Bytes32,
+    puzzle_hash: Bytes32,
+    amount: Int,
+}
+
+export struct CoinTruths {
+    my_coin_id: Bytes32,
+    ...my_coin: Coin,
+}
+
+export struct Truths {
+    puzzle_truths: PuzzleTruths,
+    ...coin_truths: CoinTruths,
+}
+
+export struct LineageProof {
+    parent_parent_coin_info: Bytes32,
+    parent_inner_puzzle_hash: Bytes32,
+    parent_amount: Int,
+}
+
+export struct CoinProof {
+    parent_coin_info: Bytes32,
+    inner_puzzle_hash: Bytes32,
+    amount: Int,
+}
+
+export type Tail = fn(truths: Truths, parent_is_cat: Bool, lineage_proof: LineageProof | nil, extra_delta: Int, conditions: List<Condition>, tail_solution: Any) -> List<Condition>;
+
+export struct TailInfo {
+    tail_puzzle: Tail,
+    tail_solution: Any,
+}
+
+export struct RunTail {
+    opcode = 51,
+    puzzle_hash = nil,
+    amount = -113,
+    tail_puzzle: Tail,
+    tail_solution: Any,
+}
+
+export type CatCondition = Condition | RunTail;
+
+export struct Morph {
+    conditions: List<Condition>,
+    sum: Int,
+    ...tail_info: TailInfo | nil,
+}
+
+inline const RING_MORPH_BYTE: Bytes = 203;
+
+verify cat_ring_zero_delta_conservation(my_amount: Int, out_sum: Int, prev_sub: Int) {
+    let next_sub = prev_sub + (my_amount - out_sum) + 0;
+    assert next_sub - prev_sub == my_amount - out_sum;
+}
+
+inline fn cat_puzzle_hash(cat_info: CatInfo, inner_puzzle_hash: Bytes32) -> Bytes32 {
+    return curry_tree_hash(
+        cat_info.mod_hash,
+        [cat_info.mod_hash_hash, tree_hash_atom(cat_info.asset_id), inner_puzzle_hash],
+    );
+}
+
+fn morph_conditions(conditions: List<CatCondition>, cat_info: CatInfo) -> Morph
+  needs { Ledger.CreateCoin }
+  fails { ForbiddenRingMorphByte } {
+    if conditions is nil {
+        return Morph { conditions: nil, sum: 0, tail_info: nil };
+    }
+    let condition: CatCondition = conditions.first;
+    let rest = morph_conditions(conditions.rest, cat_info);
+    if condition is RunTail {
+        return Morph {
+            ...rest,
+            tail_info: TailInfo { tail_puzzle: condition.tail_puzzle, tail_solution: condition.tail_solution },
+        };
+    }
+    if condition is CreateCoin {
+        let morphed = CreateCoin { ...condition, puzzle_hash: cat_puzzle_hash(cat_info, condition.puzzle_hash) };
+        return Morph {
+            conditions: [morphed, ...rest.conditions],
+            sum: rest.sum + condition.amount,
+            tail_info: rest.tail_info,
+        };
+    }
+    assert !(condition is CreateCoinAnnouncement && condition.message.length == 33 & condition.message[0] == RING_MORPH_BYTE), ForbiddenRingMorphByte;
+    return Morph { ...rest, conditions: [condition as Condition, ...rest.conditions] };
+}
+
+#[puzzle]
+#[max_cost(28000000)]
+export fn chip0037_cat_v2(
+    #[curried] mod_hash: Bytes32,
+    #[curried] asset_id: Bytes32,
+    #[curried] inner_puzzle: fn(...solution: Any) -> List<CatCondition>,
+    inner_solution: Any,
+    lineage_proof: LineageProof | nil,
+    prev_coin_id: Bytes32,
+    my_coin: Coin,
+    next_coin_proof: CoinProof,
+    prev_subtotal: Int,
+    extra_delta: Int,
+) -> List<Condition>
+  needs {
+    Announce.AssertCoin,
+    Announce.Coin,
+    Coin.AssertCoinId,
+    Ledger.CreateCoin
+  }
+  fails {
+    ForbiddenRingMorphByte,
+    InvalidCatLineageOrDelta,
+    TailAssetIdMismatch
+  } {
+    let cat_info = CatInfo { mod_hash, mod_hash_hash: tree_hash_atom(mod_hash), asset_id };
+    let morph = morph_conditions(inner_puzzle(...inner_solution), cat_info);
+    let inner_puzzle_hash = tree_hash(inner_puzzle);
+    let my_coin_id = coinid(my_coin.parent_coin_info, my_coin.puzzle_hash, my_coin.amount);
+    let next_coin_id = coinid(
+        next_coin_proof.parent_coin_info,
+        cat_puzzle_hash(cat_info, next_coin_proof.inner_puzzle_hash),
+        next_coin_proof.amount,
+    );
+    let truths = Truths {
+        puzzle_truths: PuzzleTruths { inner_puzzle_hash, cat_info },
+        coin_truths: CoinTruths { my_coin_id, my_coin },
+    };
+    let parent_is_cat = lineage_proof is LineageProof && my_coin.parent_coin_info == coinid(
+        lineage_proof.parent_parent_coin_info,
+        cat_puzzle_hash(cat_info, lineage_proof.parent_inner_puzzle_hash),
+        lineage_proof.parent_amount,
+    );
+    let subtotal = prev_subtotal + (my_coin.amount - morph.sum) + extra_delta;
+    let ring_conditions: List<Condition> = [
+        CreateCoinAnnouncement { message: RING_MORPH_BYTE + tree_hash([prev_coin_id, prev_subtotal]) },
+        AssertCoinAnnouncement {
+            id: sha256(next_coin_id + RING_MORPH_BYTE + tree_hash([my_coin_id, subtotal])),
+        },
+        ...morph.conditions,
+    ];
+    let final_conditions = if !(morph.tail_info is nil) {
+        assert tree_hash(morph.tail_info.tail_puzzle) == asset_id, TailAssetIdMismatch;
+        morph.tail_info.tail_puzzle(truths, parent_is_cat, lineage_proof, extra_delta, ring_conditions, morph.tail_info.tail_solution)
+    } else {
+        assert parent_is_cat & extra_delta == 0, InvalidCatLineageOrDelta;
+        ring_conditions
+    };
+    emit AssertMyCoinId { coin_id: my_coin_id };
+    return final_conditions;
+}

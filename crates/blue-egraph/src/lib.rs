@@ -493,7 +493,7 @@ fn is_guaranteed_total_cheap_atom(
                 if b.len() == 1
                     && matches!(
                         b[0],
-                        op::ADD | op::SUB | op::LOGAND | op::LOGIOR | op::LOGXOR
+                        op::ADD | op::SUB | op::MUL | op::LOGAND | op::LOGIOR | op::LOGXOR
                     ) =>
             {
                 let mut cursor = rest.as_ref();
@@ -504,6 +504,18 @@ fn is_guaranteed_total_cheap_atom(
                     cursor = next;
                 }
                 cursor.is_nil()
+            }
+            ClvmExpr::Atom(b) if b == &[op::DIV] => {
+                if let Some([num, den]) = extract_fixed_args::<2>(rest) {
+                    let pos_const_den = match unquote(den) {
+                        Some(ClvmExpr::Atom(db)) if !db.is_empty() => decode_clvm_int(&db) > 0,
+                        _ => false,
+                    };
+                    pos_const_den
+                        && is_guaranteed_total_cheap_atom(num, dominated_paths, dominated_atoms)
+                } else {
+                    false
+                }
             }
             ClvmExpr::Atom(b) if b == &[op::IF] => {
                 if let Some([c, t, e]) = extract_fixed_args::<3>(rest) {
@@ -962,6 +974,85 @@ fn is_unconditional_raise(expr: &ClvmExpr) -> bool {
     )
 }
 
+/// Symmetric-Trap Branch Totality Theorem (`D4` / `D7`):
+/// If `T` and `E` are small (`<= 32 B`) bounded-cost expressions whose ONLY possible fault
+/// modes are tree-path traversal and atom-operand checks, and `(paths(T), atom_paths(T)) == (paths(E), atom_paths(E))`
+/// (e.g. `(sha256 2 A B)` vs `(sha256 2 B A)` in Merkle proof verification!), then `T` traps in
+/// environment `Env` iff `E` traps in `Env`, making strict `(i C T E)` 100% observationally equivalent
+/// to `(a (i C (q . T) (q . E)) 1)` across all adversarial inputs while saving 8 bytes (`96,000` cost)!
+fn branches_have_identical_cheap_trap_domain(t: &ClvmExpr, e: &ClvmExpr) -> bool {
+    if t.serialized_len() > 32 || e.serialized_len() > 32 {
+        return false;
+    }
+    let (mut tp, mut ta) = (BTreeSet::new(), BTreeSet::new());
+    let (mut ep, mut ea) = (BTreeSet::new(), BTreeSet::new());
+    collect_exact_cheap_trap_domain(t, false, &mut tp, &mut ta)
+        && collect_exact_cheap_trap_domain(e, false, &mut ep, &mut ea)
+        && tp == ep
+        && ta == ea
+}
+
+fn collect_exact_cheap_trap_domain(
+    expr: &ClvmExpr,
+    must_be_atom: bool,
+    paths: &mut BTreeSet<u128>,
+    atom_paths: &mut BTreeSet<u128>,
+) -> bool {
+    match expr {
+        ClvmExpr::Atom(b) if b.is_empty() => true,
+        ClvmExpr::Atom(b) => {
+            let v = decode_clvm_int(b);
+            if v < 1 {
+                return false;
+            }
+            add_path_and_ancestors(v as u128, paths);
+            if must_be_atom {
+                atom_paths.insert(v as u128);
+            }
+            true
+        }
+        ClvmExpr::Pair(head, rest) => {
+            let ClvmExpr::Atom(hb) = head.as_ref() else {
+                return false;
+            };
+            if hb == &[op::QUOTE] {
+                return !must_be_atom || matches!(rest.as_ref(), ClvmExpr::Atom(_));
+            }
+            if hb.len() != 1 {
+                return false;
+            }
+            let op_code = hb[0];
+            if must_be_atom && !returns_guaranteed_atom(expr) {
+                return false;
+            }
+            let args_must_be_atoms = match op_code {
+                op::CONS | op::LISTP | op::NOT => false,
+                op::SHA256
+                | op::CONCAT
+                | op::STRLEN
+                | op::EQ
+                | op::GT
+                | op::GT_BYTES
+                | op::ADD
+                | op::SUB
+                | op::MUL
+                | op::LOGAND
+                | op::LOGIOR
+                | op::LOGXOR => true,
+                _ => return false,
+            };
+            let mut cur = rest.as_ref();
+            while let ClvmExpr::Pair(arg, next) = cur {
+                if !collect_exact_cheap_trap_domain(arg, args_must_be_atoms, paths, atom_paths) {
+                    return false;
+                }
+                cur = next;
+            }
+            cur.is_nil()
+        }
+    }
+}
+
 fn unwrap_not_call(expr: &ClvmExpr) -> Option<ClvmExpr> {
     if let ClvmExpr::Pair(h, args) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::NOT]) {
@@ -1140,17 +1231,25 @@ fn rewrite_recursive(
                                     known_pairs,
                                     stats,
                                 );
+                                let mut val_dom = dominated_paths.clone();
+                                collect_evaluated_paths(&opt_val, &mut val_dom);
                                 let mut val_atoms = dominated_atoms.clone();
                                 collect_evaluated_atoms(&opt_val, &mut val_atoms);
 
                                 let mut body_dom = BTreeSet::new();
+                                let mut body_atoms = BTreeSet::new();
                                 body_dom.insert(1);
                                 body_dom.insert(2);
                                 body_dom.insert(3);
-                                for &p in dominated_paths {
+                                record_constructed_frame_paths(
+                                    &opt_val,
+                                    2,
+                                    &mut body_dom,
+                                    &mut body_atoms,
+                                );
+                                for &p in &val_dom {
                                     body_dom.insert((p << 1) | 1);
                                 }
-                                let mut body_atoms = BTreeSet::new();
                                 if returns_guaranteed_atom(&opt_val) {
                                     body_atoms.insert(2);
                                 }
@@ -1298,15 +1397,19 @@ fn rewrite_recursive(
 
                                     // Note: for strict `(i C T E)`, BOTH `T` and `E` execute regardless of whether `C` was truthy,
                                     // so strict lowering requires totality under `(else_dom, unconditional_atoms)`!
-                                    if is_guaranteed_total_with_atoms(
-                                        &opt_then,
-                                        &else_dom,
-                                        &unconditional_atoms,
-                                    ) && is_guaranteed_total_with_atoms(
-                                        &opt_else,
-                                        &else_dom,
-                                        &unconditional_atoms,
-                                    ) {
+                                    let both_total_or_symmetric_trap =
+                                        (is_guaranteed_total_with_atoms(
+                                            &opt_then,
+                                            &else_dom,
+                                            &unconditional_atoms,
+                                        ) && is_guaranteed_total_with_atoms(
+                                            &opt_else,
+                                            &else_dom,
+                                            &unconditional_atoms,
+                                        )) || branches_have_identical_cheap_trap_domain(
+                                            &opt_then, &opt_else,
+                                        );
+                                    if both_total_or_symmetric_trap {
                                         stats.lazy_ifs_lowered_to_strict += 1;
                                         if opt_else.is_nil() && is_boolean_01_expr(&opt_then) {
                                             let mut all_args = Vec::new();
@@ -1579,6 +1682,11 @@ pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
         .filter(|(lit, count)| {
             if *count < 2 {
                 return false;
+            }
+            if let ClvmExpr::Atom(b) = lit {
+                if let Some(comp) = try_compress_small_preimage_digest(b) {
+                    return (34 + *count as usize) < (*count as usize) * comp.serialized_len();
+                }
             }
             let s = lit.serialized_len();
             (*count as usize - 1) * (s + 1) > 3
@@ -2843,6 +2951,12 @@ fn optimize_evaluated_code_post_pool(
 
             if opt_tail.is_nil() {
                 if let ClvmExpr::Atom(hb) = &opt_head {
+                    if hb.len() == 1 && hb[0] == op::CONS && items.len() == 2 {
+                        if let (Some(c0), Some(c1)) = (unquote(&items[0]), unquote(&items[1])) {
+                            stats.const_prefixes_coalesced += 1;
+                            return ClvmExpr::quote(ClvmExpr::pair(c0, c1));
+                        }
+                    }
                     if hb.len() == 1 && matches!(hb[0], op::SHA256 | op::CONCAT) {
                         let coalesced = coalesce_adjacent_const_atoms(items, stats);
                         if hb[0] == op::CONCAT && coalesced.len() == 1 {

@@ -1,0 +1,45 @@
+// CHIP-0043: WebAuthn Hardware Passkey secp256r1 Member Puzzle (Blue)
+inline const B64_CHARSET: Bytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+verify webauthn_b64url_challenge_span(prefix_len: Int, b64_len: Int, quote_len: Int) {
+    assume prefix_len == 13;
+    assume b64_len == 43;
+    assume quote_len == 1;
+    assert prefix_len + b64_len + quote_len == 57;
+}
+
+inline fn ubyte(b: Bytes) -> Int {
+    let v = b as Int;
+    return if v > -1 { v } else { v + 256 };
+}
+
+fn encode_triples(n: Int, padded: Bytes) -> Bytes {
+    if n == 33 {
+        return "";
+    }
+    let b0 = ubyte(padded[n]);
+    let b1 = ubyte(padded[n + 1]);
+    let b2 = ubyte(padded[n + 2]);
+    return B64_CHARSET[b0 / 4] + B64_CHARSET[b0 % 4 * 16 + b1 / 16] + B64_CHARSET[b1 % 16 * 4 + b2 / 64] + B64_CHARSET[b2 % 64] + encode_triples(n + 3, padded);
+}
+
+#[puzzle]
+#[max_cost(25000000)]
+export fn chip0043_mips_passkey_member(
+    #[curried] secp_pk: R1PublicKey,
+    delegated_puzzle_hash: Bytes32,
+    authenticator_data: Bytes,
+    client_data_json: Bytes,
+    challenge_index: Int,
+    signature: R1Signature,
+    coin_id: Bytes32,
+) -> List<Condition>
+  needs { Coin.AssertCoinId }
+  fails { WebAuthnChallengeMismatch } {
+    let padded = sha256(delegated_puzzle_hash + coin_id) + 0x00;
+    let b64_msg = encode_triples(0, padded)[0..43];
+    let challenge = "\"challenge\":\"" + b64_msg + "\"";
+    assert client_data_json[challenge_index..challenge_index + 57] == challenge, WebAuthnChallengeMismatch;
+    secp256r1_verify(secp_pk, sha256(authenticator_data + sha256(client_data_json)), signature);
+    emit AssertMyCoinId { coin_id };
+}

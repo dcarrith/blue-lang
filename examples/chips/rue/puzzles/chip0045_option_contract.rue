@@ -1,0 +1,80 @@
+// CHIP-0045: American Put & Call Option Contract Singleton Inner Puzzle (Rue 0.13.1)
+import chips_lib::*;
+
+inline fn wrap_ph(
+    mod_hash: Bytes32,
+    underlying_cid: Bytes32,
+    underlying_dph: Bytes32,
+    inner_ph: Bytes32,
+) -> Bytes32 {
+    curry_tree_hash(
+        mod_hash,
+        [
+            tree_hash_atom(mod_hash),
+            tree_hash_atom(underlying_cid),
+            tree_hash_atom(underlying_dph),
+            tree_hash_atom(inner_ph),
+        ],
+    )
+}
+
+fn morph_conditions(
+    mod_hash: Bytes32,
+    underlying_cid: Bytes32,
+    underlying_dph: Bytes32,
+    conditions: List<Condition>,
+    melted: Bool,
+    exercised: Bool,
+) -> List<Condition> {
+    if conditions is nil {
+        assert melted == exercised;
+        return nil;
+    }
+    inline let (c, rest) = conditions;
+    if c is CreateCoin {
+        if c.amount == -113 {
+            return [
+                c,
+                ...morph_conditions(mod_hash, underlying_cid, underlying_dph, rest, true, exercised),
+            ];
+        }
+        let wrapped = CreateCoin {
+            ...c,
+            puzzle_hash: wrap_ph(mod_hash, underlying_cid, underlying_dph, c.puzzle_hash),
+        };
+        return [
+            wrapped,
+            ...morph_conditions(mod_hash, underlying_cid, underlying_dph, rest, melted, exercised),
+        ];
+    }
+    if c is SendMessage {
+        if (c.mode == MSG_PUZZLE_TO_COIN)
+            && !(c.receiver is nil)
+            && (unchecked_cast::<Bytes>(c.receiver.first) == underlying_cid)
+        {
+            assert c.message == (underlying_dph as Bytes);
+            return [
+                c,
+                ...morph_conditions(mod_hash, underlying_cid, underlying_dph, rest, melted, true),
+            ];
+        }
+    }
+    [c, ...morph_conditions(mod_hash, underlying_cid, underlying_dph, rest, melted, exercised)]
+}
+
+export fn main(
+    mod_hash: Bytes32,
+    underlying_coin_id: Bytes32,
+    underlying_delegated_ph: Bytes32,
+    inner_puzzle: fn(...sol: Any) -> List<Condition>,
+    inner_solution: Any,
+) -> List<Condition> {
+    morph_conditions(
+        mod_hash,
+        underlying_coin_id,
+        underlying_delegated_ph,
+        inner_puzzle(...inner_solution),
+        false,
+        false,
+    )
+}

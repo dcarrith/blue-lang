@@ -1,0 +1,16 @@
+// CHIP-0043: BLS AGG_SIG_ME Delegated Conditions Member Puzzle (Blue)
+verify bls_g1_pubkey_size(pk_bytes: Int) {
+    assume pk_bytes == 48;
+    assert pk_bytes > 32;
+}
+
+#[puzzle]
+#[max_cost(6000000)]
+export fn chip0043_p2_delegated_conditions(
+    #[curried] public_key: PublicKey,
+    conditions: List<Condition>,
+) -> List<Condition>
+  needs { Sig.AggSigMe } {
+    emit AggSigMe { public_key, message: tree_hash(conditions) };
+    return conditions;
+}

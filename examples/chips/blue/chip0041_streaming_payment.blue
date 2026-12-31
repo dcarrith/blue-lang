@@ -1,0 +1,65 @@
+// CHIP-0041: Linear Time-Vesting Streaming Payment Puzzle (Blue)
+
+import chips_lib;
+
+verify linear_stream_conservation(my_amount: Int, to_pay: Int) {
+    assume my_amount >= to_pay;
+    assume to_pay >= 0;
+    let remaining = my_amount - to_pay;
+    assert to_pay + remaining == my_amount;
+}
+
+#[puzzle]
+#[max_cost(12000000)]
+export fn chip0041_streaming_payment(
+    #[curried] recipient: Bytes32,
+    #[curried] clawback_ph: Bytes32,
+    #[curried] end_time: Int,
+    #[curried] self_hash: Bytes32,
+    #[curried] last_payment_time: Int,
+    my_amount: Int,
+    payment_time: Int,
+    to_pay: Int,
+    clawback: Bool,
+) -> List<Condition>
+  needs {
+    Coin.AssertAmount,
+    Ledger.CreateCoin,
+    Ledger.Remark,
+    Msg.Receive,
+    Time.Assert
+  }
+  fails { InvalidStreamPayout } {
+    assert to_pay == my_amount * (payment_time - last_payment_time) / (end_time - last_payment_time), InvalidStreamPayout;
+    emit AssertMyAmount { amount: my_amount };
+    if clawback {
+        emit AssertBeforeSecondsAbsolute { seconds: payment_time };
+    } else {
+        emit AssertSecondsAbsolute { seconds: payment_time };
+    }
+    if to_pay == 0 {
+        emit Remark {};
+    } else {
+        emit CreateCoin { puzzle_hash: recipient, amount: to_pay, memos: Memos { value: [recipient] } };
+    }
+    if my_amount == to_pay {
+        emit Remark {};
+    } else {
+        let next_ph = if clawback {
+            clawback_ph
+        } else {
+            curry_tree_hash(self_hash, [tree_hash_atom(self_hash), tree_hash_atom(payment_time as Bytes)])
+        };
+        emit CreateCoin {
+            puzzle_hash: next_ph,
+            amount: my_amount - to_pay,
+            memos: Memos { value: [sha256("s" + recipient)] },
+        };
+    }
+    let sender_ph = if clawback { clawback_ph } else { recipient };
+    emit ReceiveMessage {
+        mode: MSG_PUZZLE_TO_COIN,
+        message: payment_time as Bytes,
+        sender: [sender_ph],
+    };
+}

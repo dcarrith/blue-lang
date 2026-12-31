@@ -1,0 +1,17 @@
+// CHIP-0037: Multi-Coin 1-Signature Controller Puzzle (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    controller_puzzle_hash: Bytes32,
+    delegated_puzzle: fn(...sol: Any) -> List<Condition>,
+    delegated_solution: Any,
+) -> List<Condition> {
+    [
+        ReceiveMessage {
+            mode: MSG_PUZZLE_TO_COIN,
+            message: tree_hash(delegated_puzzle),
+            sender: [controller_puzzle_hash],
+        },
+        ...delegated_puzzle(...delegated_solution),
+    ]
+}

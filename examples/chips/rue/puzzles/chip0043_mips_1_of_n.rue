@@ -1,0 +1,25 @@
+// CHIP-0043: Meta Inner Puzzle Spec (MIPS) 1-of-N Merkle Custody Vault (Rue 0.13.1)
+fn merkle_up(cur_hash: Bytes32, bits: Int, siblings: List<Bytes32>) -> Bytes32 {
+    if siblings is nil {
+        return cur_hash;
+    }
+    let next_hash = inline if (bits & 1) != 0 {
+        tree_hash_pair(siblings.first, cur_hash)
+    } else {
+        tree_hash_pair(cur_hash, siblings.first)
+    };
+    merkle_up(next_hash, bits >> 1, siblings.rest)
+}
+
+export fn main(
+    merkle_root: Bytes32,
+    delegated_puzzle_hash: Bytes32,
+    path_bits: Int,
+    merkle_siblings: List<Bytes32>,
+    member_puzzle: fn(dph: Bytes32, ...sol: Any) -> List<Condition>,
+    member_solution: Any,
+) -> List<Condition> {
+    let leaf_hash = tree_hash_atom(tree_hash(member_puzzle));
+    assert merkle_up(leaf_hash, path_bits, merkle_siblings) == merkle_root;
+    member_puzzle(delegated_puzzle_hash, ...member_solution)
+}

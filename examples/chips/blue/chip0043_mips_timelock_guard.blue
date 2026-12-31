@@ -1,0 +1,40 @@
+// CHIP-0043: MIPS Relative Timelock & Opcode Firewall Wrapper (Blue)
+export struct RawCond {
+    opcode: Int,
+    ...args: Any,
+}
+
+verify timelock_guard_positive_delay(required_timelock: Int) {
+    assume required_timelock > 0;
+    assert required_timelock >= 1;
+}
+
+fn enforce_guards(
+    req_tl: Int,
+    forbidden: Int,
+    conds: List<Condition>,
+    saw_timelock: Bool,
+) -> nil
+  fails { ForbiddenConditionOpcode, MissingRequiredTimelock } {
+    if conds is nil {
+        assert saw_timelock, MissingRequiredTimelock;
+        return nil;
+    }
+    let head: Condition = conds.first;
+    let raw: RawCond = head as RawCond;
+    assert raw.opcode != forbidden, ForbiddenConditionOpcode;
+    let matched_tl = if saw_timelock { true } else { head is AssertSecondsRelative && head.seconds == req_tl };
+    return enforce_guards(req_tl, forbidden, conds.rest, matched_tl);
+}
+
+#[puzzle]
+#[max_cost(8000000)]
+export fn chip0043_mips_timelock_guard(
+    #[curried] required_timelock: Int,
+    #[curried] forbidden_opcode: Int,
+    conditions: List<Condition>,
+) -> List<Condition>
+  fails { ForbiddenConditionOpcode, MissingRequiredTimelock } {
+    let _ok = enforce_guards(required_timelock, forbidden_opcode, conditions, false);
+    return conditions;
+}

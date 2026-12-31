@@ -28,7 +28,9 @@ enum LinearState {
 /// Map a Chia condition struct constructor to its canonical `needs` capability name.
 pub fn condition_capability(struct_name: &str) -> Option<&'static str> {
     match struct_name {
-        "CreateCoin" | "ReserveCreateCoin" => Some("Ledger.CreateCoin"),
+        "CreateCoin" | "ReserveCreateCoin" | "ReserveCondition" => Some("Ledger.CreateCoin"),
+        "ReserveFee" => Some("Ledger.ReserveFee"),
+        "TransferNft" => Some("Nft.Transfer"),
         "RunTailCondition" => Some("Cat.RunTail"),
         "Remark" => Some("Ledger.Remark"),
         "AssertMyAmount" => Some("Coin.AssertAmount"),

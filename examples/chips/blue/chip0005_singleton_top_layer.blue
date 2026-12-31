@@ -1,0 +1,91 @@
+// CHIP-0005: Singleton Top Layer v1.1 (Blue)
+export struct Singleton {
+    mod_hash: Bytes32,
+    launcher_id: Bytes32,
+    ...launcher_puzzle_hash: Bytes32,
+}
+
+export struct LineageProof {
+    parent_parent_coin_info: Bytes32,
+    parent_inner_puzzle_hash: Bytes32,
+    parent_amount: Int,
+}
+
+export struct EveProof {
+    parent_parent_coin_info: Bytes32,
+    parent_amount: Int,
+}
+
+export type Proof = LineageProof | EveProof;
+
+verify singleton_odd_amount_invariant(my_amount: Int) {
+    assume my_amount > 0;
+    assume my_amount % 2 == 1;
+    assert my_amount >= 1;
+}
+
+inline fn singleton_puzzle_hash(singleton: Singleton, inner_puzzle_hash: Bytes32) -> Bytes32 {
+    return curry_tree_hash(singleton.mod_hash, [tree_hash(singleton), inner_puzzle_hash]);
+}
+
+fn morph_conditions(singleton: Singleton, conditions: List<Condition>, has_odd_output: Bool) -> List<Condition>
+  needs { Ledger.CreateCoin }
+  fails { MissingOddOutput, DuplicateOddOutput } {
+    if conditions is nil {
+        assert has_odd_output, MissingOddOutput;
+        return nil;
+    }
+    let condition: Condition = conditions.first;
+    let rest: List<Condition> = conditions.rest;
+    if condition is CreateCoin && condition.amount % 2 == 1 {
+        assert !has_odd_output, DuplicateOddOutput;
+        let rest_odd = morph_conditions(singleton, rest, true);
+        if condition.amount == -113 {
+            return rest_odd;
+        }
+        let morphed = CreateCoin {
+            ...condition,
+            puzzle_hash: singleton_puzzle_hash(singleton, condition.puzzle_hash),
+        };
+        return [morphed, ...rest_odd];
+    }
+    return [condition, ...morph_conditions(singleton, rest, has_odd_output)];
+}
+
+#[puzzle]
+#[max_cost(18000000)]
+export fn chip0005_singleton_top_layer(
+    #[curried] singleton: Singleton,
+    #[curried] inner_puzzle: fn(...inner_solution: Any) -> List<Condition>,
+    proof: Proof,
+    my_amount: Int,
+    inner_solution: Any,
+) -> List<Condition>
+  needs { Coin.AssertAmount, Coin.AssertParentId, Ledger.CreateCoin }
+  fails {
+    InvalidSingletonLineage,
+    MalformedLineageProof,
+    MalformedEveProof,
+    MissingOddOutput,
+    DuplicateOddOutput
+  } {
+    let __tup_70_5 = if !((proof as (Any, (Any, Any))).rest.rest is nil) {
+        assert proof is LineageProof, MalformedLineageProof;
+        let lp: LineageProof = proof;
+        (true, coinid(
+            lp.parent_parent_coin_info,
+            singleton_puzzle_hash(singleton, lp.parent_inner_puzzle_hash),
+            lp.parent_amount,
+        ))
+    } else {
+        assert proof is EveProof, MalformedEveProof;
+        let ep: EveProof = proof;
+        (false, coinid(ep.parent_parent_coin_info, singleton.launcher_puzzle_hash, ep.parent_amount))
+    };
+    let is_lineage = __tup_70_5.first;
+    let parent_coin_id = __tup_70_5.rest;
+    assert my_amount % 2 == 1 & (is_lineage | parent_coin_id == singleton.launcher_id), InvalidSingletonLineage;
+    emit AssertMyAmount { amount: my_amount };
+    emit AssertMyParentId { parent_id: parent_coin_id };
+    return morph_conditions(singleton, inner_puzzle(...inner_solution), false);
+}

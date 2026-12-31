@@ -1,0 +1,30 @@
+(mod (
+    MERKLE_ROOT
+    delegated_puzzle_hash
+    path_bits
+    merkle_siblings
+    member_puzzle
+    member_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun merkle_up (cur_hash bits siblings)
+    (if siblings
+        (merkle_up
+          (if (logand bits 1)
+              (sha256 2 (f siblings) cur_hash)
+              (sha256 2 cur_hash (f siblings))
+          )
+          (ash bits -1)
+          (r siblings)
+        )
+        cur_hash
+    )
+  )
+
+  (if (= MERKLE_ROOT (merkle_up (sha256 1 (sha256tree member_puzzle)) path_bits merkle_siblings))
+      (a member_puzzle (c delegated_puzzle_hash member_solution))
+      (x)
+  )
+)

@@ -1,0 +1,41 @@
+// CHIP-0021: Bidirectional NFT1 Fusion & Defusion Swap Puzzle (Rue 0.13.1)
+export fn main(
+    self_mod_hash: Bytes32,
+    offer_settlement_ph: Bytes32,
+    side_a_root: Bytes32,
+    side_b_root: Bytes32,
+    current_direction: Int,
+    my_coin_id: Bytes32,
+    offer_nonce: Bytes32,
+    recipient_ph: Bytes32,
+) -> List<Condition> {
+    let is_fuse = current_direction == 0;
+    let required_root = inline if is_fuse { side_b_root } else { side_a_root };
+    let released_root = inline if is_fuse { side_a_root } else { side_b_root };
+    let next_dir = inline if is_fuse { 1 } else { 0 };
+    let notarized_hash = tree_hash([
+        offer_nonce,
+        [recipient_ph, 1, [recipient_ph]],
+        [required_root, 0],
+    ]);
+    let next_inner_ph = curry_tree_hash(
+        self_mod_hash,
+        [
+            tree_hash_atom(self_mod_hash),
+            tree_hash_atom(offer_settlement_ph),
+            tree_hash_atom(side_a_root),
+            tree_hash_atom(side_b_root),
+            tree_hash_atom(next_dir as Bytes),
+        ],
+    );
+    [
+        AssertMyCoinId { coin_id: my_coin_id },
+        AssertPuzzleAnnouncement { id: sha256(offer_settlement_ph + notarized_hash) },
+        CreatePuzzleAnnouncement { message: sha256(my_coin_id + released_root) },
+        CreateCoin {
+            puzzle_hash: next_inner_ph,
+            amount: 1,
+            memos: Memos { value: [recipient_ph] },
+        },
+    ]
+}

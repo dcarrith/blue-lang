@@ -10,7 +10,7 @@ On the Chia network (`clvmr 0.22.0`, `MEMPOOL_MODE`), total mempool cost is domi
 
 $$\text{Total Mempool Cost} = \text{CLVM Execution Cost} + 12{,}000 \times \text{Serialized Puzzle Bytes}$$
 
-Saving **100 bytes** saves **1,200,000 cost units** — increasing throughput per 11-billion-cost Chia block. Across the 13-puzzle `chia-dao-v1` suite (`24,161 B` vs. Rue `25,554 B` and Chialisp 26 `31,764 B`) and the 18-puzzle CHIP-0050/0051/0054 suite (`12,171 B` vs. Rue `12,968 B`, `-6.15%` and Chialisp 26 `15,881 B`, `-23.36%`), Blue wins **31 / 31 (`100%`)** benchmarks. Follow these patterns to write maximally optimal Blue contracts.
+Saving **100 bytes** saves **1,200,000 cost units** — increasing throughput per 11-billion-cost Chia block. Across the 13-puzzle `chia-dao-v1` suite (`24,161 B` vs. Rue `25,554 B` and Chialisp 26 `31,764 B`) and the 36-puzzle / 15-CHIP ecosystem suite (`20,637 B` vs. Rue `22,236 B`, `-7.19%` and Chialisp 26 `27,369 B`, `-24.60%`, all `36/36` confirmed live on Chia `testnet11`), Blue wins **49 / 49 (`100%`)** benchmarks. Follow these patterns to write maximally optimal Blue contracts.
 
 ## 1. Leverage Type-Directed Structural `tree_hash` Unrolling
 

@@ -191,6 +191,77 @@ fn builtin_condition_struct(name: &str) -> Option<StructDecl> {
             fixed_op(63),
             field("id", TypeExpr::Named("Bytes32".into()), false),
         ],
+        "ReserveFee" => vec![
+            fixed_op(52),
+            field("amount", TypeExpr::Named("Int".into()), false),
+        ],
+        "AggSigUnsafe" => vec![
+            fixed_op(49),
+            field("public_key", TypeExpr::Named("PublicKey".into()), false),
+            field("message", TypeExpr::Named("Bytes".into()), false),
+        ],
+        "AggSigMe" => vec![
+            fixed_op(50),
+            field("public_key", TypeExpr::Named("PublicKey".into()), false),
+            field("message", TypeExpr::Named("Bytes".into()), false),
+        ],
+        "AssertMyCoinId" => vec![
+            fixed_op(70),
+            field("coin_id", TypeExpr::Named("Bytes32".into()), false),
+        ],
+        "AssertMyParentId" => vec![
+            fixed_op(71),
+            field("parent_id", TypeExpr::Named("Bytes32".into()), false),
+        ],
+        "AssertMyPuzzleHash" => vec![
+            fixed_op(72),
+            field("puzzle_hash", TypeExpr::Named("Bytes32".into()), false),
+        ],
+        "AssertMyAmount" => vec![
+            fixed_op(73),
+            field("amount", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertMyBirthSeconds" => vec![
+            fixed_op(74),
+            field("seconds", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertMyBirthHeight" => vec![
+            fixed_op(75),
+            field("height", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertEphemeral" => vec![fixed_op(76)],
+        "AssertSecondsRelative" => vec![
+            fixed_op(80),
+            field("seconds", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertSecondsAbsolute" => vec![
+            fixed_op(81),
+            field("seconds", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertHeightRelative" => vec![
+            fixed_op(82),
+            field("height", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertHeightAbsolute" => vec![
+            fixed_op(83),
+            field("height", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertBeforeSecondsRelative" => vec![
+            fixed_op(84),
+            field("seconds", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertBeforeSecondsAbsolute" => vec![
+            fixed_op(85),
+            field("seconds", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertBeforeHeightRelative" => vec![
+            fixed_op(86),
+            field("height", TypeExpr::Named("Int".into()), false),
+        ],
+        "AssertBeforeHeightAbsolute" => vec![
+            fixed_op(87),
+            field("height", TypeExpr::Named("Int".into()), false),
+        ],
         "Remark" => vec![
             fixed_op(1),
             field("rest", TypeExpr::Named("Any".into()), true),
@@ -321,12 +392,19 @@ pub fn compile_module(
     let mut consts = builtin_constants();
     for item in &module.items {
         if let Item::Const(c) = item {
-            let val = eval_const_expr(&c.value, &consts).ok_or_else(|| {
-                format!(
-                    "const '{}' at line {} could not be folded at compile time",
-                    c.name, c.span.line
-                )
-            })?;
+            let val = match (&c.ty, &c.value) {
+                (TypeExpr::Named(n), Expr::Int(v))
+                    if (n == "Bytes" || n == "Bytes32") && *v >= 128 =>
+                {
+                    encode_unsigned_big_endian_bytes(*v as u128)
+                }
+                _ => eval_const_expr(&c.value, &consts).ok_or_else(|| {
+                    format!(
+                        "const '{}' at line {} could not be folded at compile time",
+                        c.name, c.span.line
+                    )
+                })?,
+            };
             consts.insert(c.name.clone(), val);
         }
     }
@@ -370,6 +448,8 @@ pub fn compile_module(
         format!("module '{module_name}' contains no `#[puzzle]` or `export fn main` entrypoint")
     })?;
 
+    prune_unreachable_fns(&puzzle_fn, &mut fns);
+    inline_mutual_recursive_helpers(&mut fns);
     prune_unreachable_fns(&puzzle_fn, &mut fns);
     let total_curry_args: usize = fns
         .values()
@@ -493,9 +573,20 @@ pub fn compile_module(
 fn is_const_bytes_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Bytes(_) | Expr::Str(_) | Expr::Index { .. } | Expr::Slice { .. } => true,
-        Expr::Cast { ty, .. } => {
-            matches!(ty, TypeExpr::Named(n) if n == "Bytes" || n == "Bytes32" || n == "PublicKey")
-        }
+        Expr::Cast { ty, .. } => matches!(
+            ty,
+            TypeExpr::Named(n)
+                if matches!(
+                    n.as_str(),
+                    "Bytes"
+                        | "Bytes32"
+                        | "PublicKey"
+                        | "K1PublicKey"
+                        | "R1PublicKey"
+                        | "K1Signature"
+                        | "R1Signature"
+                )
+        ),
         Expr::Call { callee, .. } => matches!(
             callee.as_str(),
             "sha256" | "tree_hash" | "tree_hash_atom" | "tree_hash_pair" | "curry_tree_hash"
@@ -1027,10 +1118,17 @@ impl<'a> ClvmLowerer<'a> {
                         [ClvmExpr::nil(), val_clvm, rest_clvm],
                     ));
                 }
+                let is_cheap_atom = matches!(
+                    &val_clvm,
+                    ClvmExpr::Atom(_) if val_clvm.serialized_len() == 1
+                        || (val_clvm.serialized_len() == 2 && uses <= 3)
+                        || uses <= 2
+                );
                 let is_tiny_pure_cons = uses <= 4
                     && val_clvm.serialized_len() <= 16
+                    && !matches!(val_clvm, ClvmExpr::Atom(_))
                     && is_pure_cheap_inline_clvm(&val_clvm);
-                if uses == 1 || matches!(val_clvm, ClvmExpr::Atom(_)) || is_tiny_pure_cons {
+                if uses == 1 || is_cheap_atom || is_tiny_pure_cons {
                     // Single-use or 1-atom path alias -> inline directly with ZERO `(a (q . ...) (c ...))` frame overhead!
                     let mut next_env = env.clone();
                     next_env.insert(
@@ -1103,10 +1201,17 @@ impl<'a> ClvmLowerer<'a> {
                         }
                         break;
                     }
+                    let next_cheap_atom = matches!(
+                        &next_clvm,
+                        ClvmExpr::Atom(_) if next_clvm.serialized_len() == 1
+                            || (next_clvm.serialized_len() == 2 && next_uses <= 3)
+                            || next_uses <= 2
+                    );
                     let next_tiny = next_uses <= 4
                         && next_clvm.serialized_len() <= 16
+                        && !matches!(next_clvm, ClvmExpr::Atom(_))
                         && is_pure_cheap_inline_clvm(&next_clvm);
-                    if next_uses == 1 || matches!(next_clvm, ClvmExpr::Atom(_)) || next_tiny {
+                    if next_uses == 1 || next_cheap_atom || next_tiny {
                         inline_env.insert(
                             next_name.clone(),
                             VarBinding::InlineExpr {
@@ -1359,6 +1464,24 @@ impl<'a> ClvmLowerer<'a> {
                     ));
                 }
 
+                // If `if C { [let/assert...;] emit A; } else { [let/assert...;] emit B; }` emits
+                // exactly one condition in each arm followed by non-empty `rest`, join at the `CONS`
+                // spine `(c (i C A B) rest)` (`O(k)` linear bytecode instead of `O(2^k)` tail duplication)!
+                if let Some(eb) = else_branch {
+                    if is_single_emit_arm(then_branch) && is_single_emit_arm(eb) {
+                        let then_one =
+                            self.lower_single_emit_arm(fn_name, then_branch, &then_env, rec_self)?;
+                        let else_one =
+                            self.lower_single_emit_arm(fn_name, eb, &else_env, rec_self)?;
+                        let rest_clvm =
+                            self.lower_stmts(fn_name, rest, env, rec_self, emitted_idempotent)?;
+                        return Ok(ClvmExpr::call_op(
+                            op::CONS,
+                            [make_lazy_if(cond_clvm, then_one, else_one), rest_clvm],
+                        ));
+                    }
+                }
+
                 // General `if { emit ... } [else { emit ... }]` followed by `rest` statements:
                 // Destination-pass `rest` by appending `rest` to non-terminating branches (or binding tail if large)!
                 let mut then_combined = then_branch.clone();
@@ -1543,20 +1666,58 @@ impl<'a> ClvmLowerer<'a> {
             match name.as_str() {
                 "CreateCoin" | "ReserveCreateCoin" => {
                     let is_reserve = name == "ReserveCreateCoin";
-                    let ph = self.lower_expr(
-                        fn_name,
-                        fmap.get("puzzle_hash")
-                            .ok_or("CreateCoin missing puzzle_hash")?,
-                        env,
-                        rec_self,
-                    )?;
-                    let amt = self.lower_expr(
-                        fn_name,
-                        fmap.get("amount").ok_or("CreateCoin missing amount")?,
-                        env,
-                        rec_self,
-                    )?;
+                    if let Some(base_e) = fmap.get("__spread_base") {
+                        let base_clvm = self.lower_expr(fn_name, base_e, env, rec_self)?;
+                        if fmap.contains_key("puzzle_hash")
+                            && !fmap.contains_key("amount")
+                            && !fmap.contains_key("memos")
+                        {
+                            let ph = self.lower_expr(
+                                fn_name,
+                                fmap.get("puzzle_hash").unwrap(),
+                                env,
+                                rec_self,
+                            )?;
+                            let rest_amt_memos = self.project_rest(&self.project_rest(&base_clvm));
+                            let create_cond = ClvmExpr::call_op(
+                                op::CONS,
+                                [
+                                    ClvmExpr::quote(ClvmExpr::int(51)),
+                                    ClvmExpr::call_op(op::CONS, [ph, rest_amt_memos]),
+                                ],
+                            );
+                            if is_reserve {
+                                return Ok(ClvmExpr::call_op(
+                                    op::CONS,
+                                    [ClvmExpr::quote(ClvmExpr::int(-42)), create_cond],
+                                ));
+                            }
+                            return Ok(create_cond);
+                        }
+                    }
+                    let spread_base = fmap.get("__spread_base").copied();
+                    let ph = if let Some(pe) = fmap.get("puzzle_hash") {
+                        self.lower_expr(fn_name, pe, env, rec_self)?
+                    } else if let Some(be) = spread_base {
+                        let b = self.lower_expr(fn_name, be, env, rec_self)?;
+                        self.project_first(&self.project_rest(&b))
+                    } else {
+                        return Err("CreateCoin missing puzzle_hash".into());
+                    };
+                    let amt = if let Some(ae) = fmap.get("amount") {
+                        self.lower_expr(fn_name, ae, env, rec_self)?
+                    } else if let Some(be) = spread_base {
+                        let b = self.lower_expr(fn_name, be, env, rec_self)?;
+                        self.project_first(&self.project_rest(&self.project_rest(&b)))
+                    } else {
+                        return Err("CreateCoin missing amount".into());
+                    };
                     let memos_tail = match fmap.get("memos") {
+                        None if spread_base.is_some() => {
+                            let b =
+                                self.lower_expr(fn_name, spread_base.unwrap(), env, rec_self)?;
+                            self.project_rest(&self.project_rest(&self.project_rest(&b)))
+                        }
                         None | Some(Expr::Nil) => ClvmExpr::nil(),
                         Some(Expr::StructInit {
                             name: mname,
@@ -1589,8 +1750,23 @@ impl<'a> ClvmLowerer<'a> {
                             }
                         }
                         Some(other) => {
+                            let is_already_memos_tail = matches!(
+                                other,
+                                Expr::Field { field, .. } if field == "memos"
+                            ) || matches!(
+                                self.infer_expr_type(other, env),
+                                Some(TypeExpr::Named(ref n)) if n == "Memos"
+                            ) || matches!(
+                                self.infer_expr_type(other, env),
+                                Some(TypeExpr::Union(ref parts))
+                                    if parts.iter().any(|p| matches!(p, TypeExpr::Named(n) if n == "Memos"))
+                            );
                             let mv = self.lower_expr(fn_name, other, env, rec_self)?;
-                            ClvmExpr::call_op(op::CONS, [mv, ClvmExpr::nil()])
+                            if is_already_memos_tail {
+                                mv
+                            } else {
+                                ClvmExpr::call_op(op::CONS, [mv, ClvmExpr::nil()])
+                            }
                         }
                     };
 
@@ -1688,13 +1864,24 @@ impl<'a> ClvmLowerer<'a> {
                         ClvmExpr::int(76),
                     )]));
                 }
-                "Remark" => {
-                    let rest_v = self.lower_expr(
+                "ReserveFee" => {
+                    let amt = self.lower_expr(
                         fn_name,
-                        fmap.get("rest").ok_or("Remark missing rest")?,
+                        fmap.get("amount").ok_or("ReserveFee missing amount")?,
                         env,
                         rec_self,
                     )?;
+                    return Ok(build_clvm_runtime_list(vec![
+                        ClvmExpr::quote(ClvmExpr::int(52)),
+                        amt,
+                    ]));
+                }
+                "Remark" => {
+                    let rest_v = if let Some(re) = fmap.get("rest") {
+                        self.lower_expr(fn_name, re, env, rec_self)?
+                    } else {
+                        ClvmExpr::nil()
+                    };
                     return Ok(ClvmExpr::call_op(
                         op::CONS,
                         [ClvmExpr::quote(ClvmExpr::int(1)), rest_v],
@@ -1960,8 +2147,9 @@ impl<'a> ClvmLowerer<'a> {
             }
 
             Expr::IsType { expr: inner, ty } => {
+                let inner_ty = self.infer_expr_type(inner, env);
                 let v = self.lower_expr(fn_name, inner, env, rec_self)?;
-                Ok(self.lower_is_type_check(&v, ty))
+                Ok(self.lower_is_type_check(&v, ty, inner_ty.as_ref()))
             }
 
             Expr::Unary { op, expr: inner } => {
@@ -2011,17 +2199,77 @@ impl<'a> ClvmLowerer<'a> {
 
                 let lhs_ty = self.infer_expr_type(left, env);
                 let rhs_ty = self.infer_expr_type(right, env);
-                let l = self.lower_expr(fn_name, left, env, rec_self)?;
-                let r = self.lower_expr(fn_name, right, env, rec_self)?;
                 let is_bytes_ty = |t: &Option<TypeExpr>| {
                     matches!(
                         t,
                         Some(TypeExpr::Named(ref n))
-                            if n == "Bytes" || n == "Bytes32" || n == "PublicKey" || n == "String"
+                            if matches!(
+                                n.as_str(),
+                                "Bytes"
+                                    | "Bytes32"
+                                    | "PublicKey"
+                                    | "K1PublicKey"
+                                    | "R1PublicKey"
+                                    | "K1Signature"
+                                    | "R1Signature"
+                                    | "String"
+                            )
                     )
                 };
                 let is_int_ty =
                     |t: &Option<TypeExpr>| matches!(t, Some(TypeExpr::Named(ref n)) if n == "Int");
+
+                // Constant-offset reassociation on integer `(X ± C1) ± C2` (e.g. `x + 10000 - 1 ==> x + 9999`)!
+                if matches!(op, BinOp::Add | BinOp::Sub)
+                    && !is_bytes_ty(&lhs_ty)
+                    && !is_bytes_ty(&rhs_ty)
+                {
+                    if let Some(ClvmExpr::Atom(c2_b)) = eval_const_expr(right, self.consts) {
+                        if let Expr::Binary {
+                            op: inner_op @ (BinOp::Add | BinOp::Sub),
+                            left: inner_x,
+                            right: inner_c1,
+                        } = left.as_ref()
+                        {
+                            let inner_x_ty = self.infer_expr_type(inner_x, env);
+                            if !is_bytes_ty(&inner_x_ty) {
+                                if let Some(ClvmExpr::Atom(c1_b)) =
+                                    eval_const_expr(inner_c1, self.consts)
+                                {
+                                    let d1 = if *inner_op == BinOp::Add {
+                                        decode_clvm_int(&c1_b)
+                                    } else {
+                                        -decode_clvm_int(&c1_b)
+                                    };
+                                    let d2 = if *op == BinOp::Add {
+                                        decode_clvm_int(&c2_b)
+                                    } else {
+                                        -decode_clvm_int(&c2_b)
+                                    };
+                                    let net = d1 + d2;
+                                    let x_clvm =
+                                        self.lower_expr(fn_name, inner_x, env, rec_self)?;
+                                    return if net == 0 {
+                                        Ok(ClvmExpr::call_op(op::ADD, [x_clvm]))
+                                    } else if net > 0 {
+                                        Ok(ClvmExpr::call_op(
+                                            op::ADD,
+                                            [x_clvm, ClvmExpr::quote(ClvmExpr::int(net))],
+                                        ))
+                                    } else {
+                                        Ok(ClvmExpr::call_op(
+                                            op::SUB,
+                                            [x_clvm, ClvmExpr::quote(ClvmExpr::int(-net))],
+                                        ))
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let l = self.lower_expr(fn_name, left, env, rec_self)?;
+                let r = self.lower_expr(fn_name, right, env, rec_self)?;
 
                 match op {
                     BinOp::Add => {
@@ -2289,6 +2537,7 @@ impl<'a> ClvmLowerer<'a> {
         rec_self: Option<&RecursiveSelfInfo>,
     ) -> Result<ClvmExpr, String> {
         let provided: BTreeMap<&str, &Expr> = fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let spread_base = provided.get("__spread_base").copied();
         let mut elems = Vec::new();
         let mut tail = ClvmExpr::nil();
         for sf in &sdecl.fields {
@@ -2296,6 +2545,12 @@ impl<'a> ClvmLowerer<'a> {
                 self.lower_expr(fn_name, fixed, env, rec_self)?
             } else if let Some(p) = provided.get(sf.name.as_str()) {
                 self.lower_expr(fn_name, p, env, rec_self)?
+            } else if let Some(base_e) = spread_base {
+                let proj = Expr::Field {
+                    base: Box::new(base_e.clone()),
+                    field: sf.name.clone(),
+                };
+                self.lower_expr(fn_name, &proj, env, rec_self)?
             } else {
                 return Err(format!(
                     "missing field '{}' in struct '{}'",
@@ -2431,6 +2686,113 @@ impl<'a> ClvmLowerer<'a> {
                 let l = self.lower_expr(fn_name, &args[0], env, rec_self)?;
                 let r = self.lower_expr(fn_name, &args[1], env, rec_self)?;
                 return Ok(ClvmExpr::call_op(op::GT_BYTES, [l, r]));
+            }
+            "secp256k1_verify" if args.len() == 3 => {
+                let pk = self.lower_expr(fn_name, &args[0], env, rec_self)?;
+                let msg = self.lower_expr(fn_name, &args[1], env, rec_self)?;
+                let sig = self.lower_expr(fn_name, &args[2], env, rec_self)?;
+                return Ok(ClvmExpr::pair(
+                    ClvmExpr::Atom(op::SECP256K1_VERIFY.to_vec()),
+                    ClvmExpr::list([pk, msg, sig]),
+                ));
+            }
+            "secp256r1_verify" if args.len() == 3 => {
+                let pk = self.lower_expr(fn_name, &args[0], env, rec_self)?;
+                let msg = self.lower_expr(fn_name, &args[1], env, rec_self)?;
+                let sig = self.lower_expr(fn_name, &args[2], env, rec_self)?;
+                return Ok(ClvmExpr::pair(
+                    ClvmExpr::Atom(op::SECP256R1_VERIFY.to_vec()),
+                    ClvmExpr::list([pk, msg, sig]),
+                ));
+            }
+            "keccak256_verify" if args.len() == 2 => {
+                let data_c = self.lower_expr(fn_name, &args[0], env, rec_self)?;
+                let hash_c = self.lower_expr(fn_name, &args[1], env, rec_self)?;
+                let inner_prog = ClvmExpr::call_op(
+                    op::APPLY,
+                    [
+                        ClvmExpr::call_op(
+                            op::IF,
+                            [
+                                ClvmExpr::call_op(
+                                    op::EQ,
+                                    [
+                                        ClvmExpr::call_op(op::KECCAK256, [ClvmExpr::path(2)]),
+                                        ClvmExpr::path(3),
+                                    ],
+                                ),
+                                ClvmExpr::nil(),
+                                ClvmExpr::quote(ClvmExpr::call_op(op::RAISE, [])),
+                            ],
+                        ),
+                        ClvmExpr::nil(),
+                    ],
+                );
+                if let Some(static_len) = self.infer_static_byte_len(&args[0], env) {
+                    let exact_cost = 1226i128 + 2 * (static_len as i128);
+                    return Ok(ClvmExpr::call_op(
+                        op::SOFTFORK,
+                        [
+                            ClvmExpr::quote(ClvmExpr::int(exact_cost)),
+                            ClvmExpr::quote(ClvmExpr::int(1)),
+                            ClvmExpr::quote(inner_prog),
+                            ClvmExpr::call_op(op::CONS, [data_c, hash_c]),
+                        ],
+                    ));
+                }
+                if is_atom_or_quoted_const(&data_c) {
+                    let dyn_cost = ClvmExpr::call_op(
+                        op::ADD,
+                        [
+                            ClvmExpr::quote(ClvmExpr::int(1226)),
+                            ClvmExpr::call_op(
+                                op::MUL,
+                                [
+                                    ClvmExpr::call_op(op::STRLEN, [data_c.clone()]),
+                                    ClvmExpr::quote(ClvmExpr::int(2)),
+                                ],
+                            ),
+                        ],
+                    );
+                    return Ok(ClvmExpr::call_op(
+                        op::SOFTFORK,
+                        [
+                            dyn_cost,
+                            ClvmExpr::quote(ClvmExpr::int(1)),
+                            ClvmExpr::quote(inner_prog),
+                            ClvmExpr::call_op(op::CONS, [data_c, hash_c]),
+                        ],
+                    ));
+                }
+                let dyn_cost = ClvmExpr::call_op(
+                    op::ADD,
+                    [
+                        ClvmExpr::quote(ClvmExpr::int(1226)),
+                        ClvmExpr::call_op(
+                            op::MUL,
+                            [
+                                ClvmExpr::call_op(op::STRLEN, [ClvmExpr::path(2)]),
+                                ClvmExpr::quote(ClvmExpr::int(2)),
+                            ],
+                        ),
+                    ],
+                );
+                let sf_body = ClvmExpr::call_op(
+                    op::SOFTFORK,
+                    [
+                        dyn_cost,
+                        ClvmExpr::quote(ClvmExpr::int(1)),
+                        ClvmExpr::quote(inner_prog),
+                        ClvmExpr::path(1),
+                    ],
+                );
+                return Ok(ClvmExpr::call_op(
+                    op::APPLY,
+                    [
+                        ClvmExpr::quote(sf_body),
+                        ClvmExpr::call_op(op::CONS, [data_c, hash_c]),
+                    ],
+                ));
             }
             _ => {}
         }
@@ -3179,7 +3541,12 @@ impl<'a> ClvmLowerer<'a> {
         ))
     }
 
-    fn lower_is_type_check(&self, v: &ClvmExpr, ty: &TypeExpr) -> ClvmExpr {
+    fn lower_is_type_check(
+        &self,
+        v: &ClvmExpr,
+        ty: &TypeExpr,
+        known_inner_ty: Option<&TypeExpr>,
+    ) -> ClvmExpr {
         match ty {
             TypeExpr::Nil | TypeExpr::Unit => ClvmExpr::call_op(op::NOT, [v.clone()]),
             TypeExpr::Named(n) if n == "Any" => ClvmExpr::quote(ClvmExpr::int(1)),
@@ -3208,6 +3575,28 @@ impl<'a> ClvmLowerer<'a> {
                     ],
                 ),
             ),
+            TypeExpr::Named(n) if n == "K1PublicKey" || n == "R1PublicKey" => make_lazy_if(
+                ClvmExpr::call_op(op::LISTP, [v.clone()]),
+                ClvmExpr::nil(),
+                ClvmExpr::call_op(
+                    op::EQ,
+                    [
+                        ClvmExpr::call_op(op::STRLEN, [v.clone()]),
+                        ClvmExpr::quote(ClvmExpr::int(33)),
+                    ],
+                ),
+            ),
+            TypeExpr::Named(n) if n == "K1Signature" || n == "R1Signature" => make_lazy_if(
+                ClvmExpr::call_op(op::LISTP, [v.clone()]),
+                ClvmExpr::nil(),
+                ClvmExpr::call_op(
+                    op::EQ,
+                    [
+                        ClvmExpr::call_op(op::STRLEN, [v.clone()]),
+                        ClvmExpr::quote(ClvmExpr::int(64)),
+                    ],
+                ),
+            ),
             TypeExpr::Tuple(elems) if elems.len() == 2 => {
                 let both_any = matches!(&elems[0], TypeExpr::Named(n) if n == "Any")
                     && matches!(&elems[1], TypeExpr::Named(n) if n == "Any");
@@ -3216,8 +3605,8 @@ impl<'a> ClvmLowerer<'a> {
                 }
                 let f_v = self.project_first(v);
                 let r_v = self.project_rest(v);
-                let c0 = self.lower_is_type_check(&f_v, &elems[0]);
-                let c1 = self.lower_is_type_check(&r_v, &elems[1]);
+                let c0 = self.lower_is_type_check(&f_v, &elems[0], None);
+                let c1 = self.lower_is_type_check(&r_v, &elems[1], None);
                 let both_inner = if matches!(&elems[0], TypeExpr::Named(n) if n == "Any") {
                     c1
                 } else if matches!(&elems[1], TypeExpr::Named(n) if n == "Any") {
@@ -3230,6 +3619,105 @@ impl<'a> ClvmLowerer<'a> {
                     both_inner,
                     ClvmExpr::nil(),
                 )
+            }
+            TypeExpr::Named(sname) => {
+                let builtin_sd;
+                let maybe_sd = if let Some(sd) = self.structs.get(sname) {
+                    Some(sd)
+                } else if let Some(bsd) = builtin_condition_struct(sname) {
+                    builtin_sd = bsd;
+                    Some(&builtin_sd)
+                } else {
+                    None
+                };
+                if let Some(sdecl) = maybe_sd {
+                    let has_fixed = sdecl.fields.iter().any(|f| f.fixed_value.is_some());
+                    if has_fixed {
+                        // If `known_inner_ty` is a non-nil condition type (`Condition`, `CatCondition`, `NftCondition`, `ActionCondition`),
+                        // Chia consensus & the type system guarantee `v` is a non-empty condition list `(opcode ...)`,
+                        // so we can test fixed discriminants directly without redundant `(l ...)` pair guards!
+                        let guaranteed_cond_list =
+                            known_inner_ty.is_some_and(is_known_condition_type);
+                        let last_fixed_idx = sdecl
+                            .fields
+                            .iter()
+                            .rposition(|f| f.fixed_value.is_some())
+                            .unwrap_or(0);
+                        if guaranteed_cond_list && last_fixed_idx == 0 {
+                            let sf = &sdecl.fields[0];
+                            let slot = if sf.is_rest_spread {
+                                v.clone()
+                            } else {
+                                self.project_first(v)
+                            };
+                            if let Some(fv) = &sf.fixed_value {
+                                if let Some(c_val) = eval_const_expr(fv, self.consts) {
+                                    return if c_val.is_nil() {
+                                        ClvmExpr::call_op(op::NOT, [slot])
+                                    } else {
+                                        ClvmExpr::call_op(op::EQ, [slot, ClvmExpr::quote(c_val)])
+                                    };
+                                }
+                            }
+                        }
+                        // Build structural + discriminant check for structs with fixed opcode/tag fields
+                        // (e.g. `CreateCoin` `opcode = 51`, `RunTail` `opcode = 51, puzzle_hash = nil, amount = -113`)!
+                        let mut cur = v.clone();
+                        let mut steps: Vec<(ClvmExpr, Option<ClvmExpr>)> = Vec::new();
+                        for (idx, sf) in sdecl.fields.iter().enumerate() {
+                            if idx > last_fixed_idx {
+                                break;
+                            }
+                            if sf.is_rest_spread {
+                                if let Some(fv) = &sf.fixed_value {
+                                    if let Some(c_val) = eval_const_expr(fv, self.consts) {
+                                        let eq_chk = if c_val.is_nil() {
+                                            ClvmExpr::call_op(op::NOT, [cur.clone()])
+                                        } else {
+                                            ClvmExpr::call_op(
+                                                op::EQ,
+                                                [cur.clone(), ClvmExpr::quote(c_val)],
+                                            )
+                                        };
+                                        steps.push((
+                                            ClvmExpr::quote(ClvmExpr::int(1)),
+                                            Some(eq_chk),
+                                        ));
+                                    }
+                                }
+                                break;
+                            }
+                            let is_pair = ClvmExpr::call_op(op::LISTP, [cur.clone()]);
+                            let slot = self.project_first(&cur);
+                            let eq_chk = sf.fixed_value.as_ref().and_then(|fv| {
+                                eval_const_expr(fv, self.consts).map(|c_val| {
+                                    if c_val.is_nil() {
+                                        ClvmExpr::call_op(op::NOT, [slot])
+                                    } else {
+                                        ClvmExpr::call_op(op::EQ, [slot, ClvmExpr::quote(c_val)])
+                                    }
+                                })
+                            });
+                            steps.push((is_pair, eq_chk));
+                            cur = self.project_rest(&cur);
+                        }
+                        let mut acc = ClvmExpr::quote(ClvmExpr::int(1));
+                        for (is_pair, eq_chk) in steps.into_iter().rev() {
+                            let inner_ok = match eq_chk {
+                                Some(chk) if acc == ClvmExpr::quote(ClvmExpr::int(1)) => chk,
+                                Some(chk) => make_lazy_if(chk, acc, ClvmExpr::nil()),
+                                None => acc,
+                            };
+                            acc = if is_pair == ClvmExpr::quote(ClvmExpr::int(1)) {
+                                inner_ok
+                            } else {
+                                make_lazy_if(is_pair, inner_ok, ClvmExpr::nil())
+                            };
+                        }
+                        return acc;
+                    }
+                }
+                ClvmExpr::call_op(op::LISTP, [v.clone()])
             }
             _ => ClvmExpr::call_op(op::LISTP, [v.clone()]),
         }
@@ -3249,6 +3737,14 @@ impl<'a> ClvmLowerer<'a> {
         let Some(sname) = extract_struct_name(Some(target_ty)) else {
             return false;
         };
+        let has_fixed_discriminant = self
+            .structs
+            .get(&sname)
+            .map(|sd| sd.fields.iter().any(|f| f.fixed_value.is_some()))
+            .unwrap_or_else(|| builtin_condition_struct(&sname).is_some());
+        if has_fixed_discriminant {
+            return false;
+        }
         if !stmts_unconditionally_deref_field(var_name, downstream_stmts) {
             return false;
         }
@@ -3351,7 +3847,17 @@ impl<'a> ClvmLowerer<'a> {
                     matches!(
                         t,
                         Some(TypeExpr::Named(ref n))
-                            if n == "Bytes" || n == "Bytes32" || n == "PublicKey" || n == "String"
+                            if matches!(
+                                n.as_str(),
+                                "Bytes"
+                                    | "Bytes32"
+                                    | "PublicKey"
+                                    | "K1PublicKey"
+                                    | "R1PublicKey"
+                                    | "K1Signature"
+                                    | "R1Signature"
+                                    | "String"
+                            )
                     )
                 };
                 let is_i =
@@ -3538,19 +4044,36 @@ impl<'a> ClvmLowerer<'a> {
                 };
                 let provided: BTreeMap<&str, &Expr> =
                     fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                let spread_base = provided.get("__spread_base").copied();
                 let mut elem_hashes = Vec::new();
                 let mut tail_hash = h_nil;
                 for sf in &sdecl.fields {
-                    let fexpr = if let Some(fixed) = &sf.fixed_value {
-                        fixed
+                    let fh = if let Some(fixed) = &sf.fixed_value {
+                        let Some(h) =
+                            self.try_unroll_structural_tree_hash(fn_name, fixed, env, rec_self)?
+                        else {
+                            return Ok(None);
+                        };
+                        h
                     } else if let Some(p) = provided.get(sf.name.as_str()) {
-                        p
+                        let Some(h) =
+                            self.try_unroll_structural_tree_hash(fn_name, p, env, rec_self)?
+                        else {
+                            return Ok(None);
+                        };
+                        h
+                    } else if let Some(base_e) = spread_base {
+                        let proj = Expr::Field {
+                            base: Box::new(base_e.clone()),
+                            field: sf.name.clone(),
+                        };
+                        let Some(h) =
+                            self.try_unroll_structural_tree_hash(fn_name, &proj, env, rec_self)?
+                        else {
+                            return Ok(None);
+                        };
+                        h
                     } else {
-                        return Ok(None);
-                    };
-                    let Some(fh) =
-                        self.try_unroll_structural_tree_hash(fn_name, fexpr, env, rec_self)?
-                    else {
                         return Ok(None);
                     };
                     if sf.is_rest_spread {
@@ -3717,6 +4240,17 @@ impl<'a> ClvmLowerer<'a> {
         {
             let (sub_t, sub_e) = self.narrow_envs_for_cond(neg_inner, env);
             return (sub_e, sub_t);
+        }
+
+        if let Expr::Binary {
+            op: BinOp::LogAnd | BinOp::BitAnd,
+            left,
+            right,
+        } = cond
+        {
+            let (t1, _) = self.narrow_envs_for_cond(left, env);
+            let (t2, _) = self.narrow_envs_for_cond(right, &t1);
+            return (t2, e_env);
         }
 
         if let Expr::IsType {
@@ -3902,7 +4436,16 @@ fn is_guaranteed_atom_type(ty: &TypeExpr) -> bool {
         TypeExpr::Nil => true,
         TypeExpr::Named(n) => matches!(
             n.as_str(),
-            "Int" | "Bytes" | "Bytes32" | "String" | "PublicKey" | "Bool"
+            "Int"
+                | "Bytes"
+                | "Bytes32"
+                | "String"
+                | "PublicKey"
+                | "K1PublicKey"
+                | "R1PublicKey"
+                | "K1Signature"
+                | "R1Signature"
+                | "Bool"
         ),
         _ => false,
     }
@@ -4286,12 +4829,505 @@ fn expr_derefs_field(var_name: &str, expr: &Expr) -> bool {
         Expr::ListLit(items) => items.iter().any(|i| match i {
             ListItem::Elem(e) | ListItem::Spread(e) => expr_derefs_field(var_name, e),
         }),
+        Expr::Tuple(elems) => elems.iter().any(|e| expr_derefs_field(var_name, e)),
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_derefs_field(var_name, cond)
+                || (expr_derefs_field(var_name, then_expr)
+                    && expr_derefs_field(var_name, else_expr))
+        }
+        _ => false,
+    }
+}
+
+fn is_known_condition_type(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(n) => {
+            n == "Condition"
+                || n == "CatCondition"
+                || n == "NftCondition"
+                || n == "ActionCondition"
+                || builtin_condition_struct(n).is_some()
+                || blue_types::condition_capability(n).is_some()
+        }
+        TypeExpr::Union(parts) => !parts.is_empty() && parts.iter().all(is_known_condition_type),
         _ => false,
     }
 }
 
 fn fn_calls_self(fn_name: &str, stmts: &[Stmt]) -> bool {
     count_fn_calls_in_stmts(fn_name, stmts) > 0
+}
+
+fn encode_unsigned_big_endian_bytes(mut v: u128) -> ClvmExpr {
+    if v == 0 {
+        return ClvmExpr::Atom(vec![0x00]);
+    }
+    let mut rev = Vec::new();
+    while v > 0 {
+        rev.push((v & 0xff) as u8);
+        v >>= 8;
+    }
+    rev.reverse();
+    ClvmExpr::Atom(rev)
+}
+
+impl<'a> ClvmLowerer<'a> {
+    fn infer_static_byte_len(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, VarBinding>,
+    ) -> Option<usize> {
+        if let Some(ClvmExpr::Atom(b)) = eval_const_expr(expr, self.consts) {
+            return Some(b.len());
+        }
+        match expr {
+            Expr::Bytes(b) => Some(b.len()),
+            Expr::Str(s) => Some(s.len()),
+            Expr::Index { .. } => Some(1),
+            Expr::Binary {
+                op: BinOp::Add,
+                left,
+                right,
+            } => {
+                let ll = self.infer_static_byte_len(left, env)?;
+                let rl = self.infer_static_byte_len(right, env)?;
+                Some(ll + rl)
+            }
+            Expr::Cast { expr: inner, ty } => {
+                Self::fixed_type_byte_len(ty).or_else(|| self.infer_static_byte_len(inner, env))
+            }
+            _ => {
+                let ty = self.infer_expr_type(expr, env)?;
+                Self::fixed_type_byte_len(&ty)
+            }
+        }
+    }
+
+    fn fixed_type_byte_len(ty: &TypeExpr) -> Option<usize> {
+        match ty {
+            TypeExpr::Named(n) => match n.as_str() {
+                "Bytes32" => Some(32),
+                "PublicKey" => Some(48),
+                "K1PublicKey" | "R1PublicKey" => Some(33),
+                "K1Signature" | "R1Signature" => Some(64),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn lower_single_emit_arm(
+        &mut self,
+        fn_name: &str,
+        stmts: &[Stmt],
+        env: &BTreeMap<String, VarBinding>,
+        rec_self: Option<&RecursiveSelfInfo>,
+    ) -> Result<ClvmExpr, String> {
+        let mut arm_stmts = stmts[..stmts.len() - 1].to_vec();
+        if let Stmt::Emit { condition, span } = &stmts[stmts.len() - 1] {
+            arm_stmts.push(Stmt::Return {
+                value: Some(condition.clone()),
+                span: *span,
+            });
+        }
+        self.lower_fn_body(fn_name, &arm_stmts, env, rec_self)
+    }
+}
+
+fn is_single_emit_arm(stmts: &[Stmt]) -> bool {
+    if stmts.is_empty() {
+        return false;
+    }
+    let last_is_emit = matches!(stmts.last(), Some(Stmt::Emit { .. }));
+    last_is_emit
+        && stmts[..stmts.len() - 1]
+            .iter()
+            .all(|s| matches!(s, Stmt::Let { .. } | Stmt::Assert { .. }))
+}
+
+/// Resolve 2-hop mutual recursion (`A -> B -> A` where `!fn_calls_self(B)`) by alpha-renaming
+/// `B`'s parameters and substituting `B(args...)` directly into `A`, turning `A` into a single
+/// directly self-recursive function eligible for Blue's 7-byte Identity-Frame Trampoline!
+fn inline_mutual_recursive_helpers(fns: &mut BTreeMap<String, FnDecl>) {
+    let names: Vec<String> = fns.keys().cloned().collect();
+    for a_name in &names {
+        for b_name in &names {
+            if a_name == b_name {
+                continue;
+            }
+            let (Some(a_fn), Some(b_fn)) = (fns.get(a_name).cloned(), fns.get(b_name).cloned())
+            else {
+                continue;
+            };
+            if !b_fn.is_puzzle
+                && !fn_calls_self(b_name, &b_fn.body)
+                && count_fn_calls_in_stmts(b_name, &a_fn.body) > 0
+                && count_fn_calls_in_stmts(a_name, &b_fn.body) > 0
+            {
+                let mut updated_a = a_fn.clone();
+                updated_a.body = substitute_helper_in_stmts(&a_fn.body, &b_fn);
+                fns.insert(a_name.clone(), updated_a);
+            }
+        }
+    }
+}
+
+fn substitute_helper_in_stmts(stmts: &[Stmt], helper: &FnDecl) -> Vec<Stmt> {
+    stmts
+        .iter()
+        .map(|s| match s {
+            Stmt::Let {
+                name,
+                ty,
+                value,
+                span,
+            } => Stmt::Let {
+                name: name.clone(),
+                ty: ty.clone(),
+                value: substitute_helper_in_expr(value, helper),
+                span: *span,
+            },
+            Stmt::Emit { condition, span } => Stmt::Emit {
+                condition: substitute_helper_in_expr(condition, helper),
+                span: *span,
+            },
+            Stmt::Consume {
+                token,
+                action,
+                args,
+                span,
+            } => Stmt::Consume {
+                token: token.clone(),
+                action: action.clone(),
+                args: args
+                    .iter()
+                    .map(|a| substitute_helper_in_expr(a, helper))
+                    .collect(),
+                span: *span,
+            },
+            Stmt::Assert {
+                cond,
+                fail_tag,
+                span,
+            } => Stmt::Assert {
+                cond: substitute_helper_in_expr(cond, helper),
+                fail_tag: fail_tag.clone(),
+                span: *span,
+            },
+            Stmt::Fail { tag, span } => Stmt::Fail {
+                tag: tag.clone(),
+                span: *span,
+            },
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => Stmt::If {
+                cond: substitute_helper_in_expr(cond, helper),
+                then_branch: substitute_helper_in_stmts(then_branch, helper),
+                else_branch: else_branch
+                    .as_ref()
+                    .map(|eb| substitute_helper_in_stmts(eb, helper)),
+                span: *span,
+            },
+            Stmt::Return { value, span } => Stmt::Return {
+                value: value.as_ref().map(|v| substitute_helper_in_expr(v, helper)),
+                span: *span,
+            },
+            Stmt::Expr(e) => Stmt::Expr(substitute_helper_in_expr(e, helper)),
+        })
+        .collect()
+}
+
+fn substitute_helper_in_expr(expr: &Expr, helper: &FnDecl) -> Expr {
+    match expr {
+        Expr::Call { callee, args }
+            if callee == &helper.name && args.len() == helper.params.len() =>
+        {
+            let new_args: Vec<Expr> = args
+                .iter()
+                .map(|a| substitute_helper_in_expr(a, helper))
+                .collect();
+            let mut rename_map = BTreeMap::new();
+            let mut block_stmts = Vec::new();
+            for (p, arg_val) in helper.params.iter().zip(new_args.into_iter()) {
+                let fresh = format!("__mut_{}_{}", helper.name, p.name);
+                rename_map.insert(p.name.clone(), fresh.clone());
+                block_stmts.push(Stmt::Let {
+                    name: fresh,
+                    ty: Some(p.ty.clone()),
+                    value: arg_val,
+                    span: helper.span,
+                });
+            }
+            let mut renamed_body = rename_vars_in_stmts(&helper.body, &rename_map);
+            let tail = match renamed_body.pop() {
+                Some(Stmt::Expr(e)) | Some(Stmt::Return { value: Some(e), .. }) => e,
+                other => {
+                    if let Some(s) = other {
+                        renamed_body.push(s);
+                    }
+                    Expr::Nil
+                }
+            };
+            block_stmts.extend(renamed_body);
+            Expr::Block {
+                stmts: block_stmts,
+                expr: Box::new(tail),
+            }
+        }
+        Expr::Call { callee, args } => Expr::Call {
+            callee: callee.clone(),
+            args: args
+                .iter()
+                .map(|a| substitute_helper_in_expr(a, helper))
+                .collect(),
+        },
+        Expr::Invoke { callee, args } => Expr::Invoke {
+            callee: Box::new(substitute_helper_in_expr(callee, helper)),
+            args: args
+                .iter()
+                .map(|i| match i {
+                    ListItem::Elem(e) => ListItem::Elem(substitute_helper_in_expr(e, helper)),
+                    ListItem::Spread(e) => ListItem::Spread(substitute_helper_in_expr(e, helper)),
+                })
+                .collect(),
+        },
+        Expr::Unary { op, expr: i } => Expr::Unary {
+            op: *op,
+            expr: Box::new(substitute_helper_in_expr(i, helper)),
+        },
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: Box::new(substitute_helper_in_expr(left, helper)),
+            right: Box::new(substitute_helper_in_expr(right, helper)),
+        },
+        Expr::Field { base, field } => Expr::Field {
+            base: Box::new(substitute_helper_in_expr(base, helper)),
+            field: field.clone(),
+        },
+        Expr::Index { base, index } => Expr::Index {
+            base: Box::new(substitute_helper_in_expr(base, helper)),
+            index: Box::new(substitute_helper_in_expr(index, helper)),
+        },
+        Expr::Slice { base, start, end } => Expr::Slice {
+            base: Box::new(substitute_helper_in_expr(base, helper)),
+            start: start
+                .as_ref()
+                .map(|s| Box::new(substitute_helper_in_expr(s, helper))),
+            end: end
+                .as_ref()
+                .map(|e| Box::new(substitute_helper_in_expr(e, helper))),
+        },
+        Expr::IsType { expr: i, ty } => Expr::IsType {
+            expr: Box::new(substitute_helper_in_expr(i, helper)),
+            ty: ty.clone(),
+        },
+        Expr::Cast { expr: i, ty } => Expr::Cast {
+            expr: Box::new(substitute_helper_in_expr(i, helper)),
+            ty: ty.clone(),
+        },
+        Expr::StructInit { name, fields } => Expr::StructInit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), substitute_helper_in_expr(v, helper)))
+                .collect(),
+        },
+        Expr::ListLit(items) => Expr::ListLit(
+            items
+                .iter()
+                .map(|i| match i {
+                    ListItem::Elem(e) => ListItem::Elem(substitute_helper_in_expr(e, helper)),
+                    ListItem::Spread(e) => ListItem::Spread(substitute_helper_in_expr(e, helper)),
+                })
+                .collect(),
+        ),
+        Expr::Tuple(elems) => Expr::Tuple(
+            elems
+                .iter()
+                .map(|e| substitute_helper_in_expr(e, helper))
+                .collect(),
+        ),
+        Expr::Block { stmts, expr: tail } => Expr::Block {
+            stmts: substitute_helper_in_stmts(stmts, helper),
+            expr: Box::new(substitute_helper_in_expr(tail, helper)),
+        },
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr::IfExpr {
+            cond: Box::new(substitute_helper_in_expr(cond, helper)),
+            then_expr: Box::new(substitute_helper_in_expr(then_expr, helper)),
+            else_expr: Box::new(substitute_helper_in_expr(else_expr, helper)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn rename_vars_in_stmts(stmts: &[Stmt], map: &BTreeMap<String, String>) -> Vec<Stmt> {
+    let mut cur_map = map.clone();
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            Stmt::Let {
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let new_val = rename_vars_in_expr(value, &cur_map);
+                cur_map.remove(name);
+                out.push(Stmt::Let {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    value: new_val,
+                    span: *span,
+                });
+            }
+            Stmt::Emit { condition, span } => out.push(Stmt::Emit {
+                condition: rename_vars_in_expr(condition, &cur_map),
+                span: *span,
+            }),
+            Stmt::Consume {
+                token,
+                action,
+                args,
+                span,
+            } => out.push(Stmt::Consume {
+                token: cur_map.get(token).cloned().unwrap_or_else(|| token.clone()),
+                action: action.clone(),
+                args: args
+                    .iter()
+                    .map(|a| rename_vars_in_expr(a, &cur_map))
+                    .collect(),
+                span: *span,
+            }),
+            Stmt::Assert {
+                cond,
+                fail_tag,
+                span,
+            } => out.push(Stmt::Assert {
+                cond: rename_vars_in_expr(cond, &cur_map),
+                fail_tag: fail_tag.clone(),
+                span: *span,
+            }),
+            Stmt::Fail { tag, span } => out.push(Stmt::Fail {
+                tag: tag.clone(),
+                span: *span,
+            }),
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => out.push(Stmt::If {
+                cond: rename_vars_in_expr(cond, &cur_map),
+                then_branch: rename_vars_in_stmts(then_branch, &cur_map),
+                else_branch: else_branch
+                    .as_ref()
+                    .map(|eb| rename_vars_in_stmts(eb, &cur_map)),
+                span: *span,
+            }),
+            Stmt::Return { value, span } => out.push(Stmt::Return {
+                value: value.as_ref().map(|v| rename_vars_in_expr(v, &cur_map)),
+                span: *span,
+            }),
+            Stmt::Expr(e) => out.push(Stmt::Expr(rename_vars_in_expr(e, &cur_map))),
+        }
+    }
+    out
+}
+
+fn rename_vars_in_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
+    match expr {
+        Expr::Ident(id) => Expr::Ident(map.get(id).cloned().unwrap_or_else(|| id.clone())),
+        Expr::Unary { op, expr: i } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rename_vars_in_expr(i, map)),
+        },
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: Box::new(rename_vars_in_expr(left, map)),
+            right: Box::new(rename_vars_in_expr(right, map)),
+        },
+        Expr::Field { base, field } => Expr::Field {
+            base: Box::new(rename_vars_in_expr(base, map)),
+            field: field.clone(),
+        },
+        Expr::Index { base, index } => Expr::Index {
+            base: Box::new(rename_vars_in_expr(base, map)),
+            index: Box::new(rename_vars_in_expr(index, map)),
+        },
+        Expr::Slice { base, start, end } => Expr::Slice {
+            base: Box::new(rename_vars_in_expr(base, map)),
+            start: start
+                .as_ref()
+                .map(|s| Box::new(rename_vars_in_expr(s, map))),
+            end: end.as_ref().map(|e| Box::new(rename_vars_in_expr(e, map))),
+        },
+        Expr::IsType { expr: i, ty } => Expr::IsType {
+            expr: Box::new(rename_vars_in_expr(i, map)),
+            ty: ty.clone(),
+        },
+        Expr::Cast { expr: i, ty } => Expr::Cast {
+            expr: Box::new(rename_vars_in_expr(i, map)),
+            ty: ty.clone(),
+        },
+        Expr::Call { callee, args } => Expr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| rename_vars_in_expr(a, map)).collect(),
+        },
+        Expr::Invoke { callee, args } => Expr::Invoke {
+            callee: Box::new(rename_vars_in_expr(callee, map)),
+            args: args
+                .iter()
+                .map(|i| match i {
+                    ListItem::Elem(e) => ListItem::Elem(rename_vars_in_expr(e, map)),
+                    ListItem::Spread(e) => ListItem::Spread(rename_vars_in_expr(e, map)),
+                })
+                .collect(),
+        },
+        Expr::StructInit { name, fields } => Expr::StructInit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), rename_vars_in_expr(v, map)))
+                .collect(),
+        },
+        Expr::ListLit(items) => Expr::ListLit(
+            items
+                .iter()
+                .map(|i| match i {
+                    ListItem::Elem(e) => ListItem::Elem(rename_vars_in_expr(e, map)),
+                    ListItem::Spread(e) => ListItem::Spread(rename_vars_in_expr(e, map)),
+                })
+                .collect(),
+        ),
+        Expr::Tuple(elems) => {
+            Expr::Tuple(elems.iter().map(|e| rename_vars_in_expr(e, map)).collect())
+        }
+        Expr::Block { stmts, expr: tail } => Expr::Block {
+            stmts: rename_vars_in_stmts(stmts, map),
+            expr: Box::new(rename_vars_in_expr(tail, map)),
+        },
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr::IfExpr {
+            cond: Box::new(rename_vars_in_expr(cond, map)),
+            then_expr: Box::new(rename_vars_in_expr(then_expr, map)),
+            else_expr: Box::new(rename_vars_in_expr(else_expr, map)),
+        },
+        other => other.clone(),
+    }
 }
 
 fn detect_direct_recursive_delegate(

@@ -1,0 +1,18 @@
+(mod (
+    CONTROLLER_PUZZLE_HASH
+    delegated_puzzle
+    delegated_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (c
+    (list
+      RECEIVE_MESSAGE
+      MSG_PUZZLE_TO_COIN
+      (sha256tree delegated_puzzle)
+      CONTROLLER_PUZZLE_HASH
+    )
+    (a delegated_puzzle delegated_solution)
+  )
+)

@@ -131,7 +131,7 @@ enum Commands {
             default_value = "../chia-dao-standard/assets/chip-dcarrith-chia-dao-standard"
         )]
         chia_dao_dir: PathBuf,
-        /// Benchmark the 18-puzzle Chia Ecosystem CHIPs suite (`CHIP-0050`, `CHIP-0051`, `CHIP-0054`) in `examples/chips/`.
+        /// Benchmark the 36-puzzle Chia Ecosystem CHIPs suite (15 CHIP standards) in `examples/chips/`.
         #[arg(long)]
         chips: bool,
     },
@@ -856,7 +856,7 @@ fn cmd_bench_chips() -> Result<(), String> {
         .unwrap_or_else(|| serde_json::json!({}));
 
     println!("==========================================================================================================");
-    println!(" BLUE v{COMPILER_VER} vs. RUE v0.13.1 vs. CHIALISP 26 — 18-PUZZLE CHIA CHIPS BENCHMARK (CHIP-0050/0051/0054)");
+    println!(" BLUE v{COMPILER_VER} vs. RUE v0.13.1 vs. CHIALISP 26 — 36-PUZZLE CHIA CHIPS BENCHMARK (15 CHIP STANDARDS)");
     println!("==========================================================================================================");
     println!(
         "{:<36} | {:>10} | {:>10} | {:>10} | {:>10} | {:>12} | {:>12}",
@@ -925,7 +925,7 @@ fn cmd_bench_chips() -> Result<(), String> {
     println!(
         "{:<36} | {:>10} | {:>8} B | {:>8} B | {:>8} B | {:>+11.2}% | {:>+11.2}%",
         format!("TOTAL ({count} CHIP Puzzles)"),
-        "ALL 3",
+        "15 CHIPs",
         tot_cl,
         tot_rue,
         tot_blue,

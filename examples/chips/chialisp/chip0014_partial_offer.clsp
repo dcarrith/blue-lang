@@ -1,0 +1,45 @@
+(mod (
+    CAT_MAKER
+    OTHER_ASSET_OFFER_MOD
+    RECEIVER_PUZZLE_HASH
+    INNER_PUZZLE
+    MIN_OTHER_ASSET_AMOUNT_MINUS_ONE
+    PRECISIONS
+    proof
+    other_asset_amount
+    create_coin_rest
+    cat_maker_solution
+    inner_puzzle_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (assign
+    parent_id (f proof)
+    inner_ph (f (r proof))
+    my_amt (f (r (r proof)))
+    checked_other (if (> other_asset_amount MIN_OTHER_ASSET_AMOUNT_MINUS_ONE) other_asset_amount (x))
+    ann_id (sha256
+      OTHER_ASSET_OFFER_MOD
+      (sha256tree (list parent_id (list RECEIVER_PUZZLE_HASH checked_other (list RECEIVER_PUZZLE_HASH))))
+    )
+    my_cid (coinid parent_id (a CAT_MAKER (c inner_ph cat_maker_solution)) my_amt)
+    new_amount (- my_amt (/ (* other_asset_amount (f PRECISIONS)) (r PRECISIONS)))
+    recreate_cond (if (> new_amount 0)
+        (list CREATE_COIN inner_ph new_amount (list inner_ph))
+        (list REMARK)
+    )
+    inner_conds (a INNER_PUZZLE inner_puzzle_solution)
+    tail_conds (if (if create_coin_rest (> (f (r create_coin_rest)) -1) ())
+        (c (c CREATE_COIN create_coin_rest) inner_conds)
+        inner_conds
+    )
+    (c
+      (list ASSERT_PUZZLE_ANNOUNCEMENT ann_id)
+      (c
+        (list ASSERT_MY_COIN_ID my_cid)
+        (c recreate_cond tail_conds)
+      )
+    )
+  )
+)

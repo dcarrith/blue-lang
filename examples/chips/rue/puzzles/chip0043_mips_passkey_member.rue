@@ -1,0 +1,42 @@
+// CHIP-0043: WebAuthn Hardware Passkey secp256r1 Member Puzzle (Rue 0.13.1)
+inline const B64_CHARSET: Bytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+inline fn ubyte(b: Bytes) -> Int {
+    let v = unchecked_cast::<Int>(b);
+    if v > -1 { v } else { v + 256 }
+}
+
+fn encode_triples(n: Int, padded: Bytes) -> Bytes {
+    if n == 33 {
+        return "";
+    }
+    let b0 = ubyte(padded[n]);
+    let b1 = ubyte(padded[n + 1]);
+    let b2 = ubyte(padded[n + 2]);
+    B64_CHARSET[b0 / 4]
+        + B64_CHARSET[(b0 % 4) * 16 + b1 / 16]
+        + B64_CHARSET[(b1 % 16) * 4 + b2 / 64]
+        + B64_CHARSET[b2 % 64]
+        + encode_triples(n + 3, padded)
+}
+
+export fn main(
+    secp_pk: R1PublicKey,
+    delegated_puzzle_hash: Bytes32,
+    authenticator_data: Bytes,
+    client_data_json: Bytes,
+    challenge_index: Int,
+    signature: R1Signature,
+    coin_id: Bytes32,
+) -> List<Condition> {
+    let padded = sha256(delegated_puzzle_hash + coin_id) + 0x00;
+    let b64_msg = encode_triples(0, padded)[0..43];
+    let challenge = "\"challenge\":\"" + b64_msg + "\"";
+    assert client_data_json[challenge_index..challenge_index + 57] == challenge;
+    secp256r1_verify(
+        secp_pk,
+        sha256(authenticator_data + sha256(client_data_json)),
+        signature,
+    );
+    [AssertMyCoinId { coin_id }]
+}

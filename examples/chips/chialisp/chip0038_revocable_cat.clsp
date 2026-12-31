@@ -1,0 +1,45 @@
+(mod (
+    THIS_MOD_HASH
+    HIDDEN_PUZZLE_HASH
+    INNER_PUZZLE_HASH
+    hidden
+    inner_or_hidden_puzzle_reveal
+    inner_or_hidden_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun wrap_puzhash (this_mod_hash hidden_ph new_inner_ph)
+    (curry_hashes_inline this_mod_hash
+      (list
+        (sha256 1 this_mod_hash)
+        (sha256 1 hidden_ph)
+        (sha256 1 new_inner_ph)
+      )
+    )
+  )
+
+  (defun wrap_create_coins (this_mod_hash hidden_ph conditions)
+    (if conditions
+        (if (= (f (f conditions)) CREATE_COIN)
+            (c
+              (c CREATE_COIN (c (wrap_puzhash this_mod_hash hidden_ph (f (r (f conditions)))) (r (r (f conditions)))))
+              (wrap_create_coins this_mod_hash hidden_ph (r conditions))
+            )
+            (c (f conditions) (wrap_create_coins this_mod_hash hidden_ph (r conditions)))
+        )
+        ()
+    )
+  )
+
+  (if hidden
+      (if (= HIDDEN_PUZZLE_HASH (sha256tree inner_or_hidden_puzzle_reveal))
+          (a inner_or_hidden_puzzle_reveal inner_or_hidden_solution)
+          (x)
+      )
+      (if (= INNER_PUZZLE_HASH (sha256tree inner_or_hidden_puzzle_reveal))
+          (wrap_create_coins THIS_MOD_HASH HIDDEN_PUZZLE_HASH (a inner_or_hidden_puzzle_reveal inner_or_hidden_solution))
+          (x)
+      )
+  )
+)

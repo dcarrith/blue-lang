@@ -1,0 +1,49 @@
+// CHIP-0021: Bidirectional NFT1 Fusion & Defusion Swap Puzzle (Blue)
+verify reversible_fusion_direction_flip(dir: Int) {
+    assume dir == 0 | dir == 1;
+    let next_dir = if dir == 0 { 1 } else { 0 };
+    assert next_dir != dir;
+}
+
+#[puzzle]
+#[max_cost(15000000)]
+export fn chip0021_nft_fusion(
+    #[curried] self_mod_hash: Bytes32,
+    #[curried] offer_settlement_ph: Bytes32,
+    #[curried] side_a_root: Bytes32,
+    #[curried] side_b_root: Bytes32,
+    #[curried] current_direction: Int,
+    my_coin_id: Bytes32,
+    offer_nonce: Bytes32,
+    recipient_ph: Bytes32,
+) -> List<Condition>
+  needs {
+    Announce.AssertPuzzle,
+    Announce.Puzzle,
+    Coin.AssertCoinId,
+    Ledger.CreateCoin
+  } {
+    let is_fuse = current_direction == 0;
+    let required_root = if is_fuse { side_b_root } else { side_a_root };
+    let released_root = if is_fuse { side_a_root } else { side_b_root };
+    let next_dir = if is_fuse { 1 } else { 0 };
+    let notarized_hash = tree_hash([offer_nonce, [recipient_ph, 1, [recipient_ph]], [required_root, 0]]);
+    let next_inner_ph = curry_tree_hash(
+        self_mod_hash,
+        [
+            tree_hash_atom(self_mod_hash),
+            tree_hash_atom(offer_settlement_ph),
+            tree_hash_atom(side_a_root),
+            tree_hash_atom(side_b_root),
+            tree_hash_atom(next_dir as Bytes),
+        ],
+    );
+    emit AssertMyCoinId { coin_id: my_coin_id };
+    emit AssertPuzzleAnnouncement { id: sha256(offer_settlement_ph + notarized_hash) };
+    emit CreatePuzzleAnnouncement { message: sha256(my_coin_id + released_root) };
+    emit CreateCoin {
+        puzzle_hash: next_inner_ph,
+        amount: 1,
+        memos: Memos { value: [recipient_ph] },
+    };
+}

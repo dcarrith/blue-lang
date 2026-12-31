@@ -1,0 +1,86 @@
+// CHIP-0005: Singleton Top Layer v1.1 (Rue 0.13.1)
+struct Singleton {
+    mod_hash: Bytes32,
+    launcher_id: Bytes32,
+    ...launcher_puzzle_hash: Bytes32,
+}
+
+struct LineageProof {
+    parent_parent_coin_info: Bytes32,
+    parent_inner_puzzle_hash: Bytes32,
+    parent_amount: Int,
+}
+
+struct EveProof {
+    parent_parent_coin_info: Bytes32,
+    parent_amount: Int,
+}
+
+type Proof = LineageProof | EveProof;
+
+inline fn singleton_puzzle_hash(singleton: Singleton, inner_puzzle_hash: Bytes32) -> Bytes32 {
+    curry_tree_hash(singleton.mod_hash, [tree_hash(singleton), inner_puzzle_hash])
+}
+
+fn morph_conditions(
+    singleton: Singleton,
+    conditions: List<Condition>,
+    has_odd_output: Bool,
+) -> List<Condition> {
+    if conditions is nil {
+        assert has_odd_output;
+        return nil;
+    }
+    inline let (condition, rest) = conditions;
+    if condition is CreateCoin && condition.amount % 2 == 1 {
+        assert !has_odd_output;
+        let rest_odd = morph_conditions(singleton, rest, true);
+        if condition.amount == -113 {
+            return rest_odd;
+        }
+        let morphed = CreateCoin {
+            ...condition,
+            puzzle_hash: singleton_puzzle_hash(singleton, condition.puzzle_hash),
+        };
+        return [morphed, ...rest_odd];
+    }
+    [condition, ...morph_conditions(singleton, rest, has_odd_output)]
+}
+
+export fn main(
+    singleton: Singleton,
+    inner_puzzle: fn(...inner_solution: Any) -> List<Condition>,
+    proof: Proof,
+    my_amount: Int,
+    inner_solution: Any,
+) -> List<Condition> {
+    let (is_lineage, parent_coin_id) = if unchecked_cast::<Bool>(
+        (proof as (Any, (Any, Any))).rest.rest,
+    ) {
+        inline let proof = unchecked_cast::<LineageProof>(proof);
+        (
+            true,
+            coinid(
+                proof.parent_parent_coin_info,
+                singleton_puzzle_hash(singleton, proof.parent_inner_puzzle_hash),
+                proof.parent_amount,
+            ),
+        )
+    } else {
+        inline let proof = unchecked_cast::<EveProof>(proof);
+        (
+            false,
+            coinid(
+                proof.parent_parent_coin_info,
+                singleton.launcher_puzzle_hash,
+                proof.parent_amount,
+            ),
+        )
+    };
+    assert (my_amount % 2 == 1) & (is_lineage | (parent_coin_id == singleton.launcher_id));
+    [
+        AssertMyAmount { amount: my_amount },
+        AssertMyParentId { parent_id: parent_coin_id },
+        ...morph_conditions(singleton, inner_puzzle(...inner_solution), false),
+    ]
+}

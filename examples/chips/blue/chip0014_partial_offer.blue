@@ -1,0 +1,82 @@
+// CHIP-0014: Pro-Rata Partial & Expiring Offer (Blue)
+export struct Precisions {
+    price_precision: Int,
+    ...precision: Int,
+}
+
+export struct CoinProof {
+    parent_coin_id: Bytes32,
+    inner_puzzle_hash: Bytes32,
+    amount: Int,
+}
+
+export struct CreateCoinRest {
+    puzzle_hash: Bytes32,
+    amount: Int,
+    ...memos: Memos | nil,
+}
+
+export type CatMaker = fn(inner_puzzle_hash: Bytes32, ...inner_solution: Any) -> Bytes32;
+
+verify partial_fill_residual_non_negative(amount: Int, filled: Int) {
+    assume amount >= filled;
+    assume filled >= 0;
+    assert amount - filled >= 0;
+}
+
+#[puzzle]
+#[max_cost(14000000)]
+export fn chip0014_partial_offer(
+    #[curried] cat_maker: CatMaker,
+    #[curried] other_asset_offer_mod: Bytes32,
+    #[curried] receiver_puzzle_hash: Bytes32,
+    #[curried] inner_puzzle: fn(...inner_solution: Any) -> List<Condition>,
+    #[curried] min_other_asset_amount_minus_one: Int,
+    #[curried] precisions: Precisions,
+    proof: CoinProof,
+    other_asset_amount: Int,
+    create_coin_rest: CreateCoinRest | nil,
+    cat_maker_solution: Any,
+    inner_puzzle_solution: Any,
+) -> List<Condition>
+  needs {
+    Announce.AssertPuzzle,
+    Coin.AssertCoinId,
+    Ledger.CreateCoin,
+    Ledger.Remark
+  }
+  fails { OtherAssetAmountTooSmall } {
+    assert other_asset_amount > min_other_asset_amount_minus_one, OtherAssetAmountTooSmall;
+    emit AssertPuzzleAnnouncement {
+        id: sha256(
+            other_asset_offer_mod + tree_hash(
+                [
+                    proof.parent_coin_id,
+                    [receiver_puzzle_hash, other_asset_amount, [receiver_puzzle_hash]],
+                ],
+            ),
+        ),
+    };
+    emit AssertMyCoinId {
+        coin_id: coinid(
+            proof.parent_coin_id,
+            cat_maker(proof.inner_puzzle_hash, ...cat_maker_solution),
+            proof.amount,
+        ),
+    };
+    let new_amount = proof.amount - other_asset_amount * precisions.price_precision / precisions.precision;
+    if new_amount > 0 {
+        emit CreateCoin {
+            puzzle_hash: proof.inner_puzzle_hash,
+            amount: new_amount,
+            memos: Memos { value: [proof.inner_puzzle_hash] },
+        };
+    } else {
+        emit Remark {};
+    }
+    let inner_conditions = inner_puzzle(...inner_puzzle_solution);
+    if !(create_coin_rest is nil) && create_coin_rest.amount > -1 {
+        return [(CREATE_COIN, create_coin_rest) as Condition, ...inner_conditions];
+    }
+    return inner_conditions;
+}

@@ -1,0 +1,68 @@
+(mod (
+    MOD_HASH
+    ISSUER_PUZZLE_HASH
+    FEE_BASIS_POINTS
+    INNER_PUZZLE
+    my_amount
+    inner_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun layer_ph (mod_hash mod_hash_hash issuer_ph_hash fee_bps_hash inner_ph)
+    (curry_hashes_inline mod_hash
+      (list mod_hash_hash issuer_ph_hash fee_bps_hash inner_ph)
+    )
+  )
+
+  (defun wrap_conds (mod_hash mod_hash_hash issuer_ph_hash fee_bps_hash my_inner_ph conds)
+    (if conds
+        (assign
+          c (f conds)
+          rest_w (wrap_conds mod_hash mod_hash_hash issuer_ph_hash fee_bps_hash my_inner_ph (r conds))
+          w_conds (f rest_w)
+          w_kept (r rest_w)
+          (if (= (f c) CREATE_COIN)
+              (c
+                (c
+                  (c CREATE_COIN (c (layer_ph mod_hash mod_hash_hash issuer_ph_hash fee_bps_hash (f (r c))) (r (r c))))
+                  w_conds
+                )
+                (if (= (f (r c)) my_inner_ph)
+                    (+ w_kept (f (r (r c))))
+                    w_kept
+                )
+              )
+              (c (c c w_conds) w_kept)
+          )
+        )
+        (c () 0)
+    )
+  )
+
+  (assign
+    mod_hash_hash (sha256 1 MOD_HASH)
+    issuer_ph_hash (sha256 1 ISSUER_PUZZLE_HASH)
+    fee_bps_hash (sha256 1 FEE_BASIS_POINTS)
+    my_inner_ph (sha256tree INNER_PUZZLE)
+    wrapped (wrap_conds MOD_HASH mod_hash_hash issuer_ph_hash fee_bps_hash my_inner_ph (a INNER_PUZZLE inner_solution))
+    base_conds (c (list ASSERT_MY_AMOUNT my_amount) (f wrapped))
+    sent (- my_amount (r wrapped))
+    fee_amt (if (> sent 0) (/ (+ (* sent FEE_BASIS_POINTS) 9999) BPS_DENOM) 0)
+    (if (= my_inner_ph ISSUER_PUZZLE_HASH)
+        base_conds
+        (if (= fee_amt 0)
+            base_conds
+            (c
+              (list
+                CREATE_COIN
+                (layer_ph MOD_HASH mod_hash_hash issuer_ph_hash fee_bps_hash ISSUER_PUZZLE_HASH)
+                fee_amt
+                (list ISSUER_PUZZLE_HASH)
+              )
+              base_conds
+            )
+        )
+    )
+  )
+)

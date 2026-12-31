@@ -1,0 +1,39 @@
+(mod (
+    SENDER_PH
+    RECEIVER_PH
+    EXPIRATION_SECONDS
+    mode
+    my_amount
+    inner_puzzle
+    inner_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (if (= mode 0)
+      (if (= (sha256tree inner_puzzle) SENDER_PH)
+          (c
+            (list ASSERT_BEFORE_SECONDS_ABSOLUTE EXPIRATION_SECONDS)
+            (a inner_puzzle inner_solution)
+          )
+          (x)
+      )
+      (if (= mode 1)
+          (if (= (sha256tree inner_puzzle) RECEIVER_PH)
+              (c
+                (list ASSERT_SECONDS_ABSOLUTE EXPIRATION_SECONDS)
+                (a inner_puzzle inner_solution)
+              )
+              (x)
+          )
+          (if (= mode 2)
+              (list
+                (list ASSERT_MY_AMOUNT my_amount)
+                (list ASSERT_SECONDS_ABSOLUTE EXPIRATION_SECONDS)
+                (list CREATE_COIN RECEIVER_PH my_amount (list RECEIVER_PH))
+              )
+              (x)
+          )
+      )
+  )
+)

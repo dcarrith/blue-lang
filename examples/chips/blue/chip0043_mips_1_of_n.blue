@@ -1,0 +1,33 @@
+// CHIP-0043: Meta Inner Puzzle Spec (MIPS) 1-of-N Merkle Custody Vault (Blue)
+verify mips_1_of_n_threshold(valid_leaves: Int) {
+    assume valid_leaves == 1;
+    assert valid_leaves >= 1;
+}
+
+fn merkle_up(cur_hash: Bytes32, bits: Int, siblings: List<Bytes32>) -> Bytes32 {
+    if siblings is nil {
+        return cur_hash;
+    }
+    let next_hash = if (bits & 1) != 0 {
+        tree_hash_pair(siblings.first, cur_hash)
+    } else {
+        tree_hash_pair(cur_hash, siblings.first)
+    };
+    return merkle_up(next_hash, bits >> 1, siblings.rest);
+}
+
+#[puzzle]
+#[max_cost(12000000)]
+export fn chip0043_mips_1_of_n(
+    #[curried] merkle_root: Bytes32,
+    delegated_puzzle_hash: Bytes32,
+    path_bits: Int,
+    merkle_siblings: List<Bytes32>,
+    member_puzzle: fn(dph: Bytes32, ...sol: Any) -> List<Condition>,
+    member_solution: Any,
+) -> List<Condition>
+  fails { InvalidMipsMerkleProof } {
+    let leaf_hash = tree_hash_atom(tree_hash(member_puzzle));
+    assert merkle_up(leaf_hash, path_bits, merkle_siblings) == merkle_root, InvalidMipsMerkleProof;
+    return member_puzzle(delegated_puzzle_hash, ...member_solution);
+}

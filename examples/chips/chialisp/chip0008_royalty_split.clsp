@@ -1,0 +1,55 @@
+(mod (
+    PAYOUT_SCHEME
+    my_amount
+    total_shares
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun-inline calculate_share (total_amount share total_shares)
+    (/ (* total_amount share) total_shares)
+  )
+
+  (defun calculate_amount_and_split (payouts total_amount total_shares shares_sum remaining_amount)
+    (if payouts
+        (split_amount_and_create_coins
+          payouts
+          (calculate_share total_amount (f (r (f payouts))) total_shares)
+          total_amount
+          total_shares
+          shares_sum
+          remaining_amount
+        )
+        (if (= total_shares shares_sum)
+            ()
+            (x)
+        )
+    )
+  )
+
+  (defun split_amount_and_create_coins (payouts this_amount total_amount total_shares shares_sum remaining_amount)
+    (c
+      (list
+        CREATE_COIN
+        (f (f payouts))
+        (if (r payouts) this_amount remaining_amount)
+        (list (f (f payouts)))
+      )
+      (calculate_amount_and_split
+        (r payouts)
+        total_amount
+        total_shares
+        (+ shares_sum (f (r (f payouts))))
+        (- remaining_amount this_amount)
+      )
+    )
+  )
+
+  (c
+    (list CREATE_COIN_ANNOUNCEMENT ())
+    (c
+      (list ASSERT_MY_AMOUNT my_amount)
+      (calculate_amount_and_split PAYOUT_SCHEME my_amount total_shares 0 my_amount)
+    )
+  )
+)

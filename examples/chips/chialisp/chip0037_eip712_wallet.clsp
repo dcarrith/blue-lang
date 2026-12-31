@@ -1,0 +1,32 @@
+(mod (
+    PREFIX_AND_DOMAIN_SEPARATOR
+    TYPE_HASH
+    PUBKEY
+    my_id
+    message_hash
+    signed_hash
+    signature
+    delegated_puzzle
+    delegated_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (if (all
+        (not (secp256k1_verify PUBKEY signed_hash signature))
+        (not (softfork
+          (q . 3812)
+          (q . 1)
+          (mod (p t m d mh sh)
+            (if (all (= (keccak256 t m d) mh) (= (keccak256 p mh) sh)) () (x))
+          )
+          (list PREFIX_AND_DOMAIN_SEPARATOR TYPE_HASH my_id (sha256tree delegated_puzzle) message_hash signed_hash)
+        ))
+      )
+      (c
+        (list ASSERT_MY_COIN_ID my_id)
+        (a delegated_puzzle delegated_solution)
+      )
+      (x)
+  )
+)

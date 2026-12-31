@@ -1,0 +1,52 @@
+(mod (
+    MOD_HASH
+    UNDERLYING_COIN_ID
+    UNDERLYING_DELEGATED_PH
+    INNER_PUZZLE
+    inner_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun wrap_ph (mod_hash underlying_cid underlying_dph inner_ph)
+    (curry_hashes_inline mod_hash
+      (list
+        (sha256 1 mod_hash)
+        (sha256 1 underlying_cid)
+        (sha256 1 underlying_dph)
+        (sha256 1 inner_ph)
+      )
+    )
+  )
+
+  (defun morph_conditions (mod_hash underlying_cid underlying_dph conditions melted exercised)
+    (if conditions
+        (assign
+          c (f conditions)
+          op (f c)
+          (if (= op CREATE_COIN)
+              (if (= (f (r (r c))) -113)
+                  (c c (morph_conditions mod_hash underlying_cid underlying_dph (r conditions) 1 exercised))
+                  (c
+                    (c CREATE_COIN (c (wrap_ph mod_hash underlying_cid underlying_dph (f (r c))) (r (r c))))
+                    (morph_conditions mod_hash underlying_cid underlying_dph (r conditions) melted exercised)
+                  )
+              )
+              (if (if (= op SEND_MESSAGE)
+                      (all (= (f (r c)) MSG_PUZZLE_TO_COIN) (= (f (r (r (r c)))) underlying_cid))
+                      ()
+                  )
+                  (if (= (f (r (r c))) underlying_dph)
+                      (c c (morph_conditions mod_hash underlying_cid underlying_dph (r conditions) melted 1))
+                      (x)
+                  )
+                  (c c (morph_conditions mod_hash underlying_cid underlying_dph (r conditions) melted exercised))
+              )
+          )
+        )
+        (if (= melted exercised) () (x))
+    )
+  )
+
+  (morph_conditions MOD_HASH UNDERLYING_COIN_ID UNDERLYING_DELEGATED_PH (a INNER_PUZZLE inner_solution) () ())
+)

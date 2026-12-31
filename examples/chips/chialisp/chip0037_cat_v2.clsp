@@ -1,0 +1,103 @@
+(mod (
+    MOD_HASH
+    ASSET_ID
+    INNER_PUZZLE
+    inner_solution
+    lineage_proof
+    prev_coin_id
+    my_coin
+    next_coin_proof
+    prev_subtotal
+    extra_delta
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defconstant RING_MORPH_BYTE 0xcb)
+
+  (defun cat_ph (mod_hash mod_hash_hash asset_id_hash inner_ph)
+    (curry_hashes_inline mod_hash (list mod_hash_hash asset_id_hash inner_ph))
+  )
+
+  (defun morph_conds (conds mod_hash mod_hash_hash asset_id_hash)
+    (if conds
+        (assign
+          c (f conds)
+          op (f c)
+          rest_m (morph_conds (r conds) mod_hash mod_hash_hash asset_id_hash)
+          r_conds (f rest_m)
+          r_sum (f (r rest_m))
+          r_tail (r (r rest_m))
+          (if (= op CREATE_COIN)
+              (if (= (f (r (r c))) -113)
+                  (c r_conds (c r_sum (list (f (r (r (r c)))) (f (r (r (r (r c))))))))
+                  (c
+                    (c
+                      (c CREATE_COIN (c (cat_ph mod_hash mod_hash_hash asset_id_hash (f (r c))) (r (r c))))
+                      r_conds
+                    )
+                    (c (+ r_sum (f (r (r c)))) r_tail)
+                  )
+              )
+              (if (if (= op CREATE_COIN_ANNOUNCEMENT)
+                      (all (= (strlen (f (r c))) 33) (= (substr (f (r c)) 0 1) RING_MORPH_BYTE))
+                      ()
+                  )
+                  (x)
+                  (c (c c r_conds) (c r_sum r_tail))
+              )
+          )
+        )
+        (c () (c 0 ()))
+    )
+  )
+
+  (assign
+    mod_hash_hash (sha256 1 MOD_HASH)
+    asset_id_hash (sha256 1 ASSET_ID)
+    morph (morph_conds (a INNER_PUZZLE inner_solution) MOD_HASH mod_hash_hash asset_id_hash)
+    m_conds (f morph)
+    m_sum (f (r morph))
+    m_tail (r (r morph))
+    inner_ph (sha256tree INNER_PUZZLE)
+    my_parent (f my_coin)
+    my_ph (f (r my_coin))
+    my_amt (f (r (r my_coin)))
+    my_cid (coinid my_parent my_ph my_amt)
+    next_cid (coinid
+      (f next_coin_proof)
+      (cat_ph MOD_HASH mod_hash_hash asset_id_hash (f (r next_coin_proof)))
+      (f (r (r next_coin_proof)))
+    )
+    parent_is_cat (if lineage_proof
+        (= my_parent
+           (coinid
+             (f lineage_proof)
+             (cat_ph MOD_HASH mod_hash_hash asset_id_hash (f (r lineage_proof)))
+             (f (r (r lineage_proof)))
+           )
+        )
+        ()
+    )
+    subtotal (+ prev_subtotal (- my_amt m_sum) extra_delta)
+    ring_conds (c
+      (list CREATE_COIN_ANNOUNCEMENT (concat RING_MORPH_BYTE (sha256tree (list prev_coin_id prev_subtotal))))
+      (c
+        (list ASSERT_COIN_ANNOUNCEMENT (sha256 next_cid RING_MORPH_BYTE (sha256tree (list my_cid subtotal))))
+        m_conds
+      )
+    )
+    truths (c (c inner_ph (list MOD_HASH mod_hash_hash ASSET_ID)) (c my_cid my_coin))
+    final_conds (if m_tail
+        (if (= (sha256tree (f m_tail)) ASSET_ID)
+            (a (f m_tail) (list truths parent_is_cat lineage_proof extra_delta ring_conds (f (r m_tail))))
+            (x)
+        )
+        (if (all parent_is_cat (= extra_delta 0))
+            ring_conds
+            (x)
+        )
+    )
+    (c (list ASSERT_MY_COIN_ID my_cid) final_conds)
+  )
+)

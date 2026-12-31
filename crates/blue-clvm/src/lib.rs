@@ -48,7 +48,11 @@ pub mod op {
     pub const NOT: u8 = 32; // not
     pub const ANY: u8 = 33; // any
     pub const ALL: u8 = 34; // all
+    pub const SOFTFORK: u8 = 36; // softfork
     pub const COINID: u8 = 48; // coinid (CHIP-0011 softfork / standard-cl-26)
+    pub const KECCAK256: u8 = 62; // keccak256 (CHIP-0036 softfork ext 1 / hardfork 2)
+    pub const SECP256K1_VERIFY: [u8; 4] = [0x13, 0xd6, 0x1f, 0x00];
+    pub const SECP256R1_VERIFY: [u8; 4] = [0x1c, 0x3a, 0x8f, 0x00];
 }
 
 /// Canonical, deterministic CLVM S-Expression AST.
@@ -214,7 +218,11 @@ impl ClvmExpr {
     fn disassemble_pos(&self, is_op_head: bool) -> String {
         match self {
             Self::Atom(b) if b.is_empty() => "()".to_string(),
-            Self::Atom(b) if is_op_head && b.len() == 1 && (b[0] <= 34 || b[0] == op::COINID) => {
+            Self::Atom(b)
+                if is_op_head
+                    && b.len() == 1
+                    && (b[0] <= 36 || b[0] == op::COINID || b[0] == op::KECCAK256) =>
+            {
                 match b[0] {
                     op::QUOTE => "q".to_string(),
                     op::APPLY => "a".to_string(),
@@ -245,9 +253,17 @@ impl ClvmExpr {
                     op::NOT => "not".to_string(),
                     op::ANY => "any".to_string(),
                     op::ALL => "all".to_string(),
+                    op::SOFTFORK => "softfork".to_string(),
                     op::COINID => "coinid".to_string(),
+                    op::KECCAK256 => "keccak256".to_string(),
                     v => format!("{v}"),
                 }
+            }
+            Self::Atom(b) if is_op_head && b.as_slice() == op::SECP256K1_VERIFY => {
+                "secp256k1_verify".to_string()
+            }
+            Self::Atom(b) if is_op_head && b.as_slice() == op::SECP256R1_VERIFY => {
+                "secp256r1_verify".to_string()
             }
             Self::Atom(b) => {
                 if b.len() <= 8 {

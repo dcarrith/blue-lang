@@ -1,0 +1,81 @@
+// CHIP-0065: Anti-Sniping NFT English Auction Bid & Increment Verifier (Rue 0.13.1)
+import chips_lib::*;
+
+struct Bid {
+    amount: Int,
+    ...puzzle_hash: Bytes32,
+}
+
+struct AuctionState {
+    reserve_amount: Int,
+    ended: Bool,
+    ...winning_bid: Bid,
+}
+
+struct AuctionTruth {
+    ephemeral: Any,
+    ...state: AuctionState,
+}
+
+inline fn calc_bps(amt: Int, bps: Int) -> Int {
+    (amt * bps) / BPS_DENOM
+}
+
+export fn main(
+    min_bid: Int,
+    increment_bps: Int,
+    end_time: Int,
+    grace_period: Int,
+    buyers_premium_bps: Int,
+    royalty_bps: Int,
+    buy_now_price: Int,
+    truth: AuctionTruth,
+    bid_amount: Int,
+    bid_ph: Bytes32,
+    use_grace: Bool,
+) -> (AuctionTruth, List<ActionCondition>) {
+    let old_amt = truth.state.winning_bid.amount;
+    let old_ph = truth.state.winning_bid.puzzle_hash;
+    let canon_amt = bid_amount + 0;
+    let is_buy_now = canon_amt == buy_now_price;
+    let min_req = inline if old_amt == 0 {
+        min_bid
+    } else {
+        old_amt + calc_bps(old_amt, increment_bps)
+    };
+    assert !truth.state.ended
+        & (bid_ph.length == 32)
+        & (canon_amt > old_amt)
+        & ((buy_now_price == 0) | !(canon_amt > buy_now_price))
+        & (is_buy_now | (canon_amt > min_req - 1));
+    let new_reserve = canon_amt
+        + calc_bps(canon_amt, buyers_premium_bps)
+        + calc_bps(canon_amt, royalty_bps);
+    let new_bid = Bid { amount: canon_amt, puzzle_hash: bid_ph };
+    let time_cond: ActionCondition = inline if use_grace & (grace_period > 0) {
+        AssertBeforeSecondsRelative { seconds: grace_period }
+    } else {
+        AssertBeforeSecondsAbsolute { seconds: end_time }
+    };
+    let refund_tail: List<ActionCondition> = inline if old_amt == 0 {
+        nil
+    } else {
+        [ReserveCreateCoin {
+            puzzle_hash: old_ph,
+            amount: truth.state.reserve_amount,
+            memos: [old_ph],
+        }]
+    };
+    let next_truth = AuctionTruth {
+        ephemeral: truth.ephemeral,
+        state: AuctionState {
+            reserve_amount: new_reserve,
+            ended: false,
+            winning_bid: new_bid,
+        },
+    };
+    (
+        next_truth,
+        [time_cond, CreateCoinAnnouncement { message: tree_hash(new_bid) }, ...refund_tail],
+    )
+}

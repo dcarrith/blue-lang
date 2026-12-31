@@ -1,0 +1,64 @@
+// CHIP-0043: Meta Inner Puzzle Spec (MIPS) M-of-N Sparse Merkle Multisig Vault (Blue)
+export struct ProofResult {
+    proven_root: Bytes32,
+    conditions: List<Condition>,
+    validations: Int,
+}
+
+export struct RevealedLeaf {
+    marker: nil,
+    member_puzzle: fn(dph: Bytes32, ...sol: Any) -> List<Condition>,
+    ...member_solution: Any,
+}
+
+verify m_of_n_quorum_exact(m_required: Int, validations: Int) {
+    assume m_required >= 1;
+    assume validations == m_required;
+    assert validations >= 1;
+}
+
+fn merge_list(list_a: List<Condition>, list_b: List<Condition>) -> List<Condition> {
+    if list_a is nil {
+        return list_b;
+    }
+    return [list_a.first, ...merge_list(list_a.rest, list_b)];
+}
+
+fn hash_and_run(node: Any, dph: Bytes32) -> ProofResult
+  fails { MalformedRevealedLeaf } {
+    if node is Bytes {
+        return ProofResult { proven_root: node as Bytes32, conditions: nil, validations: 0 };
+    }
+    let pair: (Any, Any) = node as (Any, Any);
+    if pair.first is nil {
+        assert node is RevealedLeaf, MalformedRevealedLeaf;
+        let leaf: RevealedLeaf = node;
+        return ProofResult {
+            proven_root: tree_hash_atom(tree_hash(leaf.member_puzzle)),
+            conditions: leaf.member_puzzle(dph, ...leaf.member_solution),
+            validations: 1,
+        };
+    }
+    let left_res = hash_and_run(pair.first, dph);
+    let right_res = hash_and_run(pair.rest, dph);
+    return ProofResult {
+        proven_root: tree_hash_pair(left_res.proven_root, right_res.proven_root),
+        conditions: merge_list(left_res.conditions, right_res.conditions),
+        validations: left_res.validations + right_res.validations,
+    };
+}
+
+#[puzzle]
+#[max_cost(20000000)]
+export fn chip0043_mips_m_of_n(
+    #[curried] m_required: Int,
+    #[curried] merkle_root: Bytes32,
+    delegated_puzzle_hash: Bytes32,
+    member_proof: Any,
+) -> List<Condition>
+  fails { InvalidMipsMultisigProof, MalformedProofRoot, MalformedRevealedLeaf } {
+    assert !(member_proof is Bytes), MalformedProofRoot;
+    let res = hash_and_run(member_proof, delegated_puzzle_hash);
+    assert res.validations == m_required & res.proven_root == merkle_root, InvalidMipsMultisigProof;
+    return res.conditions;
+}

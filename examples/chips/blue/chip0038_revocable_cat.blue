@@ -1,0 +1,60 @@
+// CHIP-0038: Revocable CATs (rCAT) Hidden-Puzzle Revocation Layer (Blue)
+verify revocation_branch_exclusivity(hidden: Bool) {
+    assert hidden == true | hidden == false;
+}
+
+inline fn wrap_puzhash(
+    this_mod_hash: Bytes32,
+    hidden_puzzle_hash: Bytes32,
+    new_inner_puzzle_hash: Bytes32,
+) -> Bytes32 {
+    return curry_tree_hash(
+        this_mod_hash,
+        [
+            tree_hash_atom(this_mod_hash),
+            tree_hash_atom(hidden_puzzle_hash),
+            tree_hash_atom(new_inner_puzzle_hash),
+        ],
+    );
+}
+
+fn wrap_create_coins(
+    this_mod_hash: Bytes32,
+    hidden_puzzle_hash: Bytes32,
+    conditions: List<Condition>,
+) -> List<Condition>
+  needs { Ledger.CreateCoin } {
+    if conditions is nil {
+        return nil;
+    }
+    let cond: Condition = conditions.first;
+    let rest: List<Condition> = conditions.rest;
+    if cond is CreateCoin {
+        let wrapped = CreateCoin {
+            ...cond,
+            puzzle_hash: wrap_puzhash(this_mod_hash, hidden_puzzle_hash, cond.puzzle_hash),
+        };
+        return [wrapped, ...wrap_create_coins(this_mod_hash, hidden_puzzle_hash, rest)];
+    }
+    return [cond, ...wrap_create_coins(this_mod_hash, hidden_puzzle_hash, rest)];
+}
+
+#[puzzle]
+#[max_cost(15000000)]
+export fn chip0038_revocable_cat(
+    #[curried] this_mod_hash: Bytes32,
+    #[curried] hidden_puzzle_hash: Bytes32,
+    #[curried] inner_puzzle_hash: Bytes32,
+    hidden: Bool,
+    puzzle_reveal: fn(...sol: Any) -> List<Condition>,
+    puzzle_solution: Any,
+) -> List<Condition>
+  needs { Ledger.CreateCoin }
+  fails { HiddenPuzzleHashMismatch, InnerPuzzleHashMismatch } {
+    if hidden {
+        assert tree_hash(puzzle_reveal) == hidden_puzzle_hash, HiddenPuzzleHashMismatch;
+        return puzzle_reveal(...puzzle_solution);
+    }
+    assert tree_hash(puzzle_reveal) == inner_puzzle_hash, InnerPuzzleHashMismatch;
+    return wrap_create_coins(this_mod_hash, hidden_puzzle_hash, puzzle_reveal(...puzzle_solution));
+}

@@ -1,0 +1,63 @@
+(mod (
+    MIN_BID
+    INCREMENT_BPS
+    END_TIME
+    GRACE_PERIOD
+    BUYERS_PREMIUM_BPS
+    ROYALTY_BPS
+    BUY_NOW_PRICE
+    truth
+    bid_amount
+    bid_ph
+    use_grace
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun-inline calc_bps (amt bps)
+    (/ (* amt bps) BPS_DENOM)
+  )
+
+  (assign
+    eph (f truth)
+    st (r truth)
+    old_reserve (f st)
+    ended (f (r st))
+    old_bid (r (r st))
+    old_amt (f old_bid)
+    old_ph (r old_bid)
+    canon_amt (+ bid_amount 0)
+    is_buy_now (= canon_amt BUY_NOW_PRICE)
+    min_req (if (= old_amt 0) MIN_BID (+ old_amt (calc_bps old_amt INCREMENT_BPS)))
+    valid_bid (all
+      (not ended)
+      (= (strlen bid_ph) 32)
+      (> canon_amt old_amt)
+      (any (= BUY_NOW_PRICE 0) (not (> canon_amt BUY_NOW_PRICE)))
+      (any is_buy_now (> canon_amt (- min_req 1)))
+    )
+    new_reserve (+ canon_amt (calc_bps canon_amt BUYERS_PREMIUM_BPS) (calc_bps canon_amt ROYALTY_BPS))
+    new_bid (c canon_amt bid_ph)
+    time_cond (if (all use_grace (> GRACE_PERIOD 0))
+        (list ASSERT_BEFORE_SECONDS_RELATIVE GRACE_PERIOD)
+        (list ASSERT_BEFORE_SECONDS_ABSOLUTE END_TIME)
+    )
+    refund_tail (if (= old_amt 0)
+        ()
+        (list (list RESERVE_COND_TAG CREATE_COIN old_ph old_reserve (list old_ph)))
+    )
+    (if valid_bid
+        (c
+          (c eph (c new_reserve (c () new_bid)))
+          (c
+            time_cond
+            (c
+              (list CREATE_COIN_ANNOUNCEMENT (sha256tree new_bid))
+              refund_tail
+            )
+          )
+        )
+        (x)
+    )
+  )
+)

@@ -30,6 +30,10 @@ pub fn migrate_rue_to_blue(rue_src: &str) -> Result<MigrationReport, String> {
 
     for item in &mut module.items {
         if let Item::Fn(f) = item {
+            if f.name == "main" {
+                f.is_puzzle = true;
+                f.exported = true;
+            }
             if f.is_puzzle {
                 for p in &mut f.params {
                     if curried_hint_names.contains(&p.name.to_ascii_lowercase()) {
@@ -174,38 +178,58 @@ fn upgrade_stmts(
             } => {
                 // Upgrade `let lin = unchecked_cast::<EscrowLineage>(lineage);`
                 // into safe Z3 crash-subsumption `assert lineage is EscrowLineage, MalformedEscrowLineage;` + binding!
+                let mut target_cast_struct = None;
                 if let Expr::Cast {
                     expr: inner,
                     ty: target_ty,
                 } = value
                 {
-                    if matches!(target_ty, TypeExpr::Named(ref n) if n != "Bytes" && n != "Bytes32" && n != "Int")
-                    {
-                        *eliminated_casts += 1;
-                        let fail_tag = format!("Malformed{}", target_ty.display_name());
-                        fails.insert(fail_tag.clone());
-                        out.push(Stmt::Assert {
-                            cond: Expr::IsType {
-                                expr: inner.clone(),
-                                ty: target_ty.clone(),
-                            },
-                            fail_tag: Some(fail_tag),
-                            span: *span,
-                        });
-                        out.push(Stmt::Let {
-                            name: name.clone(),
-                            ty: Some(target_ty.clone()),
-                            value: (**inner).clone(),
-                            span: *span,
-                        });
-                        continue;
+                    if let TypeExpr::Named(ref n) = target_ty {
+                        if !matches!(
+                            n.as_str(),
+                            "Bytes"
+                                | "Bytes32"
+                                | "Int"
+                                | "Bool"
+                                | "Any"
+                                | "Condition"
+                                | "PublicKey"
+                                | "K1PublicKey"
+                                | "R1PublicKey"
+                                | "K1Signature"
+                                | "R1Signature"
+                        ) {
+                            target_cast_struct = Some((inner.clone(), target_ty.clone()));
+                        }
                     }
                 }
-                scan_expr(value, needs, callees);
+                if let Some((inner, target_ty)) = target_cast_struct {
+                    *eliminated_casts += 1;
+                    let upgraded_inner =
+                        upgrade_expr(&inner, needs, fails, callees, eliminated_casts);
+                    let fail_tag = format!("Malformed{}", target_ty.display_name());
+                    fails.insert(fail_tag.clone());
+                    out.push(Stmt::Assert {
+                        cond: Expr::IsType {
+                            expr: Box::new(upgraded_inner.clone()),
+                            ty: target_ty.clone(),
+                        },
+                        fail_tag: Some(fail_tag),
+                        span: *span,
+                    });
+                    out.push(Stmt::Let {
+                        name: name.clone(),
+                        ty: Some(target_ty),
+                        value: upgraded_inner,
+                        span: *span,
+                    });
+                    continue;
+                }
+                let upgraded_val = upgrade_expr(value, needs, fails, callees, eliminated_casts);
                 out.push(Stmt::Let {
                     name: name.clone(),
                     ty: ty.clone(),
-                    value: value.clone(),
+                    value: upgraded_val,
                     span: *span,
                 });
             }
@@ -214,14 +238,14 @@ fn upgrade_stmts(
                 fail_tag,
                 span,
             } => {
-                scan_expr(cond, needs, callees);
+                let upgraded_cond = upgrade_expr(cond, needs, fails, callees, eliminated_casts);
                 let tag = fail_tag
                     .as_deref()
                     .map(msg_to_camel_tag)
                     .unwrap_or_else(|| "AssertionFailed".into());
                 fails.insert(tag.clone());
                 out.push(Stmt::Assert {
-                    cond: cond.clone(),
+                    cond: upgraded_cond,
                     fail_tag: Some(tag),
                     span: *span,
                 });
@@ -240,31 +264,31 @@ fn upgrade_stmts(
                 else_branch,
                 span,
             } => {
-                scan_expr(cond, needs, callees);
+                let upgraded_cond = upgrade_expr(cond, needs, fails, callees, eliminated_casts);
                 let tb = upgrade_stmts(then_branch, needs, fails, callees, eliminated_casts);
                 let eb = else_branch
                     .as_ref()
                     .map(|b| upgrade_stmts(b, needs, fails, callees, eliminated_casts));
                 out.push(Stmt::If {
-                    cond: cond.clone(),
+                    cond: upgraded_cond,
                     then_branch: tb,
                     else_branch: eb,
                     span: *span,
                 });
             }
             Stmt::Return { value, span } => {
-                if let Some(v) = value {
-                    scan_expr(v, needs, callees);
-                }
+                let upgraded_v = value
+                    .as_ref()
+                    .map(|v| upgrade_expr(v, needs, fails, callees, eliminated_casts));
                 out.push(Stmt::Return {
-                    value: value.clone(),
+                    value: upgraded_v,
                     span: *span,
                 });
             }
             Stmt::Emit { condition, span } => {
-                scan_expr(condition, needs, callees);
+                let upgraded_c = upgrade_expr(condition, needs, fails, callees, eliminated_casts);
                 out.push(Stmt::Emit {
-                    condition: condition.clone(),
+                    condition: upgraded_c,
                     span: *span,
                 });
             }
@@ -274,137 +298,247 @@ fn upgrade_stmts(
                 args,
                 span,
             } => {
-                for a in args {
-                    scan_expr(a, needs, callees);
-                }
+                let upgraded_args = args
+                    .iter()
+                    .map(|a| upgrade_expr(a, needs, fails, callees, eliminated_casts))
+                    .collect();
                 out.push(Stmt::Consume {
                     token: token.clone(),
                     action: action.clone(),
-                    args: args.clone(),
+                    args: upgraded_args,
                     span: *span,
                 });
             }
             Stmt::Expr(e) => {
-                scan_expr(e, needs, callees);
-                out.push(Stmt::Expr(e.clone()));
+                let upgraded_e = upgrade_expr(e, needs, fails, callees, eliminated_casts);
+                out.push(Stmt::Expr(upgraded_e));
             }
         }
     }
     out
 }
 
-fn scan_expr(expr: &Expr, needs: &mut BTreeSet<String>, callees: &mut BTreeSet<String>) {
+fn upgrade_expr(
+    expr: &Expr,
+    needs: &mut BTreeSet<String>,
+    fails: &mut BTreeSet<String>,
+    callees: &mut BTreeSet<String>,
+    eliminated_casts: &mut usize,
+) -> Expr {
     match expr {
         Expr::StructInit { name, fields } => {
             if let Some(cap) = condition_capability(name) {
                 needs.insert(cap.to_string());
             }
-            for (_, v) in fields {
-                scan_expr(v, needs, callees);
+            let new_fields = fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        upgrade_expr(v, needs, fails, callees, eliminated_casts),
+                    )
+                })
+                .collect();
+            Expr::StructInit {
+                name: name.clone(),
+                fields: new_fields,
             }
         }
         Expr::Call { callee, args } => {
             callees.insert(callee.clone());
-            for a in args {
-                scan_expr(a, needs, callees);
+            let new_args = args
+                .iter()
+                .map(|a| upgrade_expr(a, needs, fails, callees, eliminated_casts))
+                .collect();
+            Expr::Call {
+                callee: callee.clone(),
+                args: new_args,
             }
         }
         Expr::Invoke { callee, args } => {
-            scan_expr(callee, needs, callees);
-            for item in args {
-                match item {
-                    ListItem::Elem(e) | ListItem::Spread(e) => scan_expr(e, needs, callees),
+            let new_callee = upgrade_expr(callee, needs, fails, callees, eliminated_casts);
+            let new_args = args
+                .iter()
+                .map(|item| match item {
+                    ListItem::Elem(e) => {
+                        ListItem::Elem(upgrade_expr(e, needs, fails, callees, eliminated_casts))
+                    }
+                    ListItem::Spread(e) => {
+                        ListItem::Spread(upgrade_expr(e, needs, fails, callees, eliminated_casts))
+                    }
+                })
+                .collect();
+            Expr::Invoke {
+                callee: Box::new(new_callee),
+                args: new_args,
+            }
+        }
+        Expr::Index { base, index } => Expr::Index {
+            base: Box::new(upgrade_expr(base, needs, fails, callees, eliminated_casts)),
+            index: Box::new(upgrade_expr(index, needs, fails, callees, eliminated_casts)),
+        },
+        Expr::Slice { base, start, end } => Expr::Slice {
+            base: Box::new(upgrade_expr(base, needs, fails, callees, eliminated_casts)),
+            start: start
+                .as_ref()
+                .map(|s| Box::new(upgrade_expr(s, needs, fails, callees, eliminated_casts))),
+            end: end
+                .as_ref()
+                .map(|e| Box::new(upgrade_expr(e, needs, fails, callees, eliminated_casts))),
+        },
+        Expr::Unary { op, expr: i } => Expr::Unary {
+            op: *op,
+            expr: Box::new(upgrade_expr(i, needs, fails, callees, eliminated_casts)),
+        },
+        Expr::Field { base, field } => Expr::Field {
+            base: Box::new(upgrade_expr(base, needs, fails, callees, eliminated_casts)),
+            field: field.clone(),
+        },
+        Expr::IsType { expr: i, ty } => Expr::IsType {
+            expr: Box::new(upgrade_expr(i, needs, fails, callees, eliminated_casts)),
+            ty: ty.clone(),
+        },
+        Expr::Cast { expr: i, ty } => {
+            let upgraded_i = upgrade_expr(i, needs, fails, callees, eliminated_casts);
+            if let TypeExpr::Named(ref n) = ty {
+                if n == "Bool" {
+                    *eliminated_casts += 1;
+                    return Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(Expr::IsType {
+                            expr: Box::new(upgraded_i),
+                            ty: TypeExpr::Nil,
+                        }),
+                    };
+                }
+                if let Some(cap) = condition_capability(n) {
+                    needs.insert(cap.to_string());
+                    *eliminated_casts += 1;
+                    return Expr::Cast {
+                        expr: Box::new(upgraded_i),
+                        ty: TypeExpr::Named("Condition".into()),
+                    };
                 }
             }
-        }
-        Expr::Index { base, index } => {
-            scan_expr(base, needs, callees);
-            scan_expr(index, needs, callees);
-        }
-        Expr::Slice { base, start, end } => {
-            scan_expr(base, needs, callees);
-            if let Some(s) = start {
-                scan_expr(s, needs, callees);
-            }
-            if let Some(e) = end {
-                scan_expr(e, needs, callees);
+            Expr::Cast {
+                expr: Box::new(upgraded_i),
+                ty: ty.clone(),
             }
         }
-        Expr::Unary { expr: i, .. }
-        | Expr::Field { base: i, .. }
-        | Expr::IsType { expr: i, .. }
-        | Expr::Cast { expr: i, .. } => scan_expr(i, needs, callees),
-        Expr::Binary { left, right, .. } => {
-            scan_expr(left, needs, callees);
-            scan_expr(right, needs, callees);
-        }
-        Expr::ListLit(items) => {
-            for item in items {
-                match item {
-                    ListItem::Elem(e) | ListItem::Spread(e) => scan_expr(e, needs, callees),
-                }
-            }
-        }
-        Expr::Tuple(elems) => {
-            for e in elems {
-                scan_expr(e, needs, callees);
-            }
-        }
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: Box::new(upgrade_expr(left, needs, fails, callees, eliminated_casts)),
+            right: Box::new(upgrade_expr(right, needs, fails, callees, eliminated_casts)),
+        },
+        Expr::ListLit(items) => Expr::ListLit(
+            items
+                .iter()
+                .map(|item| match item {
+                    ListItem::Elem(e) => {
+                        ListItem::Elem(upgrade_expr(e, needs, fails, callees, eliminated_casts))
+                    }
+                    ListItem::Spread(e) => {
+                        ListItem::Spread(upgrade_expr(e, needs, fails, callees, eliminated_casts))
+                    }
+                })
+                .collect(),
+        ),
+        Expr::Tuple(elems) => Expr::Tuple(
+            elems
+                .iter()
+                .map(|e| upgrade_expr(e, needs, fails, callees, eliminated_casts))
+                .collect(),
+        ),
         Expr::Block { stmts, expr: tail } => {
-            for s in stmts {
-                if let Stmt::Let { value, .. }
-                | Stmt::Assert { cond: value, .. }
-                | Stmt::Expr(value) = s
-                {
-                    scan_expr(value, needs, callees);
-                }
+            let new_stmts = upgrade_stmts(stmts, needs, fails, callees, eliminated_casts);
+            let new_tail = upgrade_expr(tail, needs, fails, callees, eliminated_casts);
+            Expr::Block {
+                stmts: new_stmts,
+                expr: Box::new(new_tail),
             }
-            scan_expr(tail, needs, callees);
         }
         Expr::IfExpr {
             cond,
             then_expr,
             else_expr,
-        } => {
-            scan_expr(cond, needs, callees);
-            scan_expr(then_expr, needs, callees);
-            scan_expr(else_expr, needs, callees);
-        }
+        } => Expr::IfExpr {
+            cond: Box::new(upgrade_expr(cond, needs, fails, callees, eliminated_casts)),
+            then_expr: Box::new(upgrade_expr(
+                then_expr,
+                needs,
+                fails,
+                callees,
+                eliminated_casts,
+            )),
+            else_expr: Box::new(upgrade_expr(
+                else_expr,
+                needs,
+                fails,
+                callees,
+                eliminated_casts,
+            )),
+        },
         Expr::ForFold {
+            item_var,
             list_expr,
+            acc_var,
             init_expr,
             body_stmts,
             result_expr,
-            ..
-        } => {
-            scan_expr(list_expr, needs, callees);
-            scan_expr(init_expr, needs, callees);
-            for s in body_stmts {
-                if let Stmt::Assert { cond, .. } | Stmt::Expr(cond) = s {
-                    scan_expr(cond, needs, callees);
-                }
-            }
-            scan_expr(result_expr, needs, callees);
-        }
+        } => Expr::ForFold {
+            item_var: item_var.clone(),
+            list_expr: Box::new(upgrade_expr(
+                list_expr,
+                needs,
+                fails,
+                callees,
+                eliminated_casts,
+            )),
+            acc_var: acc_var.clone(),
+            init_expr: Box::new(upgrade_expr(
+                init_expr,
+                needs,
+                fails,
+                callees,
+                eliminated_casts,
+            )),
+            body_stmts: upgrade_stmts(body_stmts, needs, fails, callees, eliminated_casts),
+            result_expr: Box::new(upgrade_expr(
+                result_expr,
+                needs,
+                fails,
+                callees,
+                eliminated_casts,
+            )),
+        },
         Expr::ForMap {
+            item_var,
             list_expr,
             filter_cond,
             body_stmts,
             result_expr,
-            ..
-        } => {
-            scan_expr(list_expr, needs, callees);
-            if let Some(fc) = filter_cond {
-                scan_expr(fc, needs, callees);
-            }
-            for s in body_stmts {
-                if let Stmt::Assert { cond, .. } | Stmt::Expr(cond) = s {
-                    scan_expr(cond, needs, callees);
-                }
-            }
-            scan_expr(result_expr, needs, callees);
-        }
-        _ => {}
+        } => Expr::ForMap {
+            item_var: item_var.clone(),
+            list_expr: Box::new(upgrade_expr(
+                list_expr,
+                needs,
+                fails,
+                callees,
+                eliminated_casts,
+            )),
+            filter_cond: filter_cond
+                .as_ref()
+                .map(|fc| Box::new(upgrade_expr(fc, needs, fails, callees, eliminated_casts))),
+            body_stmts: upgrade_stmts(body_stmts, needs, fails, callees, eliminated_casts),
+            result_expr: Box::new(upgrade_expr(
+                result_expr,
+                needs,
+                fails,
+                callees,
+                eliminated_casts,
+            )),
+        },
+        other => other.clone(),
     }
 }
 
@@ -413,6 +547,24 @@ fn render_blue_module(m: &Module) -> String {
         "// Auto-migrated to Blue v{} (`blue migrate --from-rue`)\n\n",
         env!("CARGO_PKG_VERSION")
     );
+    if !m.imports.is_empty() {
+        let mut emitted_stems = BTreeSet::new();
+        for imp in &m.imports {
+            let trimmed = imp.strip_prefix("super::").unwrap_or(imp.as_str());
+            let stem = trimmed
+                .split("::")
+                .next()
+                .unwrap_or(trimmed)
+                .split('.')
+                .next()
+                .unwrap_or(trimmed)
+                .trim();
+            if !stem.is_empty() && emitted_stems.insert(stem.to_string()) {
+                out.push_str(&format!("import {stem};\n"));
+            }
+        }
+        out.push('\n');
+    }
     for item in &m.items {
         match item {
             Item::Const(c) => {
@@ -422,11 +574,19 @@ fn render_blue_module(m: &Module) -> String {
                 if c.is_inline {
                     out.push_str("inline ");
                 }
+                let rendered_val = match (&c.ty, &c.value) {
+                    (TypeExpr::Named(n), Expr::Int(v))
+                        if (n == "Bytes" || n == "Bytes32") && (128..=255).contains(v) =>
+                    {
+                        format!("0x{:02x}", *v as u8)
+                    }
+                    _ => render_expr(&c.value),
+                };
                 out.push_str(&format!(
                     "const {}: {} = {};\n\n",
                     c.name,
                     c.ty.display_name(),
-                    render_expr(&c.value)
+                    rendered_val
                 ));
             }
             Item::Struct(s) => {
@@ -569,7 +729,7 @@ fn render_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
             }
         }
         Stmt::Expr(e) => {
-            out.push_str(&format!("{pad}{}\n", render_expr(e)));
+            out.push_str(&format!("{pad}{};\n", render_expr(e)));
         }
     }
 }
@@ -634,9 +794,18 @@ fn render_expr(expr: &Expr) -> String {
             format!("{}({})", render_expr(callee), a.join(", "))
         }
         Expr::StructInit { name, fields } => {
+            if fields.is_empty() {
+                return format!("{name} {{}}");
+            }
             let fs: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| format!("{k}: {}", render_expr(v)))
+                .map(|(k, v)| {
+                    if k == "__spread_base" {
+                        format!("...{}", render_expr(v))
+                    } else {
+                        format!("{k}: {}", render_expr(v))
+                    }
+                })
                 .collect();
             format!("{name} {{ {} }}", fs.join(", "))
         }
@@ -655,6 +824,16 @@ fn render_expr(expr: &Expr) -> String {
             format!("({})", parts.join(", "))
         }
         Expr::Block { stmts, expr: tail } => {
+            if stmts.iter().any(|s| matches!(s, Stmt::Fail { .. }))
+                && matches!(tail.as_ref(), Expr::Nil)
+            {
+                let mut b = String::from("{\n");
+                for s in stmts {
+                    render_stmt(s, 2, &mut b);
+                }
+                b.push_str("    }");
+                return b;
+            }
             let mut b = String::from("{\n");
             for s in stmts {
                 render_stmt(s, 2, &mut b);
@@ -666,12 +845,19 @@ fn render_expr(expr: &Expr) -> String {
             cond,
             then_expr,
             else_expr,
-        } => format!(
-            "if {} {{ {} }} else {{ {} }}",
-            render_expr(cond),
-            render_expr(then_expr),
-            render_expr(else_expr)
-        ),
+        } => {
+            let t_str = if matches!(then_expr.as_ref(), Expr::Block { .. }) {
+                render_expr(then_expr)
+            } else {
+                format!("{{ {} }}", render_expr(then_expr))
+            };
+            let e_str = if matches!(else_expr.as_ref(), Expr::Block { .. }) {
+                render_expr(else_expr)
+            } else {
+                format!("{{ {} }}", render_expr(else_expr))
+            };
+            format!("if {} {t_str} else {e_str}", render_expr(cond))
+        }
         Expr::ForFold {
             item_var,
             list_expr,
@@ -684,10 +870,14 @@ fn render_expr(expr: &Expr) -> String {
             for s in body_stmts {
                 render_stmt(s, 2, &mut body);
             }
+            let init_rendered = if matches!(init_expr.as_ref(), Expr::StructInit { .. }) {
+                format!("({})", render_expr(init_expr))
+            } else {
+                render_expr(init_expr)
+            };
             format!(
-                "for {item_var} in {} fold {acc_var} = {} {{\n{body}        {}\n    }}",
+                "for {item_var} in {} fold {acc_var} = {init_rendered} {{\n{body}        {}\n    }}",
                 render_expr(list_expr),
-                render_expr(init_expr),
                 render_expr(result_expr)
             )
         }

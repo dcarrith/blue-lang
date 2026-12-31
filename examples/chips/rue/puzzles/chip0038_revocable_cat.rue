@@ -1,0 +1,50 @@
+// CHIP-0038: Revocable CATs (rCAT) Hidden-Puzzle Revocation Layer (Rue 0.13.1)
+inline fn wrap_puzhash(
+    this_mod_hash: Bytes32,
+    hidden_puzzle_hash: Bytes32,
+    new_inner_puzzle_hash: Bytes32,
+) -> Bytes32 {
+    curry_tree_hash(
+        this_mod_hash,
+        [
+            tree_hash_atom(this_mod_hash),
+            tree_hash_atom(hidden_puzzle_hash),
+            tree_hash_atom(new_inner_puzzle_hash),
+        ],
+    )
+}
+
+fn wrap_create_coins(
+    this_mod_hash: Bytes32,
+    hidden_puzzle_hash: Bytes32,
+    conditions: List<Condition>,
+) -> List<Condition> {
+    if conditions is nil {
+        return nil;
+    }
+    inline let (cond, rest) = conditions;
+    if cond is CreateCoin {
+        let wrapped = CreateCoin {
+            ...cond,
+            puzzle_hash: wrap_puzhash(this_mod_hash, hidden_puzzle_hash, cond.puzzle_hash),
+        };
+        return [wrapped, ...wrap_create_coins(this_mod_hash, hidden_puzzle_hash, rest)];
+    }
+    [cond, ...wrap_create_coins(this_mod_hash, hidden_puzzle_hash, rest)]
+}
+
+export fn main(
+    this_mod_hash: Bytes32,
+    hidden_puzzle_hash: Bytes32,
+    inner_puzzle_hash: Bytes32,
+    hidden: Bool,
+    puzzle_reveal: fn(...sol: Any) -> List<Condition>,
+    puzzle_solution: Any,
+) -> List<Condition> {
+    if hidden {
+        assert tree_hash(puzzle_reveal) == hidden_puzzle_hash;
+        return puzzle_reveal(...puzzle_solution);
+    }
+    assert tree_hash(puzzle_reveal) == inner_puzzle_hash;
+    wrap_create_coins(this_mod_hash, hidden_puzzle_hash, puzzle_reveal(...puzzle_solution))
+}

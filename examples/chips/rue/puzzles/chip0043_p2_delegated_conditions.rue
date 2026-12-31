@@ -1,0 +1,4 @@
+// CHIP-0043: BLS AGG_SIG_ME Delegated Conditions Member Puzzle (Rue 0.13.1)
+export fn main(public_key: PublicKey, conditions: List<Condition>) -> List<Condition> {
+    [AggSigMe { public_key, message: tree_hash(conditions) }, ...conditions]
+}

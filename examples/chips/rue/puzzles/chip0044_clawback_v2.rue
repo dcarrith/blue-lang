@@ -1,0 +1,35 @@
+// CHIP-0044: Finite-Window Clawback Standard v2 (Rue 0.13.1)
+export fn main(
+    sender_ph: Bytes32,
+    receiver_ph: Bytes32,
+    expiration_seconds: Int,
+    mode: Int,
+    my_amount: Int,
+    inner_puzzle: fn(...sol: Any) -> List<Condition>,
+    inner_solution: Any,
+) -> List<Condition> {
+    if mode == 0 {
+        assert tree_hash(inner_puzzle) == sender_ph;
+        return [
+            AssertBeforeSecondsAbsolute { seconds: expiration_seconds },
+            ...inner_puzzle(...inner_solution),
+        ];
+    }
+    if mode == 1 {
+        assert tree_hash(inner_puzzle) == receiver_ph;
+        return [
+            AssertSecondsAbsolute { seconds: expiration_seconds },
+            ...inner_puzzle(...inner_solution),
+        ];
+    }
+    assert mode == 2;
+    [
+        AssertMyAmount { amount: my_amount },
+        AssertSecondsAbsolute { seconds: expiration_seconds },
+        CreateCoin {
+            puzzle_hash: receiver_ph,
+            amount: my_amount,
+            memos: Memos { value: [receiver_ph] },
+        },
+    ]
+}

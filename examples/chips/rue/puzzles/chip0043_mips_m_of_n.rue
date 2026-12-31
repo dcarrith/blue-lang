@@ -1,0 +1,53 @@
+// CHIP-0043: Meta Inner Puzzle Spec (MIPS) M-of-N Sparse Merkle Multisig Vault (Rue 0.13.1)
+struct ProofResult {
+    proven_root: Bytes32,
+    conditions: List<Condition>,
+    validations: Int,
+}
+
+struct RevealedLeaf {
+    marker: nil,
+    member_puzzle: fn(dph: Bytes32, ...sol: Any) -> List<Condition>,
+    ...member_solution: Any,
+}
+
+fn merge_list(list_a: List<Condition>, list_b: List<Condition>) -> List<Condition> {
+    if list_a is nil {
+        return list_b;
+    }
+    [list_a.first, ...merge_list(list_a.rest, list_b)]
+}
+
+fn hash_and_run(node: Any, dph: Bytes32) -> ProofResult {
+    if node is Bytes32 {
+        return ProofResult { proven_root: node, conditions: nil, validations: 0 };
+    }
+    let pair = unchecked_cast::<(Any, Any)>(node);
+    if pair.first is nil {
+        let leaf = unchecked_cast::<RevealedLeaf>(node);
+        return ProofResult {
+            proven_root: tree_hash_atom(tree_hash(leaf.member_puzzle)),
+            conditions: leaf.member_puzzle(dph, ...leaf.member_solution),
+            validations: 1,
+        };
+    }
+    let left_res = hash_and_run(pair.first, dph);
+    let right_res = hash_and_run(pair.rest, dph);
+    ProofResult {
+        proven_root: tree_hash_pair(left_res.proven_root, right_res.proven_root),
+        conditions: merge_list(left_res.conditions, right_res.conditions),
+        validations: left_res.validations + right_res.validations,
+    }
+}
+
+export fn main(
+    m_required: Int,
+    merkle_root: Bytes32,
+    delegated_puzzle_hash: Bytes32,
+    member_proof: Any,
+) -> List<Condition> {
+    assert !(member_proof is Bytes);
+    let res = hash_and_run(member_proof, delegated_puzzle_hash);
+    assert (res.validations == m_required) & (res.proven_root == merkle_root);
+    res.conditions
+}

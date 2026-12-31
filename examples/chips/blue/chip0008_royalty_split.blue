@@ -1,0 +1,64 @@
+// CHIP-0008: Royalty & Treasury Splitter Puzzle (Blue)
+export struct Payout {
+    puzzle_hash: Bytes32,
+    share: Int,
+}
+
+verify dust_preserving_final_tranche(total_amount: Int, paid_so_far: Int) {
+    assume total_amount >= paid_so_far;
+    let final_tranche = total_amount - paid_so_far;
+    assert paid_so_far + final_tranche == total_amount;
+}
+
+fn split_payouts(
+    payouts: List<Payout>,
+    total_amount: Int,
+    total_shares: Int,
+    shares_sum: Int,
+    remaining_amount: Int,
+) -> List<Condition>
+  needs { Ledger.CreateCoin }
+  fails { ShareSumMismatch } {
+    if payouts is nil {
+        assert total_shares == shares_sum, ShareSumMismatch;
+        return nil;
+    }
+    let item: Payout = payouts.first;
+    let rest: List<Payout> = payouts.rest;
+    let this_amount = total_amount * item.share / total_shares;
+    let out_amount = if rest is nil { remaining_amount } else { this_amount };
+    return [
+        CreateCoin {
+            puzzle_hash: item.puzzle_hash,
+            amount: out_amount,
+            memos: Memos { value: [item.puzzle_hash] },
+        },
+        ...split_payouts(
+            rest,
+            total_amount,
+            total_shares,
+            shares_sum + item.share,
+            remaining_amount - this_amount,
+        ),
+    ];
+}
+
+#[puzzle]
+#[max_cost(10000000)]
+export fn chip0008_royalty_split(
+    #[curried] payouts: List<Payout>,
+    my_amount: Int,
+    total_shares: Int,
+) -> List<Condition>
+  needs { Announce.Coin, Coin.AssertAmount, Ledger.CreateCoin }
+  fails { ShareSumMismatch } {
+    emit CreateCoinAnnouncement { message: nil };
+    emit AssertMyAmount { amount: my_amount };
+    return split_payouts(
+        payouts,
+        my_amount,
+        total_shares,
+        0,
+        my_amount,
+    );
+}

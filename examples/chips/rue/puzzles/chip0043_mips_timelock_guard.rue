@@ -1,0 +1,34 @@
+// CHIP-0043: MIPS Relative Timelock & Opcode Firewall Wrapper (Rue 0.13.1)
+struct RawCond {
+    opcode: Int,
+    ...args: Any,
+}
+
+fn scan_guards(
+    req_tl: Int,
+    forbidden: Int,
+    conds: List<Condition>,
+    saw_timelock: Bool,
+) -> Bool {
+    if conds is nil {
+        assert saw_timelock;
+        return true;
+    }
+    let raw = unchecked_cast::<RawCond>(conds.first);
+    assert raw.opcode != forbidden;
+    let matched_tl = inline if saw_timelock {
+        true
+    } else {
+        conds.first is AssertSecondsRelative && conds.first.seconds == req_tl
+    };
+    scan_guards(req_tl, forbidden, conds.rest, matched_tl)
+}
+
+export fn main(
+    required_timelock: Int,
+    forbidden_opcode: Int,
+    conditions: List<Condition>,
+) -> List<Condition> {
+    assert scan_guards(required_timelock, forbidden_opcode, conditions, false);
+    conditions
+}

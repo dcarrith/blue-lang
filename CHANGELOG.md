@@ -5,6 +5,21 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-31
+
+### Added
+- **108-Contract (`36` Puzzles × `3` Languages) Chia Ecosystem CHIPs 3-Way & Live `testnet11` Benchmark Corpus (`examples/chips/`):**
+  - Expanded `examples/chips/` from `18` to **`36` puzzles across `15` CHIP standards**: `CHIP-0005` (Singleton v1.1), `CHIP-0008` (Royalty Splitter), `CHIP-0014` (Partial Offers), `CHIP-0021` (NFT1 Fusion), `CHIP-0037` (CAT2 Ring, EIP-712 Ethereum `keccak256` + `secp256k1` Wallet, Multi-Coin 1-Sig Controller), `CHIP-0038` (Revocable CATs / `rCAT`), `CHIP-0041` (Streaming Payments), `CHIP-0043` (MIPS `1-of-N`, `M-of-N`, WebAuthn Hardware Passkey `secp256r1` Member, Timelock Guard, `p2_delegated_conditions`), `CHIP-0044` (Clawback v2), `CHIP-0045` (Option Contracts), `CHIP-0050` (Action Layer & Slots), `CHIP-0051` (Reward Distributor), `CHIP-0054` (XCHandles), `CHIP-0065` (NFT English Auctions), and `CHIP-0066` (DOG Token Transfer-Fee Layer).
+  - Executed and confirmed all **`36 / 36` Blue CHIP puzzles live on Chia `testnet11`** across blocks **`5,168,498`** (`Bundle 1`, `83` CoinSpends) and **`5,168,505`** (`Bundle 2`, `4` CoinSpends) via `examples/chips/testnet11_chips_live_benchmark.py` (`TESTNET11_LIVE_BENCHMARK.md`, `testnet11_chips_live_report.json`).
+- **Cryptographic Softfork & ECDSA Intrinsics (`CHIP-0036` / `CHIP-0037` / `CHIP-0043`):**
+  - `secp256k1_verify` (`0x13d61f00`), `secp256r1_verify` (`0x1c3a8f00`), `K1PublicKey` / `R1PublicKey` (`33 B`), `K1Signature` / `R1Signature` (`64 B`), and static-length-folded improper-pair `keccak256_verify` inside `(softfork cost 1 ...)` (`53 B` static / `71 B` dynamic vs. Rue's `93 B`), plus `ReserveFee` (`52`) capability & condition lowering.
+- **Automated Upstream Rue-to-Blue CHIP Migrator Upgrades (`crates/blue-migrate/tests/upstream_chips_migration.rs`):**
+  - Added binary `0b...` literals, nested generic `>>`/`>>>` splitting, struct spread update `Struct { ...base, field: val }`, struct parameter destructuring `...{ f1, f2 }: Ty`, `inline let`, 2-hop mutual-recursion helper inlining, recursive `unchecked_cast` elimination, and `import` preservation across `blue-syntax`, `blue-hir`, `blue-fmt`, and `blue-migrate`.
+
+### Changed
+- Added linear `(c (i C A B) rest)` single-emit branch joining (eliminating `O(2^k)` tail duplication across sequential `if/else` emit blocks), open `let`-frame (`Case 2b`) evaluated-path & constructed-frame dominance propagation, constant-cons `(c (q . A) (q . B))` folding, `MUL` and positive-constant `DIV` cheap-atom totality, and the **Symmetric-Trap Branch Totality Theorem** (`branches_have_identical_cheap_trap_domain`) in `blue-hir` and `blue-egraph`.
+- Achieved a **`36 / 36` (`100%`) clean sweep** across all 15 Chia Ecosystem CHIP standards (**`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%` bytes / `-7.01%` mempool cost** and **Chialisp 26 `27,369 B`, `-24.60%` bytes / `-24.23%` mempool cost**), bringing Blue to **`49 / 49` undefeated** across `chia-dao-v1` (`13/13`) and Chia Ecosystem CHIPs (`36/36`).
+
 ## [0.9.0] - 2026-12-30
 
 ### Added

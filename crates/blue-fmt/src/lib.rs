@@ -580,7 +580,9 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8, indent: usize) -> String {
                 .iter()
                 .map(|(k, v)| {
                     let vs = format_expr(v, indent + 4);
-                    if vs == *k {
+                    if k == "__spread_base" {
+                        format!("...{vs}")
+                    } else if vs == *k {
                         k.clone()
                     } else {
                         format!("{k}: {vs}")

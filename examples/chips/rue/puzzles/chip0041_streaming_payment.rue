@@ -1,0 +1,60 @@
+// CHIP-0041: Linear Time-Vesting Streaming Payment Puzzle (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    recipient: Bytes32,
+    clawback_ph: Bytes32,
+    end_time: Int,
+    self_hash: Bytes32,
+    last_payment_time: Int,
+    my_amount: Int,
+    payment_time: Int,
+    to_pay: Int,
+    clawback: Bool,
+) -> List<Condition> {
+    assert to_pay
+        == (my_amount * (payment_time - last_payment_time)) / (end_time - last_payment_time);
+    let time_cond: Condition = inline if clawback {
+        AssertBeforeSecondsAbsolute { seconds: payment_time }
+    } else {
+        AssertSecondsAbsolute { seconds: payment_time }
+    };
+    let pay_cond: Condition = inline if to_pay == 0 {
+        Remark { rest: nil }
+    } else {
+        CreateCoin {
+            puzzle_hash: recipient,
+            amount: to_pay,
+            memos: Memos { value: [recipient] },
+        }
+    };
+    let rem_cond: Condition = inline if my_amount == to_pay {
+        Remark { rest: nil }
+    } else {
+        let next_ph = inline if clawback {
+            clawback_ph
+        } else {
+            curry_tree_hash(
+                self_hash,
+                [tree_hash_atom(self_hash), tree_hash_atom(payment_time as Bytes)],
+            )
+        };
+        CreateCoin {
+            puzzle_hash: next_ph,
+            amount: my_amount - to_pay,
+            memos: Memos { value: [sha256("s" + recipient)] },
+        }
+    };
+    let sender_ph = inline if clawback { clawback_ph } else { recipient };
+    [
+        AssertMyAmount { amount: my_amount },
+        time_cond,
+        pay_cond,
+        rem_cond,
+        ReceiveMessage {
+            mode: MSG_PUZZLE_TO_COIN,
+            message: payment_time as Bytes,
+            sender: [sender_ph],
+        },
+    ]
+}

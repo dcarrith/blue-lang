@@ -1,0 +1,77 @@
+(mod (
+    SINGLETON_STRUCT
+    INNER_PUZZLE
+    lineage_proof
+    my_amount
+    inner_solution
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun singleton_ph (singleton_struct inner_ph)
+    (curry_hashes_inline (f singleton_struct)
+      (list (sha256tree singleton_struct) inner_ph)
+    )
+  )
+
+  (defun morph_conditions (singleton_struct conditions has_odd)
+    (if conditions
+        (if (if (= (f (f conditions)) CREATE_COIN) (= (r (divmod (f (r (r (f conditions)))) 2)) 1) ())
+            (if has_odd
+                (x)
+                (if (= (f (r (r (f conditions)))) -113)
+                    (morph_conditions singleton_struct (r conditions) 1)
+                    (c
+                      (c CREATE_COIN (c (singleton_ph singleton_struct (f (r (f conditions)))) (r (r (f conditions)))))
+                      (morph_conditions singleton_struct (r conditions) 1)
+                    )
+                )
+            )
+            (c (f conditions) (morph_conditions singleton_struct (r conditions) has_odd))
+        )
+        (if has_odd () (x))
+    )
+  )
+
+  (defun check_and_run (singleton_struct inner_puz proof my_amt inner_sol is_lin parent_id)
+    (if (all (= (r (divmod my_amt 2)) 1) (any is_lin (= parent_id (f (r singleton_struct)))))
+        (c
+          (list ASSERT_MY_AMOUNT my_amt)
+          (c
+            (list ASSERT_MY_PARENT_ID parent_id)
+            (morph_conditions singleton_struct (a inner_puz inner_sol) ())
+          )
+        )
+        (x)
+    )
+  )
+
+  (if (r (r lineage_proof))
+      (check_and_run
+        SINGLETON_STRUCT
+        INNER_PUZZLE
+        lineage_proof
+        my_amount
+        inner_solution
+        1
+        (coinid
+          (f lineage_proof)
+          (singleton_ph SINGLETON_STRUCT (f (r lineage_proof)))
+          (f (r (r lineage_proof)))
+        )
+      )
+      (check_and_run
+        SINGLETON_STRUCT
+        INNER_PUZZLE
+        lineage_proof
+        my_amount
+        inner_solution
+        ()
+        (coinid
+          (f lineage_proof)
+          (r (r SINGLETON_STRUCT))
+          (f (r lineage_proof))
+        )
+      )
+  )
+)

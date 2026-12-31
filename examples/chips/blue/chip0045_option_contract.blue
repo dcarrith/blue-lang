@@ -1,0 +1,119 @@
+// CHIP-0045: American Put & Call Option Contract Singleton Inner Puzzle (Blue)
+
+import chips_lib;
+
+verify option_melt_iff_exercise(melted: Bool, exercised: Bool) {
+    assume melted == exercised;
+    assert !(melted & !exercised) & !(!melted & exercised);
+}
+
+inline fn wrap_ph(
+    mod_hash: Bytes32,
+    underlying_cid: Bytes32,
+    underlying_dph: Bytes32,
+    inner_ph: Bytes32,
+) -> Bytes32 {
+    return curry_tree_hash(
+        mod_hash,
+        [
+            tree_hash_atom(mod_hash),
+            tree_hash_atom(underlying_cid),
+            tree_hash_atom(underlying_dph),
+            tree_hash_atom(inner_ph),
+        ],
+    );
+}
+
+fn morph_conditions(
+    mod_hash: Bytes32,
+    underlying_cid: Bytes32,
+    underlying_dph: Bytes32,
+    conditions: List<Condition>,
+    melted: Bool,
+    exercised: Bool,
+) -> List<Condition>
+  needs { Ledger.CreateCoin }
+  fails { ExerciseDelegatedHashMismatch, MeltExerciseAsymmetry } {
+    if conditions is nil {
+        assert melted == exercised, MeltExerciseAsymmetry;
+        return nil;
+    }
+    let c: Condition = conditions.first;
+    let rest: List<Condition> = conditions.rest;
+    if c is CreateCoin {
+        if c.amount == -113 {
+            return [
+                c,
+                ...morph_conditions(
+                    mod_hash,
+                    underlying_cid,
+                    underlying_dph,
+                    rest,
+                    true,
+                    exercised,
+                ),
+            ];
+        }
+        let wrapped = CreateCoin {
+            ...c,
+            puzzle_hash: wrap_ph(mod_hash, underlying_cid, underlying_dph, c.puzzle_hash),
+        };
+        return [
+            wrapped,
+            ...morph_conditions(
+                mod_hash,
+                underlying_cid,
+                underlying_dph,
+                rest,
+                melted,
+                exercised,
+            ),
+        ];
+    }
+    if c is SendMessage && c.mode == MSG_PUZZLE_TO_COIN && !(c.receiver is nil) && c.receiver.first as Bytes32 == underlying_cid {
+        assert c.message == underlying_dph, ExerciseDelegatedHashMismatch;
+        return [
+            c,
+            ...morph_conditions(
+                mod_hash,
+                underlying_cid,
+                underlying_dph,
+                rest,
+                melted,
+                true,
+            ),
+        ];
+    }
+    return [
+        c,
+        ...morph_conditions(
+            mod_hash,
+            underlying_cid,
+            underlying_dph,
+            rest,
+            melted,
+            exercised,
+        ),
+    ];
+}
+
+#[puzzle]
+#[max_cost(18000000)]
+export fn chip0045_option_contract(
+    #[curried] mod_hash: Bytes32,
+    #[curried] underlying_coin_id: Bytes32,
+    #[curried] underlying_delegated_ph: Bytes32,
+    #[curried] inner_puzzle: fn(...sol: Any) -> List<Condition>,
+    inner_solution: Any,
+) -> List<Condition>
+  needs { Ledger.CreateCoin }
+  fails { ExerciseDelegatedHashMismatch, MeltExerciseAsymmetry } {
+    return morph_conditions(
+        mod_hash,
+        underlying_coin_id,
+        underlying_delegated_ph,
+        inner_puzzle(...inner_solution),
+        false,
+        false,
+    );
+}

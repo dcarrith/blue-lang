@@ -57,6 +57,25 @@ impl Parser {
         }
     }
 
+    fn expect_closing_gt(&mut self) -> Result<Span, String> {
+        let span = self.span();
+        match self.peek() {
+            TokenKind::Gt => {
+                self.advance();
+                Ok(span)
+            }
+            TokenKind::GtGt => {
+                self.tokens[self.pos].kind = TokenKind::Gt;
+                Ok(span)
+            }
+            TokenKind::GtGtGt => {
+                self.tokens[self.pos].kind = TokenKind::GtGt;
+                Ok(span)
+            }
+            _ => self.expect(&TokenKind::Gt),
+        }
+    }
+
     fn expect_ident(&mut self) -> Result<String, String> {
         let tok = self.advance();
         match tok.kind {
@@ -269,6 +288,9 @@ impl Parser {
                 if self.eat(&TokenKind::LParen) {
                     self.expect(&TokenKind::RParen)?;
                 }
+                if self.eat(&TokenKind::Arrow) {
+                    let _ = self.parse_type()?;
+                }
                 let body = self.parse_block()?;
                 Ok(Item::Test(TestDecl {
                     name,
@@ -281,7 +303,7 @@ impl Parser {
             TokenKind::Fn => {
                 self.advance();
                 let name = self.expect_ident()?;
-                let params = self.parse_params()?;
+                let (params, mut body_prefix) = self.parse_params_with_destructuring()?;
                 let ret_ty = if self.eat(&TokenKind::Arrow) {
                     Some(self.parse_type()?)
                 } else {
@@ -297,9 +319,11 @@ impl Parser {
                     fails = self.parse_capability_set()?;
                 }
 
-                // Treat `export fn main` as `#[puzzle]` automatically if not already marked
-                let effective_puzzle = is_puzzle || (exported && name == "main");
-                let body = self.parse_block()?;
+                // Treat `fn main` or `export fn main` as `#[puzzle]` automatically if not already marked
+                let effective_puzzle = is_puzzle || name == "main";
+                let parsed_body = self.parse_block()?;
+                body_prefix.extend(parsed_body);
+                let body = body_prefix;
                 Ok(Item::Fn(FnDecl {
                     exported,
                     is_inline,
@@ -341,9 +365,16 @@ impl Parser {
     }
 
     fn parse_params(&mut self) -> Result<Vec<Param>, String> {
+        Ok(self.parse_params_with_destructuring()?.0)
+    }
+
+    fn parse_params_with_destructuring(&mut self) -> Result<(Vec<Param>, Vec<Stmt>), String> {
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
+        let mut prefix_stmts = Vec::new();
+        let mut destruct_idx = 0usize;
         while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+            let span = self.span();
             let mut is_curried = false;
             if self.eat(&TokenKind::HashBracket) {
                 let attr = self.expect_ident()?;
@@ -353,21 +384,53 @@ impl Parser {
                 self.expect(&TokenKind::RBracket)?;
             }
             let is_rest_spread = self.eat(&TokenKind::DotDotDot);
-            let name = self.expect_ident()?;
-            self.expect(&TokenKind::Colon)?;
-            let ty = self.parse_type()?;
-            params.push(Param {
-                is_curried,
-                is_rest_spread,
-                name,
-                ty,
-            });
+            if self.eat(&TokenKind::LBrace) {
+                let mut fields = Vec::new();
+                while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+                    fields.push(self.expect_ident()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace)?;
+                self.expect(&TokenKind::Colon)?;
+                let ty = self.parse_type()?;
+                let synth_name = format!("__param_{destruct_idx}");
+                destruct_idx += 1;
+                for f in fields {
+                    prefix_stmts.push(Stmt::Let {
+                        name: f.clone(),
+                        ty: None,
+                        value: Expr::Field {
+                            base: Box::new(Expr::Ident(synth_name.clone())),
+                            field: f,
+                        },
+                        span,
+                    });
+                }
+                params.push(Param {
+                    is_curried,
+                    is_rest_spread,
+                    name: synth_name,
+                    ty,
+                });
+            } else {
+                let name = self.expect_ident()?;
+                self.expect(&TokenKind::Colon)?;
+                let ty = self.parse_type()?;
+                params.push(Param {
+                    is_curried,
+                    is_rest_spread,
+                    name,
+                    ty,
+                });
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(params)
+        Ok((params, prefix_stmts))
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, String> {
@@ -419,7 +482,7 @@ impl Parser {
             let name = self.expect_ident()?;
             if name == "List" && self.eat(&TokenKind::Lt) {
                 let inner = self.parse_type()?;
-                self.expect(&TokenKind::Gt)?;
+                self.expect_closing_gt()?;
                 TypeExpr::List(Box::new(inner))
             } else {
                 TypeExpr::Named(name)
@@ -471,6 +534,9 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
         let mut stmts = Vec::new();
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            if self.peek() == &TokenKind::Inline && self.peek_n(1) == &TokenKind::Let {
+                self.advance();
+            }
             // Desugar tuple destructuring `let (a, b): (T1, T2) = expr;` directly into clean projections!
             if self.peek() == &TokenKind::Let && self.peek_n(1) == &TokenKind::LParen {
                 let span = self.span();
@@ -587,13 +653,16 @@ impl Parser {
                 self.advance();
                 let cond = self.parse_expr(0)?;
                 let fail_tag = if self.eat(&TokenKind::Comma) {
-                    match self.advance().kind {
-                        TokenKind::Ident(tag) | TokenKind::StrLit(tag) => Some(tag),
-                        other => {
-                            return Err(format!(
-                                "expected failure tag or message after assert comma, got {other:?}"
-                            ));
+                    if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::StrLit(_))
+                        && self.peek_n(1) == &TokenKind::Semi
+                    {
+                        match self.advance().kind {
+                            TokenKind::Ident(tag) | TokenKind::StrLit(tag) => Some(tag),
+                            _ => None,
                         }
+                    } else {
+                        let msg_expr = self.parse_expr(0)?;
+                        Some(extract_fail_msg_from_expr(&msg_expr))
                     }
                 } else {
                     None
@@ -833,6 +902,7 @@ impl Parser {
                     expr: Box::new(inner),
                 })
             }
+            TokenKind::LBrace => self.parse_block_expr(),
             TokenKind::LParen => {
                 let first = self.parse_expr(0)?;
                 if self.eat(&TokenKind::Comma) {
@@ -940,15 +1010,27 @@ impl Parser {
                     })
                 }
             }
+            TokenKind::Fn => {
+                let _ = self.parse_params_with_destructuring()?;
+                if self.eat(&TokenKind::Arrow) {
+                    let _ = self.parse_type()?;
+                }
+                if self.eat(&TokenKind::FatArrow) {
+                    self.parse_expr(0)
+                } else {
+                    self.parse_block_expr()
+                }
+            }
             TokenKind::Ident(mut name) => {
                 // Turbofish or module qualification `A::B` or `unchecked_cast::<T>(x)`
                 while self.eat(&TokenKind::ColonColon) {
                     if self.eat(&TokenKind::Lt) {
                         let ty = self.parse_type()?;
-                        self.expect(&TokenKind::Gt)?;
+                        self.expect_closing_gt()?;
                         if name == "unchecked_cast" {
                             self.expect(&TokenKind::LParen)?;
                             let inner = self.parse_expr(0)?;
+                            let _ = self.eat(&TokenKind::Comma);
                             self.expect(&TokenKind::RParen)?;
                             return Ok(Expr::Cast {
                                 expr: Box::new(inner),
@@ -959,6 +1041,16 @@ impl Parser {
                         name.push_str("::");
                         name.push_str(&self.expect_ident()?);
                     }
+                }
+
+                if name == "unchecked_cast" && self.eat(&TokenKind::LParen) {
+                    let inner = self.parse_expr(0)?;
+                    let _ = self.eat(&TokenKind::Comma);
+                    self.expect(&TokenKind::RParen)?;
+                    return Ok(Expr::Cast {
+                        expr: Box::new(inner),
+                        ty: TypeExpr::Named("Any".into()),
+                    });
                 }
 
                 // Function or closure call `foo(a, b)` or `delegated_puzzle(...sol)`
@@ -980,7 +1072,7 @@ impl Parser {
                     return Ok(Expr::Call { callee: name, args });
                 }
 
-                // Struct literal `StructName { field: expr, shorthand }` (only for UpperCamelCase names when allowed)
+                // Struct literal `StructName { ...base, field: expr, shorthand }` (only for UpperCamelCase names when allowed)
                 let starts_upper = name
                     .chars()
                     .next()
@@ -988,23 +1080,29 @@ impl Parser {
                     .unwrap_or(false);
                 if allow_struct_lit && starts_upper && self.peek() == &TokenKind::LBrace {
                     // Distinguish `if Cond { ... }` vs `Struct { f: v, ... }` by peeking inside `{`
-                    let looks_like_struct = matches!(self.peek_n(1), TokenKind::RBrace)
-                        || (matches!(self.peek_n(1), TokenKind::Ident(_))
-                            && matches!(
-                                self.peek_n(2),
-                                TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace
-                            ));
+                    let looks_like_struct =
+                        matches!(self.peek_n(1), TokenKind::RBrace | TokenKind::DotDotDot)
+                            || (matches!(self.peek_n(1), TokenKind::Ident(_))
+                                && matches!(
+                                    self.peek_n(2),
+                                    TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace
+                                ));
                     if looks_like_struct {
                         self.advance(); // eat `{`
                         let mut fields = Vec::new();
                         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
-                            let fname = self.expect_ident()?;
-                            let fval = if self.eat(&TokenKind::Colon) {
-                                self.parse_expr(0)?
+                            if self.eat(&TokenKind::DotDotDot) {
+                                let base_expr = self.parse_expr(0)?;
+                                fields.push(("__spread_base".to_string(), base_expr));
                             } else {
-                                Expr::Ident(fname.clone())
-                            };
-                            fields.push((fname, fval));
+                                let fname = self.expect_ident()?;
+                                let fval = if self.eat(&TokenKind::Colon) {
+                                    self.parse_expr(0)?
+                                } else {
+                                    Expr::Ident(fname.clone())
+                                };
+                                fields.push((fname, fval));
+                            }
                             if !self.eat(&TokenKind::Comma) {
                                 break;
                             }
@@ -1021,5 +1119,22 @@ impl Parser {
                 tok.span.line, tok.span.col
             )),
         }
+    }
+}
+
+fn extract_fail_msg_from_expr(expr: &Expr) -> String {
+    match expr {
+        Expr::Str(s) | Expr::Ident(s) => s.clone(),
+        Expr::ListLit(items) => {
+            for item in items {
+                let (ListItem::Elem(e) | ListItem::Spread(e)) = item;
+                let s = extract_fail_msg_from_expr(e);
+                if s != "AssertionFailed" {
+                    return s;
+                }
+            }
+            "AssertionFailed".into()
+        }
+        _ => "AssertionFailed".into(),
     }
 }

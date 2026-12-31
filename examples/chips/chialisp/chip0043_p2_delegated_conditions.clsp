@@ -1,0 +1,12 @@
+(mod (
+    PUBLIC_KEY
+    conditions
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (c
+    (list AGG_SIG_ME PUBLIC_KEY (sha256tree conditions))
+    conditions
+  )
+)

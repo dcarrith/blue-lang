@@ -1,0 +1,17 @@
+// CHIP-0037: EIP-712 Ethereum Typed-Data Secp256k1 Wallet (Rue 0.13.1)
+export fn main(
+    prefix_and_domain_separator: Bytes,
+    type_hash: Bytes32,
+    pubkey: K1PublicKey,
+    my_id: Bytes32,
+    message_hash: Bytes32,
+    signed_hash: Bytes32,
+    signature: K1Signature,
+    delegated_puzzle: fn(...sol: Any) -> List<Condition>,
+    delegated_solution: Any,
+) -> List<Condition> {
+    keccak256_verify(type_hash + my_id + tree_hash(delegated_puzzle), message_hash);
+    keccak256_verify(prefix_and_domain_separator + message_hash, signed_hash);
+    secp256k1_verify(pubkey, signed_hash, signature);
+    [AssertMyCoinId { coin_id: my_id }, ...delegated_puzzle(...delegated_solution)]
+}

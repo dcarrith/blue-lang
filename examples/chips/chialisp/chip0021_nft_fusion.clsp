@@ -1,0 +1,42 @@
+(mod (
+    SELF_MOD_HASH
+    OFFER_SETTLEMENT_PH
+    SIDE_A_ROOT
+    SIDE_B_ROOT
+    CURRENT_DIRECTION
+    my_coin_id
+    offer_nonce
+    recipient_ph
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (assign
+    is_fuse (= CURRENT_DIRECTION 0)
+    required_root (if is_fuse SIDE_B_ROOT SIDE_A_ROOT)
+    released_root (if is_fuse SIDE_A_ROOT SIDE_B_ROOT)
+    next_dir (if is_fuse 1 0)
+    notarized_hash (sha256tree
+      (list
+        offer_nonce
+        (list recipient_ph 1 (list recipient_ph))
+        (list required_root 0)
+      )
+    )
+    next_inner_ph (curry_hashes_inline SELF_MOD_HASH
+      (list
+        (sha256 1 SELF_MOD_HASH)
+        (sha256 1 OFFER_SETTLEMENT_PH)
+        (sha256 1 SIDE_A_ROOT)
+        (sha256 1 SIDE_B_ROOT)
+        (sha256 1 next_dir)
+      )
+    )
+    (list
+      (list ASSERT_MY_COIN_ID my_coin_id)
+      (list ASSERT_PUZZLE_ANNOUNCEMENT (sha256 OFFER_SETTLEMENT_PH notarized_hash))
+      (list CREATE_PUZZLE_ANNOUNCEMENT (sha256 my_coin_id released_root))
+      (list CREATE_COIN next_inner_ph 1 (list recipient_ph))
+    )
+  )
+)

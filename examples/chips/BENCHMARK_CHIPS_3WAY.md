@@ -1,30 +1,58 @@
-# 3-Way Consensus CLVM Benchmark: CHIP-0050, CHIP-0051 & CHIP-0054
+# 3-Way Consensus CLVM Benchmark: 36 Chia Ecosystem Puzzles Across 15 CHIP Standards
 
 - **VM & Consensus Flags:** `chia_rs.run_chia_program` (`MEMPOOL_MODE`, `clvmr 0.22.0`, `12,000` cost/byte)
-- **Compilers:** Chialisp 26 (`chialisp 0.7.0`, `*standard-cl-26*`) vs. Rue `0.13.1` vs. **Blue `0.8.0`** (`Z3 :rlimit 500000` + Two-Sorted E-Graph)
-- **Condition & Output Equivalence:** `18/18` bit-for-bit identical CLVM spend outputs verified across all 3 compilers
+- **Compilers:** Chialisp 26 (`chialisp 0.7.0`, `*standard-cl-26*`) vs. Rue `0.13.1` vs. **Blue** (`Z3 :rlimit 500000` + Two-Sorted E-Graph)
+- **Condition & Output Equivalence:** `36/36` bit-for-bit identical CLVM spend outputs verified across all 3 compilers
 
 ## Suite Summary by CHIP
 
-| CHIP Standard | Puzzles | Chialisp 26 | Rue 0.13.1 | Blue 0.8.0 | Blue vs. Rue | Blue vs. Chialisp 26 | Blue Mempool Delta vs. CL26 |
+| CHIP Standard | Puzzles | Chialisp 26 | Rue 0.13.1 | Blue | Blue vs. Rue | Blue vs. Chialisp 26 | Blue Mempool Delta vs. CL26 |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **CHIP-0050 (Action Layer & Slots)** | 6 | 3,642 B | 2,975 B | **2,717 B** | `-8.67%` | `-25.40%` | `-25.27%` |
+| **CHIP-0005 (Singleton v1.1)** | 1 | 976 B | 791 B | **732 B** | `-7.46%` | `-25.00%` | `-24.94%` |
+| **CHIP-0008 (Royalty Splitter)** | 1 | 325 B | 283 B | **235 B** | `-16.96%` | `-27.69%` | `-27.63%` |
+| **CHIP-0014 (Partial Offers)** | 1 | 526 B | 402 B | **392 B** | `-2.49%` | `-25.48%` | `-25.53%` |
+| **CHIP-0021 (NFT1 Fusion)** | 1 | 727 B | 569 B | **529 B** | `-7.03%` | `-27.24%` | `-27.00%` |
+| **CHIP-0037 (CAT2 & EIP-712 Wallet)** | 3 | 2,013 B | 1,746 B | **1,643 B** | `-5.90%` | `-18.38%` | `-17.42%` |
+| **CHIP-0038 (Revocable CATs / rCAT)** | 1 | 693 B | 549 B | **523 B** | `-4.74%` | `-24.53%` | `-24.37%` |
+| **CHIP-0041 (Streaming Payments)** | 1 | 663 B | 531 B | **509 B** | `-4.14%` | `-23.23%` | `-23.13%` |
+| **CHIP-0043 (MIPS Multisig & Passkeys)** | 5 | 2,412 B | 2,024 B | **1,769 B** | `-12.60%` | `-26.66%` | `-24.76%` |
+| **CHIP-0044 (Clawback Standard v2)** | 1 | 401 B | 367 B | **331 B** | `-9.81%` | `-17.46%` | `-17.38%` |
+| **CHIP-0045 (Option Contracts)** | 1 | 906 B | 718 B | **604 B** | `-15.88%` | `-33.33%` | `-33.33%` |
+| **CHIP-0050 (Action Layer & Slots)** | 6 | 3,642 B | 2,975 B | **2,699 B** | `-9.28%` | `-25.89%` | `-25.75%` |
 | **CHIP-0051 (Reward Distributor)** | 6 | 5,395 B | 4,348 B | **4,118 B** | `-5.29%` | `-23.67%` | `-23.57%` |
 | **CHIP-0054 (XCHandles)** | 6 | 6,844 B | 5,645 B | **5,336 B** | `-5.47%` | `-22.03%` | `-21.88%` |
-| **Total (All 18 CHIP Puzzles)** | **18** | **15,881 B** | **12,968 B** | **12,171 B** | **`-6.15%`** | **`-23.36%`** | **`-23.23%`** |
+| **CHIP-0065 (NFT English Auctions)** | 1 | 745 B | 488 B | **420 B** | `-13.93%` | `-43.62%` | `-43.55%` |
+| **CHIP-0066 (DOG Token Standard)** | 1 | 1,101 B | 800 B | **797 B** | `-0.38%` | `-27.61%` | `-27.41%` |
+| **Total (All 36 CHIP Puzzles / 15 CHIPs)** | **36** | **27,369 B** | **22,236 B** | **20,637 B** | **`-7.19%`** | **`-24.60%`** | **`-24.23%`** |
 
 ## Per-Puzzle Bytecode & Consensus Mempool Cost Ledger (`Exec + 12,000 * Bytes`)
 
-| Puzzle | CHIP | Chialisp 26 | Rue 0.13.1 | Blue 0.8.0 | Size vs. Rue | Size vs. CL26 | Blue Mempool Cost | Mempool vs. Rue | Mempool vs. CL26 |
+| Puzzle | CHIP | Chialisp 26 | Rue 0.13.1 | Blue | Size vs. Rue | Size vs. CL26 | Blue Mempool Cost | Mempool vs. Rue | Mempool vs. CL26 |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `chip0050_action_layer` | CHIP-0050 | 923 B | 762 B | **698 B** | `-8.40%` | `-24.38%` | `8,417,548` | `-8.38%` | `-24.35%` |
+| `chip0005_singleton_top_layer` | CHIP-0005 | 976 B | 791 B | **732 B** | `-7.46%` | `-25.00%` | `8,821,464` | `-7.44%` | `-24.94%` |
+| `chip0008_royalty_split` | CHIP-0008 | 325 B | 283 B | **235 B** | `-16.96%` | `-27.69%` | `2,839,518` | `-16.92%` | `-27.63%` |
+| `chip0014_partial_offer` | CHIP-0014 | 526 B | 402 B | **392 B** | `-2.49%` | `-25.48%` | `4,724,548` | `-2.65%` | `-25.53%` |
+| `chip0021_nft_fusion` | CHIP-0021 | 727 B | 569 B | **529 B** | `-7.03%` | `-27.24%` | `6,424,007` | `-6.93%` | `-27.00%` |
+| `chip0037_cat_v2` | CHIP-0037 | 1,559 B | 1,276 B | **1,221 B** | `-4.31%` | `-21.68%` | `14,769,022` | `-4.25%` | `-21.66%` |
+| `chip0037_eip712_wallet` | CHIP-0037 | 303 B | 337 B | **295 B** | `-12.46%` | `-2.64%` | `4,866,206` | `-9.43%` | `-1.89%` |
+| `chip0037_multi_coin_controller` | CHIP-0037 | 151 B | 133 B | **127 B** | `-4.51%` | `-15.89%` | `1,540,544` | `-4.47%` | `-15.81%` |
+| `chip0038_revocable_cat` | CHIP-0038 | 693 B | 549 B | **523 B** | `-4.74%` | `-24.53%` | `6,333,702` | `-4.68%` | `-24.37%` |
+| `chip0041_streaming_payment` | CHIP-0041 | 663 B | 531 B | **509 B** | `-4.14%` | `-23.23%` | `6,139,654` | `-4.11%` | `-23.13%` |
+| `chip0043_mips_1_of_n` | CHIP-0043 | 294 B | 259 B | **254 B** | `-1.93%` | `-13.61%` | `3,085,050` | `-1.91%` | `-13.50%` |
+| `chip0043_mips_m_of_n` | CHIP-0043 | 541 B | 497 B | **439 B** | `-11.67%` | `-18.85%` | `5,346,632` | `-11.57%` | `-18.75%` |
+| `chip0043_mips_passkey_member` | CHIP-0043 | 1,155 B | 950 B | **778 B** | `-18.11%` | `-32.64%` | `11,598,710` | `-14.37%` | `-28.26%` |
+| `chip0043_mips_timelock_guard` | CHIP-0043 | 285 B | 199 B | **185 B** | `-7.04%` | `-35.09%` | `2,227,202` | `-7.12%` | `-35.09%` |
+| `chip0043_p2_delegated_conditions` | CHIP-0043 | 137 B | 119 B | **113 B** | `-5.04%` | `-17.52%` | `1,377,988` | `-4.97%` | `-17.37%` |
+| `chip0044_clawback_v2` | CHIP-0044 | 401 B | 367 B | **331 B** | `-9.81%` | `-17.46%` | `3,991,671` | `-9.73%` | `-17.38%` |
+| `chip0045_option_contract` | CHIP-0045 | 906 B | 718 B | **604 B** | `-15.88%` | `-33.33%` | `7,255,571` | `-15.87%` | `-33.33%` |
+| `chip0050_action_layer` | CHIP-0050 | 923 B | 762 B | **688 B** | `-9.71%` | `-25.46%` | `8,298,445` | `-9.67%` | `-25.42%` |
 | `chip0050_default_finalizer` | CHIP-0050 | 439 B | 366 B | **329 B** | `-10.11%` | `-25.06%` | `3,977,657` | `-10.03%` | `-24.89%` |
 | `chip0050_reserve_finalizer` | CHIP-0050 | 885 B | 648 B | **615 B** | `-5.09%` | `-30.51%` | `7,451,026` | `-5.04%` | `-30.33%` |
 | `chip0050_p2_delegated_by_singleton` | CHIP-0050 | 438 B | 365 B | **328 B** | `-10.14%` | `-25.11%` | `3,974,133` | `-10.04%` | `-24.93%` |
-| `chip0050_slot` | CHIP-0050 | 432 B | 375 B | **336 B** | `-10.40%` | `-22.22%` | `4,076,781` | `-10.29%` | `-21.99%` |
+| `chip0050_slot` | CHIP-0050 | 432 B | 375 B | **328 B** | `-12.53%` | `-24.07%` | `3,980,591` | `-12.40%` | `-23.83%` |
 | `chip0050_precommit_layer` | CHIP-0050 | 525 B | 459 B | **411 B** | `-10.46%` | `-21.71%` | `4,959,361` | `-10.40%` | `-21.62%` |
 | `chip0051_rd_sync` | CHIP-0051 | 403 B | 272 B | **267 B** | `-1.84%` | `-33.75%` | `3,220,366` | `-1.81%` | `-33.67%` |
-| `chip0051_rd_new_epoch` | CHIP-0051 | 941 B | 784 B | **729 B** | `-7.02%` | `-22.53%` | `8,819,074` | `-6.95%` | `-22.41%` |
+| `chip0051_rd_new_epoch` | CHIP-0051 | 941 B | 784 B | **729 B** | `-7.02%` | `-22.53%` | `8,818,974` | `-6.95%` | `-22.41%` |
 | `chip0051_rd_commit_incentives` | CHIP-0051 | 883 B | 770 B | **725 B** | `-5.84%` | `-17.89%` | `8,790,259` | `-5.78%` | `-17.76%` |
 | `chip0051_rd_withdraw_incentives` | CHIP-0051 | 1,054 B | 886 B | **858 B** | `-3.16%` | `-18.60%` | `10,391,402` | `-3.12%` | `-18.47%` |
 | `chip0051_rd_initiate_payout` | CHIP-0051 | 940 B | 765 B | **706 B** | `-7.71%` | `-24.89%` | `8,528,371` | `-7.74%` | `-24.85%` |
@@ -35,3 +63,5 @@
 | `chip0054_xchandles_update` | CHIP-0054 | 1,487 B | 1,217 B | **1,191 B** | `-2.14%` | `-19.91%` | `14,401,916` | `-2.12%` | `-19.81%` |
 | `chip0054_xchandles_oracle` | CHIP-0054 | 694 B | 606 B | **558 B** | `-7.92%` | `-19.60%` | `6,773,901` | `-7.83%` | `-19.44%` |
 | `chip0054_xchandles_pricing` | CHIP-0054 | 797 B | 620 B | **571 B** | `-7.90%` | `-28.36%` | `6,891,786` | `-7.87%` | `-28.28%` |
+| `chip0065_nft_english_auction` | CHIP-0065 | 745 B | 488 B | **420 B** | `-13.93%` | `-43.62%` | `5,064,223` | `-13.91%` | `-43.55%` |
+| `chip0066_dog_transfer_fee` | CHIP-0066 | 1,101 B | 800 B | **797 B** | `-0.38%` | `-27.61%` | `9,669,370` | `-0.36%` | `-27.41%` |

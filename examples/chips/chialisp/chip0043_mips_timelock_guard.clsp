@@ -1,0 +1,35 @@
+(mod (
+    REQUIRED_TIMELOCK
+    FORBIDDEN_OPCODE
+    conditions
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defun scan_guards (req_tl forbidden conds saw_timelock)
+    (if conds
+        (assign
+          c (f conds)
+          op (f c)
+          (if (= op forbidden)
+              (x)
+              (scan_guards
+                req_tl
+                forbidden
+                (r conds)
+                (if saw_timelock
+                    1
+                    (if (= op ASSERT_SECONDS_RELATIVE) (= (f (r c)) req_tl) ())
+                )
+              )
+          )
+        )
+        (if saw_timelock 1 (x))
+    )
+  )
+
+  (if (scan_guards REQUIRED_TIMELOCK FORBIDDEN_OPCODE conditions ())
+      conditions
+      (x)
+  )
+)

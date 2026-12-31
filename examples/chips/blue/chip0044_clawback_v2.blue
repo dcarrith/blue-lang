@@ -1,0 +1,42 @@
+// CHIP-0044: Finite-Window Clawback Standard v2 (Blue)
+verify clawback_v2_disjoint_time_windows(now_sec: Int, exp_sec: Int) {
+    assume exp_sec > 0;
+    assert !(now_sec < exp_sec & now_sec >= exp_sec);
+}
+
+#[puzzle]
+#[max_cost(10000000)]
+export fn chip0044_clawback_v2(
+    #[curried] sender_ph: Bytes32,
+    #[curried] receiver_ph: Bytes32,
+    #[curried] expiration_seconds: Int,
+    mode: Int,
+    my_amount: Int,
+    inner_puzzle: fn(...sol: Any) -> List<Condition>,
+    inner_solution: Any,
+) -> List<Condition>
+  needs { Coin.AssertAmount, Ledger.CreateCoin, Time.Assert }
+  fails { AuthorizedPuzzleMismatch, InvalidClawbackMode } {
+    if mode == 2 {
+        emit AssertMyAmount { amount: my_amount };
+        emit AssertSecondsAbsolute { seconds: expiration_seconds };
+        emit CreateCoin {
+            puzzle_hash: receiver_ph,
+            amount: my_amount,
+            memos: Memos { value: [receiver_ph] },
+        };
+        return nil;
+    }
+    let is_sender = mode == 0;
+    if !is_sender {
+        assert mode == 1, InvalidClawbackMode;
+    }
+    let expected_ph = if is_sender { sender_ph } else { receiver_ph };
+    assert tree_hash(inner_puzzle) == expected_ph, AuthorizedPuzzleMismatch;
+    if is_sender {
+        emit AssertBeforeSecondsAbsolute { seconds: expiration_seconds };
+    } else {
+        emit AssertSecondsAbsolute { seconds: expiration_seconds };
+    }
+    return inner_puzzle(...inner_solution);
+}

@@ -1,0 +1,52 @@
+(mod (
+    SECP_PK
+    delegated_puzzle_hash
+    authenticator_data
+    client_data_json
+    challenge_index
+    signature
+    coin_id
+  )
+  (include *standard-cl-26*)
+  (include "chips_common.clib")
+
+  (defconstant B64_CHARSET "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+  (defun-inline ubyte (b)
+    (if (> b -1) b (+ b 256))
+  )
+
+  (defun-inline b64_char (idx)
+    (substr B64_CHARSET idx (+ idx 1))
+  )
+
+  (defun encode_triples (n padded)
+    (if (= n 33)
+        ""
+        (assign
+          b0 (ubyte (substr padded n (+ n 1)))
+          b1 (ubyte (substr padded (+ n 1) (+ n 2)))
+          b2 (ubyte (substr padded (+ n 2) (+ n 3)))
+          (concat
+            (b64_char (/ b0 4))
+            (b64_char (+ (* (r (divmod b0 4)) 16) (/ b1 16)))
+            (b64_char (+ (* (r (divmod b1 16)) 4) (/ b2 64)))
+            (b64_char (r (divmod b2 64)))
+            (encode_triples (+ n 3) padded)
+          )
+        )
+    )
+  )
+
+  (assign
+    b64_msg (substr (encode_triples 0 (concat (sha256 delegated_puzzle_hash coin_id) 0x00)) 0 43)
+    challenge (concat "\"challenge\":\"" b64_msg "\"")
+    (if (= (substr client_data_json challenge_index (+ challenge_index 57)) challenge)
+        (c
+          (list ASSERT_MY_COIN_ID coin_id)
+          (secp256r1_verify SECP_PK (sha256 authenticator_data (sha256 client_data_json)) signature)
+        )
+        (x)
+    )
+  )
+)
