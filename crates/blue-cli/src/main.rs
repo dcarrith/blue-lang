@@ -903,11 +903,10 @@ fn cmd_bench_chips() -> Result<(), String> {
         }
         let ast = load_module_with_imports(&f)?;
         let cm = compile_module(&stem, &ast, OptConfig::default())?;
-        let (chip_tag, cl_b, rue_b) =
-            ref_by_id
-                .get(&stem)
-                .cloned()
-                .unwrap_or_else(|| ("CHIP".to_string(), cm.puzzle_bytes, cm.puzzle_bytes));
+        let (chip_tag, cl_b, rue_b) = ref_by_id
+            .get(&stem)
+            .cloned()
+            .unwrap_or_else(|| ("CHIP".to_string(), cm.puzzle_bytes, cm.puzzle_bytes));
         tot_cl += cl_b;
         tot_rue += rue_b;
         tot_blue += cm.puzzle_bytes;

@@ -393,8 +393,13 @@ pub fn compile_module(
         modes.push((true, true));
     }
 
-    let mut best_bundle: Option<(ClvmExpr, blue_egraph::SuperoptStats, Vec<String>, Vec<VerifyOutcome>, u64)> =
-        None;
+    let mut best_bundle: Option<(
+        ClvmExpr,
+        blue_egraph::SuperoptStats,
+        Vec<String>,
+        Vec<VerifyOutcome>,
+        u64,
+    )> = None;
 
     for (use_q_curry, unroll_th) in modes {
         let mut cand_outcomes = z3_outcomes.clone();
@@ -414,7 +419,11 @@ pub fn compile_module(
         let (_, cand_pairs) = opt_cand.count_nodes();
         let cand_bytes = opt_cand.serialized_len() as u64;
         // Favor inline over Q_CURRY on tiny <= 3-byte ties
-        let tie_penalty = if use_q_curry { 3 * opt_config.byte_weight } else { 0 };
+        let tie_penalty = if use_q_curry {
+            3 * opt_config.byte_weight
+        } else {
+            0
+        };
         let score = cand_bytes * opt_config.byte_weight.max(1)
             + (cand_pairs as u64) * opt_config.exec_weight
             + tie_penalty;
@@ -1116,13 +1125,7 @@ impl<'a> ClvmLowerer<'a> {
                 let mut shifted_env = shift_env_into_rest(&inline_env);
                 let frame_at_2 = if batch.len() == 1 {
                     let (b_name, b_ty, b_val, _) = batch.pop().unwrap();
-                    shifted_env.insert(
-                        b_name,
-                        VarBinding::Path {
-                            path: 2,
-                            ty: b_ty,
-                        },
-                    );
+                    shifted_env.insert(b_name, VarBinding::Path { path: 2, ty: b_ty });
                     b_val
                 } else {
                     let mut weights = BTreeMap::new();
@@ -1136,13 +1139,7 @@ impl<'a> ClvmLowerer<'a> {
                     layout.assign_paths(2, &mut b_paths);
                     for (b_name, b_ty, _, _) in batch {
                         if let Some(&p) = b_paths.get(&b_name) {
-                            shifted_env.insert(
-                                b_name,
-                                VarBinding::Path {
-                                    path: p,
-                                    ty: b_ty,
-                                },
-                            );
+                            shifted_env.insert(b_name, VarBinding::Path { path: p, ty: b_ty });
                         }
                     }
                     layout.build_frame_expr(&frame_bindings)
@@ -1223,8 +1220,7 @@ impl<'a> ClvmLowerer<'a> {
                         let mut next_conjuncts = Vec::new();
                         flatten_log_and_conjuncts(next_c, &mut next_conjuncts);
                         for sub_nc in next_conjuncts {
-                            fused_conds
-                                .push(self.lower_expr(fn_name, sub_nc, &cur_env, rec_self)?);
+                            fused_conds.push(self.lower_expr(fn_name, sub_nc, &cur_env, rec_self)?);
                             let (nt_next, _) = self.narrow_envs_for_cond(sub_nc, &cur_env);
                             cur_env = nt_next;
                         }
@@ -3488,14 +3484,20 @@ impl<'a> ClvmLowerer<'a> {
                 }
                 let mut hashes = Vec::with_capacity(elems.len());
                 for e in elems {
-                    let Some(h) = self.try_unroll_structural_tree_hash(fn_name, e, env, rec_self)?
+                    let Some(h) =
+                        self.try_unroll_structural_tree_hash(fn_name, e, env, rec_self)?
                     else {
                         return Ok(None);
                     };
                     hashes.push(h);
                 }
                 let last = hashes.pop().unwrap();
-                Ok(Some(hashes.into_iter().rev().fold(last, |acc, h| sha_pair(h, acc))))
+                Ok(Some(
+                    hashes
+                        .into_iter()
+                        .rev()
+                        .fold(last, |acc, h| sha_pair(h, acc)),
+                ))
             }
             Expr::ListLit(items) => {
                 let mut acc = h_nil;
@@ -3510,7 +3512,12 @@ impl<'a> ClvmLowerer<'a> {
                             acc = sha_pair(h, acc);
                         }
                         ListItem::Spread(e) => {
-                            if acc == ClvmExpr::call_op(op::SHA256, [ClvmExpr::quote(ClvmExpr::int(1))]) {
+                            if acc
+                                == ClvmExpr::call_op(
+                                    op::SHA256,
+                                    [ClvmExpr::quote(ClvmExpr::int(1))],
+                                )
+                            {
                                 let Some(sh) = self
                                     .try_unroll_structural_tree_hash(fn_name, e, env, rec_self)?
                                 else {
@@ -3620,16 +3627,19 @@ impl<'a> ClvmLowerer<'a> {
                     hashes.push(self.try_unroll_known_type_clvm_hash(&proj, ety, depth + 1)?);
                 }
                 let last = hashes.pop().unwrap();
-                Some(hashes.into_iter().rev().fold(last, |acc, h| sha_pair(h, acc)))
+                Some(
+                    hashes
+                        .into_iter()
+                        .rev()
+                        .fold(last, |acc, h| sha_pair(h, acc)),
+                )
             }
             TypeExpr::Named(sname) => {
                 let sdecl = self.structs.get(sname)?;
                 let mut cur = clvm_val.clone();
                 let mut elem_hashes = Vec::new();
-                let mut tail_hash = ClvmExpr::call_op(
-                    op::SHA256,
-                    [ClvmExpr::quote(ClvmExpr::int(1))],
-                );
+                let mut tail_hash =
+                    ClvmExpr::call_op(op::SHA256, [ClvmExpr::quote(ClvmExpr::int(1))]);
                 for sf in &sdecl.fields {
                     let Some(fty) = &sf.ty else {
                         return None;
@@ -3639,11 +3649,19 @@ impl<'a> ClvmLowerer<'a> {
                     } else if let Some((head, tail)) = as_cons_pair(&cur) {
                         let f = head.clone();
                         cur = tail.clone();
-                        elem_hashes.push(self.try_unroll_known_type_clvm_hash(&f, fty, depth + 1)?);
+                        elem_hashes.push(self.try_unroll_known_type_clvm_hash(
+                            &f,
+                            fty,
+                            depth + 1,
+                        )?);
                     } else {
                         let f = self.project_first(&cur);
                         cur = self.project_rest(&cur);
-                        elem_hashes.push(self.try_unroll_known_type_clvm_hash(&f, fty, depth + 1)?);
+                        elem_hashes.push(self.try_unroll_known_type_clvm_hash(
+                            &f,
+                            fty,
+                            depth + 1,
+                        )?);
                     }
                 }
                 Some(
@@ -3930,9 +3948,9 @@ fn stmts_are_pure_non_narrowing_asserts(stmts: &[Stmt]) -> bool {
 fn expr_contains_is_type(expr: &Expr) -> bool {
     match expr {
         Expr::IsType { .. } => true,
-        Expr::Unary { expr: i, .. }
-        | Expr::Field { base: i, .. }
-        | Expr::Cast { expr: i, .. } => expr_contains_is_type(i),
+        Expr::Unary { expr: i, .. } | Expr::Field { base: i, .. } | Expr::Cast { expr: i, .. } => {
+            expr_contains_is_type(i)
+        }
         Expr::Binary { left, right, .. } => {
             expr_contains_is_type(left) || expr_contains_is_type(right)
         }

@@ -481,9 +481,7 @@ fn is_guaranteed_total_cheap_atom(
                     false
                 }
             }
-            ClvmExpr::Atom(b)
-                if b.len() == 1 && matches!(b[0], op::EQ | op::GT | op::GT_BYTES) =>
-            {
+            ClvmExpr::Atom(b) if b.len() == 1 && matches!(b[0], op::EQ | op::GT | op::GT_BYTES) => {
                 if let Some([x, y]) = extract_fixed_args::<2>(rest) {
                     is_guaranteed_total_cheap_atom(x, dominated_paths, dominated_atoms)
                         && is_guaranteed_total_cheap_atom(y, dominated_paths, dominated_atoms)
@@ -1262,7 +1260,8 @@ fn rewrite_recursive(
                                 collect_evaluated_atoms(&opt_cond, &mut else_atoms);
                                 // Also handle `if x is Pair` / `if (l x)`: when `(l x)` is falsy (`else`), `x` IS an atom!
                                 if let ClvmExpr::Pair(lh, largs) = &opt_cond {
-                                    if matches!(lh.as_ref(), ClvmExpr::Atom(b) if b == &[op::LISTP]) {
+                                    if matches!(lh.as_ref(), ClvmExpr::Atom(b) if b == &[op::LISTP])
+                                    {
                                         if let Some([ClvmExpr::Atom(b)]) =
                                             extract_fixed_args::<1>(largs)
                                         {
@@ -1387,9 +1386,10 @@ fn rewrite_recursive(
                                         ) {
                                             break;
                                         }
-                                        let Some((_, next_e)) =
-                                            try_peel_cons_head_from_branch(&cur_else, Some(&cand_h))
-                                        else {
+                                        let Some((_, next_e)) = try_peel_cons_head_from_branch(
+                                            &cur_else,
+                                            Some(&cand_h),
+                                        ) else {
                                             break;
                                         };
                                         factored_heads.push(cand_h);
@@ -1424,10 +1424,12 @@ fn rewrite_recursive(
                                             ],
                                         )
                                     };
-                                    return factored_heads.into_iter().rev().fold(
-                                        residual_if,
-                                        |acc, h| ClvmExpr::call_op(op::CONS, [h, acc]),
-                                    );
+                                    return factored_heads
+                                        .into_iter()
+                                        .rev()
+                                        .fold(residual_if, |acc, h| {
+                                            ClvmExpr::call_op(op::CONS, [h, acc])
+                                        });
                                 }
                             }
                         }
@@ -1452,8 +1454,7 @@ fn rewrite_recursive(
             let mut items = Vec::new();
             let mut cursor = tail.as_ref();
             while let ClvmExpr::Pair(arg, next) = cursor {
-                let opt_arg =
-                    rewrite_recursive(arg, &cur_dom, &cur_atoms, known_pairs, stats);
+                let opt_arg = rewrite_recursive(arg, &cur_dom, &cur_atoms, known_pairs, stats);
                 collect_evaluated_paths(&opt_arg, &mut cur_dom);
                 collect_evaluated_atoms(&opt_arg, &mut cur_atoms);
                 if requires_atoms {
@@ -1469,8 +1470,7 @@ fn rewrite_recursive(
                 items.push(opt_arg);
                 cursor = next;
             }
-            let opt_tail =
-                rewrite_recursive(cursor, &cur_dom, &cur_atoms, known_pairs, stats);
+            let opt_tail = rewrite_recursive(cursor, &cur_dom, &cur_atoms, known_pairs, stats);
 
             // Flatten associative variadic CLVM operators: `all` (34), `any` (33), `+` (16), `concat` (14)
             // AND fuse `(sha256 (concat A B)) ==> (sha256 A B)` (eliminating intermediate heap concat!)

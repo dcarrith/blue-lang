@@ -248,19 +248,58 @@ const CHIA_CONDITIONS: &[ConditionSpec] = &[
 ];
 
 const CANONICAL_CAPABILITIES: &[(&str, &str)] = &[
-    ("Ledger.CreateCoin", "Permits `emit CreateCoin` (opcode 51, 1.8M cost) and `consume(lineage, ...)`."),
-    ("Ledger.ReserveCreateCoin", "Permits CHIP-0050 `emit ReserveCreateCoin` (opcode -42)."),
-    ("Sig.AggSigMe", "Permits domain-separated `emit AggSigMe` (opcode 50, 1.2M cost)."),
-    ("Sig.AggSigUnsafe", "Permits unprefixed `emit AggSigUnsafe` (opcode 49, audited by BLUE-L002)."),
-    ("Coin.AssertAmount", "Permits `emit AssertMyAmount` (opcode 73)."),
-    ("Coin.AssertMyId", "Permits `emit AssertMyCoinId` (opcode 70)."),
-    ("Coin.AssertPuzzleHash", "Permits `emit AssertMyPuzzleHash` (opcode 72)."),
-    ("Coin.AssertParentId", "Permits `emit AssertMyParentId` (opcode 71)."),
-    ("Time.AssertSecondsRelative", "Permits `emit AssertSecondsRelative` (opcode 80)."),
-    ("Time.AssertHeightRelative", "Permits `emit AssertHeightRelative` (opcode 82)."),
-    ("Cat.RunTail", "Permits CAT2 `-113` `RunTailCondition` mint/melt execution."),
-    ("Msg.SendMessage", "Permits `emit SendMessage` (opcode 66) across coins in a SpendBundle."),
-    ("Msg.ReceiveMessage", "Permits `emit ReceiveMessage` (opcode 67) across coins in a SpendBundle."),
+    (
+        "Ledger.CreateCoin",
+        "Permits `emit CreateCoin` (opcode 51, 1.8M cost) and `consume(lineage, ...)`.",
+    ),
+    (
+        "Ledger.ReserveCreateCoin",
+        "Permits CHIP-0050 `emit ReserveCreateCoin` (opcode -42).",
+    ),
+    (
+        "Sig.AggSigMe",
+        "Permits domain-separated `emit AggSigMe` (opcode 50, 1.2M cost).",
+    ),
+    (
+        "Sig.AggSigUnsafe",
+        "Permits unprefixed `emit AggSigUnsafe` (opcode 49, audited by BLUE-L002).",
+    ),
+    (
+        "Coin.AssertAmount",
+        "Permits `emit AssertMyAmount` (opcode 73).",
+    ),
+    (
+        "Coin.AssertMyId",
+        "Permits `emit AssertMyCoinId` (opcode 70).",
+    ),
+    (
+        "Coin.AssertPuzzleHash",
+        "Permits `emit AssertMyPuzzleHash` (opcode 72).",
+    ),
+    (
+        "Coin.AssertParentId",
+        "Permits `emit AssertMyParentId` (opcode 71).",
+    ),
+    (
+        "Time.AssertSecondsRelative",
+        "Permits `emit AssertSecondsRelative` (opcode 80).",
+    ),
+    (
+        "Time.AssertHeightRelative",
+        "Permits `emit AssertHeightRelative` (opcode 82).",
+    ),
+    (
+        "Cat.RunTail",
+        "Permits CAT2 `-113` `RunTailCondition` mint/melt execution.",
+    ),
+    (
+        "Msg.SendMessage",
+        "Permits `emit SendMessage` (opcode 66) across coins in a SpendBundle.",
+    ),
+    (
+        "Msg.ReceiveMessage",
+        "Permits `emit ReceiveMessage` (opcode 67) across coins in a SpendBundle.",
+    ),
 ];
 
 const BUILTIN_TYPES: &[(&str, &str)] = &[
@@ -612,7 +651,14 @@ impl BlueLanguageServer {
         // 2. `needs { ... }` capability context
         if is_inside_header_brace(src, line0, byte_col, "needs") {
             for (cap, doc) in CANONICAL_CAPABILITIES {
-                items.push(make_completion(cap, 13, "Blood capability effect", cap, 1, doc));
+                items.push(make_completion(
+                    cap,
+                    13,
+                    "Blood capability effect",
+                    cap,
+                    1,
+                    doc,
+                ));
             }
             return items;
         }
@@ -670,12 +716,7 @@ impl BlueLanguageServer {
                     format!("opcode {} -> {}", c.opcode, c.needs_cap)
                 };
                 items.push(make_completion(
-                    c.name,
-                    22,
-                    &detail,
-                    c.snippet,
-                    2,
-                    c.summary,
+                    c.name, 22, &detail, c.snippet, 2, c.summary,
                 ));
             }
             return items;
@@ -684,7 +725,10 @@ impl BlueLanguageServer {
         // 5. Dot field projection context: `expr.`
         if let Some(dot_idx) = prefix.rfind('.') {
             let after_dot = &prefix[dot_idx + 1..];
-            if after_dot.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if after_dot
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
                 items.push(make_completion(
                     "first",
                     5,
@@ -739,7 +783,11 @@ impl BlueLanguageServer {
                 for it in &ast.items {
                     match it {
                         Item::Struct(s) => {
-                            let kind = if s.is_linear { "linear struct" } else { "struct" };
+                            let kind = if s.is_linear {
+                                "linear struct"
+                            } else {
+                                "struct"
+                            };
                             items.push(make_completion(
                                 &s.name,
                                 22,
@@ -788,7 +836,11 @@ impl BlueLanguageServer {
                         // Include parameters when cursor is inside this function's body range
                         if line0 + 1 >= f.span.line {
                             for p in &f.params {
-                                let badge = if p.is_curried { "#[curried] param" } else { "param" };
+                                let badge = if p.is_curried {
+                                    "#[curried] param"
+                                } else {
+                                    "param"
+                                };
                                 items.push(make_completion(
                                     &p.name,
                                     6,
@@ -811,7 +863,11 @@ impl BlueLanguageServer {
                         ));
                     }
                     Item::Struct(s) => {
-                        let kw = if s.is_linear { "linear struct" } else { "struct" };
+                        let kw = if s.is_linear {
+                            "linear struct"
+                        } else {
+                            "struct"
+                        };
                         items.push(make_completion(
                             &s.name,
                             22,
@@ -908,11 +964,8 @@ impl BlueLanguageServer {
         // Check built-in intrinsics first
         for b in BUILTIN_INTRINSICS {
             if b.name == callee {
-                let param_infos: Vec<Value> = b
-                    .params
-                    .iter()
-                    .map(|p| json!({ "label": p }))
-                    .collect();
+                let param_infos: Vec<Value> =
+                    b.params.iter().map(|p| json!({ "label": p })).collect();
                 let clamped = active_param.min(b.params.len().saturating_sub(1));
                 return json!({
                     "signatures": [{
@@ -947,11 +1000,10 @@ impl BlueLanguageServer {
                             .as_ref()
                             .map(|r| format!(" -> {}", r.display_name()))
                             .unwrap_or_default();
-                        let sig_label = format!("fn {}({}){}", f.name, param_labels.join(", "), ret);
-                        let param_infos: Vec<Value> = param_labels
-                            .iter()
-                            .map(|p| json!({ "label": p }))
-                            .collect();
+                        let sig_label =
+                            format!("fn {}({}){}", f.name, param_labels.join(", "), ret);
+                        let param_infos: Vec<Value> =
+                            param_labels.iter().map(|p| json!({ "label": p })).collect();
                         let clamped = active_param.min(param_labels.len().saturating_sub(1));
                         let doc = describe_symbol_markdown(&f.name, &ast).unwrap_or_default();
                         return json!({
@@ -1228,7 +1280,14 @@ impl BlueLanguageServer {
                 TokenKind::Ident(name) => {
                     if matches!(
                         name.as_str(),
-                        "Int" | "Bool" | "Bytes" | "Bytes32" | "PublicKey" | "Any" | "Condition" | "List"
+                        "Int"
+                            | "Bool"
+                            | "Bytes"
+                            | "Bytes32"
+                            | "PublicKey"
+                            | "Any"
+                            | "Condition"
+                            | "List"
                     ) {
                         Some((3, 0))
                     } else if linear_names.contains(name) {
