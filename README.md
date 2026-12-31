@@ -18,9 +18,9 @@ Blue fuses **Blood's** core language innovations—explicit typed effects (`need
 
 ## Verified Benchmark Results (`chia-dao-v1` Golden Corpus, `clvmr 0.22.0`)
 
-Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.10.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles** — and also achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (`CHIP-0005`, `CHIP-0008`, `CHIP-0014`, `CHIP-0021`, `CHIP-0037`, `CHIP-0038`, `CHIP-0041`, `CHIP-0043`, `CHIP-0044`, `CHIP-0045`, `CHIP-0050`, `CHIP-0051`, `CHIP-0054`, `CHIP-0065`, and `CHIP-0066` — **`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%`** and **Chialisp 26 `27,369 B`, `-24.60%`**, all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)) for **`49 / 49` undefeated puzzles**.
+Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.11.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%`** and **Chialisp 26 `27,369 B`, `-24.60%`**, all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks**.
 
-| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.10.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
+| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.11.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | [`dao_mint_eve`](examples/chia_dao_v1/dao_mint_eve.blue) | `273 B` | `192 B` | **`166 B`** | **`-39.19%`** | **`-13.54%`** |
 | [`dao_vault_payout`](examples/chia_dao_v1/dao_vault_payout.blue) | `417 B` | `288 B` | **`232 B`** | **`-44.36%`** | **`-19.44%`** |
@@ -82,9 +82,10 @@ cargo run -p blue-cli -- lint --deny-warnings examples/chia_dao_v1
 cargo run -p blue-cli -- test examples/chia_dao_v1
 cargo run -p blue-cli -- vp examples/chia_dao_v1
 
-# 9. Run 3-way consensus benchmarks (`chia-dao-v1` and 36-puzzle / 15-CHIP suites)
+# 9. Run 3-way consensus benchmarks (`chia-dao-v1`, 36-puzzle / 15-CHIP, and Ecosystem dApps suites)
 cargo run --release -p blue-cli -- bench
 cargo run --release -p blue-cli -- bench --chips
+cargo run --release -p blue-cli -- bench --dapps
 ```
 
 ---
@@ -124,6 +125,7 @@ cargo run --release -p blue-cli -- bench --chips
 
 - [MCP 2.0 (`SEP-2640`) Downloadable Agent Skills (`skills/`)](skills/) — `blue-smart-contracts`, `blue-security-and-z3-verification`, `blue-clvm-cost-superoptimization`, `blue-chip-action-layer-dapps`, and `blue-migration-from-chialisp-and-rue`
 - [Chia Ecosystem CHIPs 3-Way & Live `testnet11` Benchmarks (`36` Puzzles Across `15` CHIPs)](examples/chips/README.md)
+- [Ecosystem dApps & Games 3-Way & Live `testnet11` Benchmarks (`Pot Potato` Covenant)](examples/dapps/README.md)
 - [Compiler Internals & Mathematical Proofs Guide](docs/COMPILER_INTERNALS.md)
 - [Architecture & Design Decision Ledger (`D1`–`D8`)](docs/ARCHITECTURE_DECISIONS.md)
 - [Contributing Guide](CONTRIBUTING.md)

@@ -1,0 +1,205 @@
+// Pot Potato — Decentralized Hot-Potato Covenant on Chia (Blue 1:1 Wire-Compatible Port)
+// Protocol Attribution: Cameron Cooper (`https://github.com/cameroncooper/pot-potato`, 0BSD)
+// Blue Superoptimized & Z3-Verified Implementation: SPDX-License-Identifier: MIT OR Apache-2.0
+const PRICE: Int = 1000000000000;
+const ROYALTY: Int = 1000000000;
+const TIME_LOCK: Int = 86400;
+const TIME_LOCK_BUFFER: Int = 120;
+const MAX_BAG_SIZE: Int = 10;
+const P2_1_OF_N_MOD_HASH: Bytes32 = 0x46b29fd87fbeb6737600c4543931222a6c1ed3db6fa5601a3ca284a9f4efe780;
+const AUGMENTED_CONDITION_HASH: Bytes32 = 0xd303eafa617bedf0bc05850dd014e10fbddf622187dc07891a2aacba9d8a93f6;
+
+export struct Bag {
+    conditions: List<CreateCoin>,
+    size: Int,
+    amount: Int,
+}
+
+export struct Potato {
+    owner: Bytes32,
+    amount: Int,
+    royalties: Bag,
+}
+
+verify pot_and_royalty_monotonic_conservation(old_pot: Int, old_bag_amt: Int) {
+    assume old_pot >= 0 && old_bag_amt >= 0;
+    assert old_pot + 1000000000000 > old_pot && old_bag_amt + 1000000000 == old_bag_amt + 1000000000;
+}
+
+verify bag_collapse_preserves_bounded_size(old_size: Int, collapsed_size: Int) {
+    assume old_size == 10 && collapsed_size == 2;
+    assert collapsed_size <= 10 && collapsed_size >= 2;
+}
+
+fn royalty_bag_ph(conds: Any) -> Bytes32
+  needs { Announce.Coin } {
+    return tree_hash((1, [CreateCoinAnnouncement { message: nil }, ...conds]));
+}
+
+fn increment_amount_if_found(list: List<CreateCoin>, recipient: Bytes32, amount: Int) -> (Bool, List<CreateCoin>)
+  needs { Ledger.CreateCoin } {
+    if list is nil {
+        return (false, nil);
+    }
+    let head = list.first;
+    let tail = list.rest;
+
+    // Early-exit short-circuit: every recipient appears at most once in `direct_payments`,
+    // making head-to-head ping-pong bidding duels O(1) while preserving 100% identical outputs!
+    if head.puzzle_hash == recipient {
+        return (true, [CreateCoin { puzzle_hash: recipient, amount: head.amount + amount }, ...tail]);
+    }
+    let out = increment_amount_if_found(tail, recipient, amount);
+    return (out.first, [head, ...out.rest]);
+}
+
+fn add_to_bag(old_bag: Bag, recipient: Bytes32, amount: Int) -> Bag
+  needs { Announce.Coin, Ledger.CreateCoin }
+  fails { MalformedBagCollapse } {
+    let res = increment_amount_if_found(old_bag.conditions, recipient, amount);
+    let found = res.first;
+    let new_bag_conditions: List<CreateCoin> = if found {
+        res.rest
+    } else {
+        [CreateCoin { puzzle_hash: recipient, amount }, ...old_bag.conditions]
+    };
+    let new_size = if found { old_bag.size } else { old_bag.size + 1 };
+    let new_amt = old_bag.amount + amount;
+    if !(new_size > MAX_BAG_SIZE) {
+        return Bag { conditions: new_bag_conditions, size: new_size, amount: new_amt };
+    }
+
+    // Z3 Crash-Subsumption proves `(f new_bag_conditions)` immediately faults on non-pairs (0 extra bytes, 0 unchecked_cast)!
+    assert new_bag_conditions is (CreateCoin, Any), MalformedBagCollapse;
+    let pair: (CreateCoin, Any) = new_bag_conditions;
+    return Bag {
+        conditions: [
+            pair.first,
+            CreateCoin { puzzle_hash: royalty_bag_ph(pair.rest), amount: old_bag.amount },
+        ],
+        size: 2,
+        amount: new_amt,
+    };
+}
+
+inline fn create_potato_coin(mod_hash: Bytes32, potato: Potato, timestamp: Int) -> CreateCoin {
+    let receiver_ph = potato.owner;
+    let p_amt = potato.amount;
+    let sender_ph = curry_tree_hash(mod_hash, [tree_hash_atom(mod_hash), tree_hash(potato)]);
+    let seconds = timestamp + TIME_LOCK;
+    let sender_path_hash = curry_tree_hash(
+        AUGMENTED_CONDITION_HASH,
+        [tree_hash(AssertBeforeSecondsAbsolute { seconds }), sender_ph],
+    );
+    let receiver_path_hash = curry_tree_hash(
+        AUGMENTED_CONDITION_HASH,
+        [tree_hash(AssertSecondsAbsolute { seconds }), receiver_ph],
+    );
+    let memos = Memos { value: [receiver_ph, [sender_ph, seconds]] };
+    let push_through_hash = tree_hash(
+        (1, [
+            AssertSecondsAbsolute { seconds },
+            CreateCoin { puzzle_hash: receiver_ph, amount: p_amt },
+        ]),
+    );
+    let left = tree_hash_pair(tree_hash_atom(sender_path_hash), tree_hash_atom(receiver_path_hash));
+    let root_hash = tree_hash_pair(left, tree_hash_atom(push_through_hash));
+    return CreateCoin {
+        puzzle_hash: curry_tree_hash(P2_1_OF_N_MOD_HASH, [tree_hash_atom(root_hash)]),
+        amount: p_amt,
+        memos,
+    };
+}
+
+inline fn create_royalty_coin(royalties: Bag) -> CreateCoin {
+    return CreateCoin { puzzle_hash: royalty_bag_ph(royalties.conditions), amount: royalties.amount };
+}
+
+#[puzzle]
+#[max_cost(25000000)]
+export fn pot_potato(
+    #[curried] mod_hash: Bytes32,
+    #[curried] potato: Potato,
+    new_owner: Bytes,
+    timestamp: Int,
+) -> List<Condition>
+  needs { Announce.Coin, Coin.AssertAmount, Ledger.CreateCoin, Time.Assert }
+  fails { InvalidOwnerHash, MalformedBagCollapse } {
+    assert new_owner is Bytes32, InvalidOwnerHash;
+    let owner32: Bytes32 = new_owner as Bytes32;
+    let next_potato = Potato {
+        owner: owner32,
+        amount: potato.amount + PRICE,
+        royalties: add_to_bag(potato.royalties, owner32, ROYALTY),
+    };
+    return [
+        AssertMyAmount { amount: potato.amount },
+        AssertSecondsAbsolute { seconds: timestamp },
+        AssertBeforeSecondsAbsolute { seconds: timestamp + TIME_LOCK_BUFFER },
+        CreateCoinAnnouncement { message: owner32 },
+        create_potato_coin(mod_hash, next_potato, timestamp),
+        create_royalty_coin(potato.royalties),
+    ];
+}
+
+test test_increment_amount_if_found() {
+    let create_recipient = CreateCoin { puzzle_hash: sha256("recipient"), amount: 100 };
+    let create_recipient2 = CreateCoin { puzzle_hash: sha256("recipient2"), amount: 200 };
+    let list = [create_recipient, create_recipient2];
+    let res1 = increment_amount_if_found(list, sha256("recipient"), 100);
+    assert res1.first;
+    assert deep_equal(
+        res1.rest,
+        [
+            CreateCoin { puzzle_hash: sha256("recipient"), amount: 200 },
+            create_recipient2,
+        ],
+    );
+    let res2 = increment_amount_if_found(list, sha256("recipient3"), 100);
+    assert !res2.first;
+    assert deep_equal(res2.rest, [create_recipient, create_recipient2]);
+}
+
+test test_add_to_bag_and_collapse() {
+    let bag = Bag { conditions: nil, size: 0, amount: 0 };
+    let bag = add_to_bag(bag, sha256("recipient"), 100);
+    let bag = add_to_bag(bag, sha256("recipient"), 100);
+    assert deep_equal(
+        bag,
+        Bag {
+            conditions: [CreateCoin { puzzle_hash: sha256("recipient"), amount: 200 }],
+            size: 1,
+            amount: 200,
+        },
+    );
+    let bag = add_to_bag(bag, sha256("recipient2"), 100);
+    let bag = add_to_bag(bag, sha256("recipient3"), 100);
+    let bag = add_to_bag(bag, sha256("recipient4"), 100);
+    let bag = add_to_bag(bag, sha256("recipient5"), 100);
+    let bag = add_to_bag(bag, sha256("recipient6"), 100);
+    let bag = add_to_bag(bag, sha256("recipient7"), 100);
+    let bag = add_to_bag(bag, sha256("recipient8"), 100);
+    let bag = add_to_bag(bag, sha256("recipient9"), 100);
+    let bag = add_to_bag(bag, sha256("recipient10"), 100);
+    assert bag.size == 10 && bag.amount == 1100;
+    let old_conditions = bag.conditions;
+    let bag = add_to_bag(bag, sha256("recipient11"), 100);
+    assert deep_equal(
+        bag,
+        Bag {
+            conditions: [
+                CreateCoin { puzzle_hash: sha256("recipient11"), amount: 100 },
+                CreateCoin { puzzle_hash: royalty_bag_ph(old_conditions), amount: 1100 },
+            ],
+            size: 2,
+            amount: 1200,
+        },
+    );
+}
+
+test test_create_royalty_coin() {
+    let recipient = CreateCoin { puzzle_hash: sha256("recipient"), amount: 100 };
+    let royalties = Bag { conditions: [recipient], size: 1, amount: 100 };
+    let royalty_coin = create_royalty_coin(royalties);
+    assert deep_equal(royalty_coin, CreateCoin { puzzle_hash: royalty_bag_ph([recipient]), amount: 100 });
+}

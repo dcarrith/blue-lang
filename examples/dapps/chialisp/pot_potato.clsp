@@ -1,0 +1,133 @@
+;; Pot Potato — Decentralized Hot-Potato Covenant on Chia (Chialisp 26 Reference Port)
+;; Protocol Attribution: Cameron Cooper (`https://github.com/cameroncooper/pot-potato`, 0BSD)
+;; Chialisp 26 Port: SPDX-License-Identifier: MIT OR Apache-2.0
+(mod (MOD_HASH POTATO new_owner timestamp)
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (defconstant PRICE 1000000000000)
+  (defconstant ROYALTY 1000000000)
+  (defconstant TIME_LOCK 86400)
+  (defconstant TIME_LOCK_BUFFER 120)
+  (defconstant MAX_BAG_SIZE 10)
+
+  (defconstant P2_1_OF_N_MOD_HASH 0x46b29fd87fbeb6737600c4543931222a6c1ed3db6fa5601a3ca284a9f4efe780)
+  (defconstant AUGMENTED_CONDITION_HASH 0xd303eafa617bedf0bc05850dd014e10fbddf622187dc07891a2aacba9d8a93f6)
+
+  (defun bag_conds (bag) (f bag))
+  (defun bag_size (bag) (f (r bag)))
+  (defun bag_amt (bag) (f (r (r bag))))
+
+  (defun potato_owner (p) (f p))
+  (defun potato_amt (p) (f (r p)))
+  (defun potato_bag (p) (f (r (r p))))
+
+  (defun royalty_bag_ph (conds)
+    (sha256tree (c 1 (c (list CREATE_COIN_ANNOUNCEMENT ()) conds)))
+  )
+
+  (defun increment_amount_if_found (lst recipient amt)
+    (if lst
+        (assign
+          head (f lst)
+          tail (r lst)
+          out (increment_amount_if_found tail recipient amt)
+          (if (= (f (r head)) recipient)
+              (c 1 (c (list CREATE_COIN recipient (+ (f (r (r head))) amt)) (r out)))
+              (c (f out) (c head (r out)))
+          )
+        )
+        (c () ())
+    )
+  )
+
+  (defun add_to_bag (old_bag recipient amt)
+    (assign
+      old_conds (bag_conds old_bag)
+      old_size (bag_size old_bag)
+      old_amt (bag_amt old_bag)
+      inc_res (increment_amount_if_found old_conds recipient amt)
+      found (f inc_res)
+      new_conds (if found (r inc_res) (c (list CREATE_COIN recipient amt) old_conds))
+      new_size (if found old_size (+ old_size 1))
+      new_amt (+ old_amt amt)
+      (if (> new_size MAX_BAG_SIZE)
+          (list
+            (list
+              (f new_conds)
+              (list CREATE_COIN (royalty_bag_ph (r new_conds)) old_amt)
+            )
+            2
+            new_amt
+          )
+          (list new_conds new_size new_amt)
+      )
+    )
+  )
+
+  (defun create_potato_coin (mod_hash potato ts)
+    (assign
+      receiver_ph (potato_owner potato)
+      p_amt (potato_amt potato)
+      sender_ph (curry_hashes_inline mod_hash (list (sha256 1 mod_hash) (sha256tree potato)))
+      seconds (+ ts TIME_LOCK)
+      sender_path_hash (curry_hashes_inline
+        AUGMENTED_CONDITION_HASH
+        (list (sha256tree (list ASSERT_BEFORE_SECONDS_ABSOLUTE seconds)) sender_ph)
+      )
+      receiver_path_hash (curry_hashes_inline
+        AUGMENTED_CONDITION_HASH
+        (list (sha256tree (list ASSERT_SECONDS_ABSOLUTE seconds)) receiver_ph)
+      )
+      push_through_hash (sha256tree
+        (c 1 (list
+          (list ASSERT_SECONDS_ABSOLUTE seconds)
+          (list CREATE_COIN receiver_ph p_amt)
+        ))
+      )
+      ha (sha256 1 sender_path_hash)
+      hb (sha256 1 receiver_path_hash)
+      hc (sha256 1 push_through_hash)
+      left (sha256 2 ha hb)
+      root_hash (sha256 2 left hc)
+      (list
+        CREATE_COIN
+        (curry_hashes_inline P2_1_OF_N_MOD_HASH (list (sha256 1 root_hash)))
+        p_amt
+        (list receiver_ph (list sender_ph seconds))
+      )
+    )
+  )
+
+  (defun create_royalty_coin (royalties)
+    (list
+      CREATE_COIN
+      (royalty_bag_ph (bag_conds royalties))
+      (bag_amt royalties)
+    )
+  )
+
+  (if (not (l new_owner))
+      (if (= (strlen new_owner) 32)
+          (assign
+            cur_amt (potato_amt POTATO)
+            cur_bag (potato_bag POTATO)
+            next_potato (list
+              new_owner
+              (+ cur_amt PRICE)
+              (add_to_bag cur_bag new_owner ROYALTY)
+            )
+            (list
+              (list ASSERT_MY_AMOUNT cur_amt)
+              (list ASSERT_SECONDS_ABSOLUTE timestamp)
+              (list ASSERT_BEFORE_SECONDS_ABSOLUTE (+ timestamp TIME_LOCK_BUFFER))
+              (list CREATE_COIN_ANNOUNCEMENT new_owner)
+              (create_potato_coin MOD_HASH next_potato timestamp)
+              (create_royalty_coin cur_bag)
+            )
+          )
+          (x)
+      )
+      (x)
+  )
+)

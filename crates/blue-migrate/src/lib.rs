@@ -57,6 +57,17 @@ pub fn migrate_rue_to_blue(rue_src: &str) -> Result<MigrationReport, String> {
             direct_needs.insert(f.name.clone(), needs);
             direct_fails.insert(f.name.clone(), fails);
             call_edges.insert(f.name.clone(), callees);
+        } else if let Item::Test(t) = item {
+            let mut t_needs = BTreeSet::new();
+            let mut t_fails = BTreeSet::new();
+            let mut t_callees = BTreeSet::new();
+            t.body = upgrade_stmts(
+                &t.body,
+                &mut t_needs,
+                &mut t_fails,
+                &mut t_callees,
+                &mut unchecked_casts_eliminated,
+            );
         }
     }
 
@@ -184,30 +195,37 @@ fn upgrade_stmts(
                     ty: target_ty,
                 } = value
                 {
-                    if let TypeExpr::Named(ref n) = target_ty {
-                        if !matches!(
-                            n.as_str(),
-                            "Bytes"
-                                | "Bytes32"
-                                | "Int"
-                                | "Bool"
-                                | "Any"
-                                | "Condition"
-                                | "PublicKey"
-                                | "K1PublicKey"
-                                | "R1PublicKey"
-                                | "K1Signature"
-                                | "R1Signature"
-                        ) {
+                    match target_ty {
+                        TypeExpr::Named(ref n)
+                            if !matches!(
+                                n.as_str(),
+                                "Bytes"
+                                    | "Bytes32"
+                                    | "Int"
+                                    | "Bool"
+                                    | "Any"
+                                    | "Condition"
+                                    | "PublicKey"
+                                    | "K1PublicKey"
+                                    | "R1PublicKey"
+                                    | "K1Signature"
+                                    | "R1Signature"
+                            ) =>
+                        {
                             target_cast_struct = Some((inner.clone(), target_ty.clone()));
                         }
+                        TypeExpr::Tuple(ref elems) if !elems.is_empty() => {
+                            target_cast_struct = Some((inner.clone(), target_ty.clone()));
+                        }
+                        _ => {}
                     }
                 }
                 if let Some((inner, target_ty)) = target_cast_struct {
                     *eliminated_casts += 1;
                     let upgraded_inner =
                         upgrade_expr(&inner, needs, fails, callees, eliminated_casts);
-                    let fail_tag = format!("Malformed{}", target_ty.display_name());
+                    let fail_tag =
+                        msg_to_camel_tag(&format!("Malformed {}", target_ty.display_name()));
                     fails.insert(fail_tag.clone());
                     out.push(Stmt::Assert {
                         cond: Expr::IsType {
@@ -576,7 +594,7 @@ fn render_blue_module(m: &Module) -> String {
                 }
                 let rendered_val = match (&c.ty, &c.value) {
                     (TypeExpr::Named(n), Expr::Int(v))
-                        if (n == "Bytes" || n == "Bytes32") && (128..=255).contains(v) =>
+                        if (n == "Bytes" || n == "Bytes32") && (1..=255).contains(v) =>
                     {
                         format!("0x{:02x}", *v as u8)
                     }
@@ -658,7 +676,41 @@ fn render_blue_module(m: &Module) -> String {
                 }
                 out.push_str("}\n\n");
             }
-            Item::Verify(_) | Item::Test(_) => {}
+            Item::Verify(v) => {
+                let ps: Vec<String> = v
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty.display_name()))
+                    .collect();
+                out.push_str(&format!("verify {}({}) {{\n", v.name, ps.join(", ")));
+                for vs in &v.body {
+                    match vs {
+                        VerifyStmt::Assume(e) => {
+                            out.push_str(&format!("    assume {};\n", render_expr(e)));
+                        }
+                        VerifyStmt::Assert(e) => {
+                            out.push_str(&format!("    assert {};\n", render_expr(e)));
+                        }
+                        VerifyStmt::Let { name, value } => {
+                            out.push_str(&format!("    let {name} = {};\n", render_expr(value)));
+                        }
+                    }
+                }
+                out.push_str("}\n\n");
+            }
+            Item::Test(t) => {
+                if t.should_fail {
+                    out.push_str("#[should_fail]\n");
+                }
+                if let Some(mc) = t.max_cost {
+                    out.push_str(&format!("#[max_cost({mc})]\n"));
+                }
+                out.push_str(&format!("test {}() {{\n", t.name));
+                for s in &t.body {
+                    render_stmt(s, 1, &mut out);
+                }
+                out.push_str("}\n\n");
+            }
         }
     }
     out

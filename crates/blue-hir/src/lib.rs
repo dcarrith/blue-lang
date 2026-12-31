@@ -747,6 +747,11 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
                 let v = eval_const_expr(&args[0], consts)?;
                 Some(ClvmExpr::Atom(v.sha256tree().to_vec()))
             }
+            "deep_equal" if args.len() == 2 => {
+                let a = eval_const_expr(&args[0], consts)?;
+                let b = eval_const_expr(&args[1], consts)?;
+                Some(bool_clvm(a.sha256tree() == b.sha256tree()))
+            }
             "curry_tree_hash" if args.len() == 2 => {
                 let mod_h = match eval_const_expr(&args[0], consts)? {
                     ClvmExpr::Atom(b) if b.len() == 32 => {
@@ -1167,6 +1172,7 @@ impl<'a> ClvmLowerer<'a> {
                         break;
                     };
                     if batch_names.contains(next_name)
+                        || inline_env.contains_key(next_name)
                         || batch_names
                             .iter()
                             .any(|bn| count_var_uses_in_expr(bn, next_val, 1) > 0)
@@ -1269,32 +1275,55 @@ impl<'a> ClvmLowerer<'a> {
             }
 
             Stmt::Assert { cond, .. } => {
-                // Check if `assert x is StructName` can be erased via Z3 Adversarial L1 Crash-Subsumption (`D4`)!
+                // Check if `assert x is StructName` (or `assert expr is Ty; let alias: Ty = expr;`)
+                // can be erased via Z3 Adversarial L1 Crash-Subsumption (`D4`)!
                 if let Expr::IsType {
                     expr: target_expr,
                     ty: target_ty,
                 } = cond
                 {
-                    if let Expr::Ident(vname) = target_expr.as_ref() {
-                        if !matches!(target_ty, TypeExpr::Nil)
-                            && self.try_prove_z3_guard_erasure(fn_name, vname, target_ty, rest)
-                        {
-                            let mut narrowed_env = env.clone();
-                            if let Some(b) = narrowed_env.get_mut(vname) {
-                                match b {
-                                    VarBinding::Path { ty, .. }
-                                    | VarBinding::InlineExpr { ty, .. } => {
-                                        *ty = Some(target_ty.clone());
+                    if !matches!(target_ty, TypeExpr::Nil) {
+                        if let Expr::Ident(vname) = target_expr.as_ref() {
+                            if self.try_prove_z3_guard_erasure(fn_name, vname, target_ty, rest) {
+                                let mut narrowed_env = env.clone();
+                                if let Some(b) = narrowed_env.get_mut(vname) {
+                                    match b {
+                                        VarBinding::Path { ty, .. }
+                                        | VarBinding::InlineExpr { ty, .. } => {
+                                            *ty = Some(target_ty.clone());
+                                        }
                                     }
                                 }
+                                return self.lower_stmts(
+                                    fn_name,
+                                    rest,
+                                    &narrowed_env,
+                                    rec_self,
+                                    emitted_idempotent,
+                                );
                             }
-                            return self.lower_stmts(
-                                fn_name,
-                                rest,
-                                &narrowed_env,
-                                rec_self,
-                                emitted_idempotent,
-                            );
+                        } else if let Some(Stmt::Let {
+                            name: alias_name,
+                            value: let_val,
+                            ..
+                        }) = rest.first()
+                        {
+                            if let_val == target_expr.as_ref()
+                                && self.try_prove_z3_guard_erasure(
+                                    fn_name,
+                                    alias_name,
+                                    target_ty,
+                                    &rest[1..],
+                                )
+                            {
+                                return self.lower_stmts(
+                                    fn_name,
+                                    rest,
+                                    env,
+                                    rec_self,
+                                    emitted_idempotent,
+                                );
+                            }
                         }
                     }
                 }
@@ -2012,8 +2041,23 @@ impl<'a> ClvmLowerer<'a> {
                 Ok(ClvmExpr::call_op(op::CONS, [mv, ClvmExpr::nil()]))
             }
             other => {
+                let is_already_memos_tail = matches!(
+                    other,
+                    Expr::Field { field, .. } if field == "memos"
+                ) || matches!(
+                    self.infer_expr_type(other, env),
+                    Some(TypeExpr::Named(ref n)) if n == "Memos"
+                ) || matches!(
+                    self.infer_expr_type(other, env),
+                    Some(TypeExpr::Union(ref parts))
+                        if parts.iter().any(|p| matches!(p, TypeExpr::Named(n) if n == "Memos"))
+                );
                 let mv = self.lower_expr(fn_name, other, env, rec_self)?;
-                Ok(ClvmExpr::call_op(op::CONS, [mv, ClvmExpr::nil()]))
+                if is_already_memos_tail {
+                    Ok(mv)
+                } else {
+                    Ok(ClvmExpr::call_op(op::CONS, [mv, ClvmExpr::nil()]))
+                }
             }
         }
     }
@@ -2383,6 +2427,14 @@ impl<'a> ClvmLowerer<'a> {
             }
 
             Expr::StructInit { name, fields } => {
+                if name == "Memos" && !self.structs.contains_key("Memos") {
+                    let mv = if let Some((_, v)) = fields.first() {
+                        self.lower_expr(fn_name, v, env, rec_self)?
+                    } else {
+                        ClvmExpr::nil()
+                    };
+                    return Ok(ClvmExpr::call_op(op::CONS, [mv, ClvmExpr::nil()]));
+                }
                 if blue_types::condition_capability(name).is_some() {
                     if let Some(sdecl) = self.structs.get(name) {
                         return self.lower_user_struct_init(fn_name, sdecl, fields, env, rec_self);
@@ -2686,6 +2738,27 @@ impl<'a> ClvmLowerer<'a> {
                 let l = self.lower_expr(fn_name, &args[0], env, rec_self)?;
                 let r = self.lower_expr(fn_name, &args[1], env, rec_self)?;
                 return Ok(ClvmExpr::call_op(op::GT_BYTES, [l, r]));
+            }
+            "deep_equal" if args.len() == 2 => {
+                let ha = self.lower_expr(
+                    fn_name,
+                    &Expr::Call {
+                        callee: "tree_hash".into(),
+                        args: vec![args[0].clone()],
+                    },
+                    env,
+                    rec_self,
+                )?;
+                let hb = self.lower_expr(
+                    fn_name,
+                    &Expr::Call {
+                        callee: "tree_hash".into(),
+                        args: vec![args[1].clone()],
+                    },
+                    env,
+                    rec_self,
+                )?;
+                return Ok(ClvmExpr::call_op(op::EQ, [ha, hb]));
             }
             "secp256k1_verify" if args.len() == 3 => {
                 let pk = self.lower_expr(fn_name, &args[0], env, rec_self)?;
@@ -3734,17 +3807,21 @@ impl<'a> ClvmLowerer<'a> {
         target_ty: &TypeExpr,
         downstream_stmts: &[Stmt],
     ) -> bool {
-        let Some(sname) = extract_struct_name(Some(target_ty)) else {
+        let sname = if let Some(sn) = extract_struct_name(Some(target_ty)) {
+            let has_fixed_discriminant = self
+                .structs
+                .get(&sn)
+                .map(|sd| sd.fields.iter().any(|f| f.fixed_value.is_some()))
+                .unwrap_or_else(|| builtin_condition_struct(&sn).is_some());
+            if has_fixed_discriminant {
+                return false;
+            }
+            sn
+        } else if matches!(target_ty, TypeExpr::Tuple(elems) if !elems.is_empty()) {
+            "Pair".to_string()
+        } else {
             return false;
         };
-        let has_fixed_discriminant = self
-            .structs
-            .get(&sname)
-            .map(|sd| sd.fields.iter().any(|f| f.fixed_value.is_some()))
-            .unwrap_or_else(|| builtin_condition_struct(&sname).is_some());
-        if has_fixed_discriminant {
-            return false;
-        }
         if !stmts_unconditionally_deref_field(var_name, downstream_stmts) {
             return false;
         }
@@ -3904,7 +3981,7 @@ impl<'a> ClvmLowerer<'a> {
             Expr::Call { callee, .. } => match callee.as_str() {
                 "sha256" | "tree_hash" | "tree_hash_atom" | "tree_hash_pair"
                 | "curry_tree_hash" | "coinid" => Some(TypeExpr::Named("Bytes32".into())),
-                "gt_bytes" => Some(TypeExpr::Named("Bool".into())),
+                "gt_bytes" | "deep_equal" => Some(TypeExpr::Named("Bool".into())),
                 "divmod" => Some(TypeExpr::Tuple(vec![
                     TypeExpr::Named("Int".into()),
                     TypeExpr::Named("Int".into()),
@@ -5512,24 +5589,31 @@ fn count_fn_calls_in_expr(target: &str, expr: &Expr) -> usize {
 }
 
 fn count_var_uses_in_stmts(var: &str, stmts: &[Stmt], weight: u64) -> u64 {
-    stmts
-        .iter()
-        .map(|s| match s {
-            Stmt::Let { value, .. }
-            | Stmt::Emit {
+    let mut total = 0u64;
+    for s in stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                total += count_var_uses_in_expr(var, value, weight);
+                if name == var {
+                    break;
+                }
+            }
+            Stmt::Emit {
                 condition: value, ..
             }
             | Stmt::Assert { cond: value, .. }
             | Stmt::Return {
                 value: Some(value), ..
             }
-            | Stmt::Expr(value) => count_var_uses_in_expr(var, value, weight),
+            | Stmt::Expr(value) => {
+                total += count_var_uses_in_expr(var, value, weight);
+            }
             Stmt::Consume { token, args, .. } => {
-                (if token == var { weight } else { 0 })
+                total += (if token == var { weight } else { 0 })
                     + args
                         .iter()
                         .map(|a| count_var_uses_in_expr(var, a, weight))
-                        .sum::<u64>()
+                        .sum::<u64>();
             }
             Stmt::If {
                 cond,
@@ -5537,16 +5621,17 @@ fn count_var_uses_in_stmts(var: &str, stmts: &[Stmt], weight: u64) -> u64 {
                 else_branch,
                 ..
             } => {
-                count_var_uses_in_expr(var, cond, weight)
+                total += count_var_uses_in_expr(var, cond, weight)
                     + count_var_uses_in_stmts(var, then_branch, weight)
                     + else_branch
                         .as_ref()
                         .map(|eb| count_var_uses_in_stmts(var, eb, weight))
-                        .unwrap_or(0)
+                        .unwrap_or(0);
             }
-            _ => 0,
-        })
-        .sum()
+            _ => {}
+        }
+    }
+    total
 }
 
 fn count_var_uses_in_expr(var: &str, expr: &Expr, weight: u64) -> u64 {

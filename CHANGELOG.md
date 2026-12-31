@@ -5,6 +5,16 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-31
+
+### Added
+- **Ecosystem dApps & Games 3-Way & Live `testnet11` Corpus (`examples/dapps/`, `blue bench --dapps`):**
+  - Ported and benchmarked **Pot Potato** (`cameroncooper/pot-potato`, `0BSD` attribution to Cameron Cooper) across Chialisp 26 (`2,148 B`), Rue `0.13.1` (`1,460 B`), and **Blue `0.11.0` (`1,322 B`, `-9.45%` vs. Rue, `-38.45%` vs. Chialisp 26)** with `5/5` bit-for-bit spend output parity, `-3.77%` head-to-head ping-pong duel CLVM execution cost, `0` `unchecked_cast`s, and `3/3` upstream unit tests passing, bringing Blue to **`50 / 50` undefeated 3-way benchmarks**.
+  - Added protocol-upgraded companion **`pot_potato_v2.blue` (`1,346 B`, `MAX_BAG_SIZE = 14`, zero-dust bootstrap)** reducing nested royalty-tree fan-out transactions by `-30.77%` while its 14-holder collapse spend (`16,694,510` mempool cost) still beats Rue `0.13.1`'s 10-holder collapse spend (`17,963,948`, `-7.07%`).
+  - Executed and confirmed the complete 16-spend live Pot Potato lifecycle (ping-pong repeat duel, `ClawbackV2` `p2_1_of_n` `10 -> 2` recursive bag collapse, 2-level keyless royalty tree fan-out, and `pot_potato_v2.blue` zero-dust launch) on **Chia `testnet11` at block `5,168,651`** (`tx_id: 0x09033a1b809f4290c94740dc545d591f3fd065d4ba9096aed72d78bba645e7ed`).
+- **Zero-Edit Wild Rue Migration & Builtin Upgrades (`blue-migrate`, `blue-hir`):**
+  - Added `deep_equal(a, b)` structural `sha256tree` equality builtin, standalone `let memos = Memos { value: ... };` expression lowering, `test fn` preservation & upgrade in `blue migrate`, single-nibble hex byte rendering (`0x2` -> `0x02`),shadow-aware `let` use counting, and Z3 `Pair` (`TypeExpr::Tuple`) crash-subsumption guard erasure (`add_to_bag::new_bag_conditions_is_Pair_crash_subsumption`).
+
 ## [0.10.0] - 2026-12-31
 
 ### Added

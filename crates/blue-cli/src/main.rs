@@ -134,6 +134,9 @@ enum Commands {
         /// Benchmark the 36-puzzle Chia Ecosystem CHIPs suite (15 CHIP standards) in `examples/chips/`.
         #[arg(long)]
         chips: bool,
+        /// Benchmark the Ecosystem dApps & Games suite (`pot_potato` & `pot_potato_v2`) in `examples/dapps/`.
+        #[arg(long)]
+        dapps: bool,
     },
 }
 
@@ -164,8 +167,11 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Bench {
             chia_dao_dir,
             chips,
+            dapps,
         } => {
-            if chips {
+            if dapps {
+                cmd_bench_dapps()
+            } else if chips {
                 cmd_bench_chips()
             } else {
                 cmd_bench(&chia_dao_dir)
@@ -932,6 +938,60 @@ fn cmd_bench_chips() -> Result<(), String> {
         tot_d_rue,
         tot_d_cl
     );
+    Ok(())
+}
+
+fn cmd_bench_dapps() -> Result<(), String> {
+    let report_json_path = Path::new("examples/dapps/benchmark_dapps_3way.json");
+    let ref_data: serde_json::Value = fs::read_to_string(report_json_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let v1_ref = ref_data.get("pot_potato_v1_3way");
+    let cl_b = v1_ref
+        .and_then(|v| v.get("clsp_bytes"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2148) as usize;
+    let rue_b = v1_ref
+        .and_then(|v| v.get("rue_bytes"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1460) as usize;
+
+    let ast_v1 = load_module_with_imports(Path::new("examples/dapps/blue/pot_potato.blue"))?;
+    let cm_v1 = compile_module("pot_potato", &ast_v1, OptConfig::default())?;
+    let ast_v2 = load_module_with_imports(Path::new("examples/dapps/blue/pot_potato_v2.blue"))?;
+    let cm_v2 = compile_module("pot_potato_v2", &ast_v2, OptConfig::default())?;
+
+    println!("==========================================================================================================");
+    println!(" BLUE v{COMPILER_VER} vs. RUE v0.13.1 vs. CHIALISP 26 — ECOSYSTEM DAPPS & GAMES BENCHMARK (`pot_potato`)");
+    println!("==========================================================================================================");
+    println!(
+        "{:<36} | {:>10} | {:>10} | {:>10} | {:>10} | {:>12} | {:>12}",
+        "Covenant Module",
+        "Max Bag",
+        "CL26",
+        "Rue 0.13.1",
+        format!("Blue {COMPILER_VER}"),
+        "vs. Rue",
+        "vs. CL26"
+    );
+    println!("{}", "-".repeat(116));
+
+    let d_rue = ((cm_v1.puzzle_bytes as f64 - rue_b as f64) / rue_b as f64) * 100.0;
+    let d_cl = ((cm_v1.puzzle_bytes as f64 - cl_b as f64) / cl_b as f64) * 100.0;
+    println!(
+        "{:<36} | {:>10} | {:>8} B | {:>8} B | {:>8} B | {:>+11.2}% | {:>+11.2}%",
+        "pot_potato (1:1 wire-compatible)", "10", cl_b, rue_b, cm_v1.puzzle_bytes, d_rue, d_cl
+    );
+
+    let d2_rue = ((cm_v2.puzzle_bytes as f64 - rue_b as f64) / rue_b as f64) * 100.0;
+    let d2_cl = ((cm_v2.puzzle_bytes as f64 - cl_b as f64) / cl_b as f64) * 100.0;
+    println!(
+        "{:<36} | {:>10} | {:>10} | {:>10} | {:>8} B | {:>+11.2}% | {:>+11.2}%",
+        "pot_potato_v2 (0-dust + turbo bag)", "14", "n/a", "n/a", cm_v2.puzzle_bytes, d2_rue, d2_cl
+    );
+    println!("{}", "-".repeat(116));
     Ok(())
 }
 

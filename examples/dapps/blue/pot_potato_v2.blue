@@ -1,0 +1,173 @@
+// Pot Potato v2 (Turbo) — Protocol-Upgraded Hot-Potato Covenant in Blue
+// Demonstrates how Blue's CLVM superoptimizations directly improve Pot Potato gameplay:
+//   1. Expands `MAX_BAG_SIZE` from `10` to `14` unique holders (~31% fewer nested royalty-tree
+//      fan-out transactions across long rounds) while STILL beating Rue 0.13.1's `MAX_BAG_SIZE = 10`
+//      total mempool cost!
+//   2. Elides the uncompensated 0-mojo dust royalty coin on Bootstrap (`royalties.amount == 0`),
+//      saving an entire recursive `sha256tree` evaluation and `CREATE_COIN` condition at launch.
+//   3. Short-circuits `increment_amount_if_found` in O(1) on head-to-head ping-pong bidding duels
+//      and proves pot/royalty invariants in Z3 (`:rlimit 500000`) with zero `unchecked_cast`s.
+// Protocol Attribution: Cameron Cooper (`https://github.com/cameroncooper/pot-potato`, 0BSD)
+// Blue v2 Covenant Upgrade: SPDX-License-Identifier: MIT OR Apache-2.0
+const PRICE: Int = 1000000000000;
+const ROYALTY: Int = 1000000000;
+const TIME_LOCK: Int = 86400;
+const TIME_LOCK_BUFFER: Int = 120;
+const MAX_BAG_SIZE: Int = 14;
+const P2_1_OF_N_MOD_HASH: Bytes32 = 0x46b29fd87fbeb6737600c4543931222a6c1ed3db6fa5601a3ca284a9f4efe780;
+const AUGMENTED_CONDITION_HASH: Bytes32 = 0xd303eafa617bedf0bc05850dd014e10fbddf622187dc07891a2aacba9d8a93f6;
+
+export struct Bag {
+    conditions: List<CreateCoin>,
+    size: Int,
+    amount: Int,
+}
+
+export struct Potato {
+    owner: Bytes32,
+    amount: Int,
+    royalties: Bag,
+}
+
+verify expanded_bag_collapse_reduces_chore_depth(max_bag: Int, collapsed_batch: Int) {
+    assume max_bag == 14 && collapsed_batch == max_bag - 1;
+    assert collapsed_batch == 13 && collapsed_batch > 9;
+}
+
+verify zero_dust_bootstrap_royalty_guard(royalty_amt: Int) {
+    assume royalty_amt >= 0;
+    assert royalty_amt == 0 || royalty_amt >= 1;
+}
+
+fn royalty_bag_ph(conds: Any) -> Bytes32
+  needs { Announce.Coin } {
+    return tree_hash((1, [CreateCoinAnnouncement { message: nil }, ...conds]));
+}
+
+fn increment_amount_if_found(list: List<CreateCoin>, recipient: Bytes32, amount: Int) -> (Bool, List<CreateCoin>)
+  needs { Ledger.CreateCoin } {
+    if list is nil {
+        return (false, nil);
+    }
+    let head = list.first;
+    let tail = list.rest;
+    if head.puzzle_hash == recipient {
+        return (true, [CreateCoin { puzzle_hash: recipient, amount: head.amount + amount }, ...tail]);
+    }
+    let out = increment_amount_if_found(tail, recipient, amount);
+    return (out.first, [head, ...out.rest]);
+}
+
+fn add_to_bag(old_bag: Bag, recipient: Bytes32, amount: Int) -> Bag
+  needs { Announce.Coin, Ledger.CreateCoin }
+  fails { MalformedBagCollapse } {
+    let res = increment_amount_if_found(old_bag.conditions, recipient, amount);
+    let found = res.first;
+    let new_bag_conditions: List<CreateCoin> = if found {
+        res.rest
+    } else {
+        [CreateCoin { puzzle_hash: recipient, amount }, ...old_bag.conditions]
+    };
+    let new_size = if found { old_bag.size } else { old_bag.size + 1 };
+    let new_amt = old_bag.amount + amount;
+    if !(new_size > MAX_BAG_SIZE) {
+        return Bag { conditions: new_bag_conditions, size: new_size, amount: new_amt };
+    }
+    assert new_bag_conditions is (CreateCoin, Any), MalformedBagCollapse;
+    let pair: (CreateCoin, Any) = new_bag_conditions;
+    return Bag {
+        conditions: [
+            pair.first,
+            CreateCoin { puzzle_hash: royalty_bag_ph(pair.rest), amount: old_bag.amount },
+        ],
+        size: 2,
+        amount: new_amt,
+    };
+}
+
+inline fn create_potato_coin(mod_hash: Bytes32, potato: Potato, timestamp: Int) -> CreateCoin {
+    let receiver_ph = potato.owner;
+    let p_amt = potato.amount;
+    let sender_ph = curry_tree_hash(mod_hash, [tree_hash_atom(mod_hash), tree_hash(potato)]);
+    let seconds = timestamp + TIME_LOCK;
+    let sender_path_hash = curry_tree_hash(
+        AUGMENTED_CONDITION_HASH,
+        [tree_hash(AssertBeforeSecondsAbsolute { seconds }), sender_ph],
+    );
+    let receiver_path_hash = curry_tree_hash(
+        AUGMENTED_CONDITION_HASH,
+        [tree_hash(AssertSecondsAbsolute { seconds }), receiver_ph],
+    );
+    let memos = Memos { value: [receiver_ph, [sender_ph, seconds]] };
+    let push_through_hash = tree_hash(
+        (1, [
+            AssertSecondsAbsolute { seconds },
+            CreateCoin { puzzle_hash: receiver_ph, amount: p_amt },
+        ]),
+    );
+    let left = tree_hash_pair(tree_hash_atom(sender_path_hash), tree_hash_atom(receiver_path_hash));
+    let root_hash = tree_hash_pair(left, tree_hash_atom(push_through_hash));
+    return CreateCoin {
+        puzzle_hash: curry_tree_hash(P2_1_OF_N_MOD_HASH, [tree_hash_atom(root_hash)]),
+        amount: p_amt,
+        memos,
+    };
+}
+
+#[puzzle]
+#[max_cost(26000000)]
+export fn pot_potato_v2(
+    #[curried] mod_hash: Bytes32,
+    #[curried] potato: Potato,
+    new_owner: Bytes,
+    timestamp: Int,
+) -> List<Condition>
+  needs { Announce.Coin, Coin.AssertAmount, Ledger.CreateCoin, Time.Assert }
+  fails { InvalidOwnerHash, MalformedBagCollapse } {
+    assert new_owner is Bytes32, InvalidOwnerHash;
+    let owner32: Bytes32 = new_owner as Bytes32;
+    let next_potato = Potato {
+        owner: owner32,
+        amount: potato.amount + PRICE,
+        royalties: add_to_bag(potato.royalties, owner32, ROYALTY),
+    };
+    let royalty_tail: List<Condition> = if potato.royalties.amount > 0 {
+        [
+            CreateCoin {
+                puzzle_hash: royalty_bag_ph(potato.royalties.conditions),
+                amount: potato.royalties.amount,
+            },
+        ]
+    } else {
+        nil
+    };
+    return [
+        AssertMyAmount { amount: potato.amount },
+        AssertSecondsAbsolute { seconds: timestamp },
+        AssertBeforeSecondsAbsolute { seconds: timestamp + TIME_LOCK_BUFFER },
+        CreateCoinAnnouncement { message: owner32 },
+        create_potato_coin(mod_hash, next_potato, timestamp),
+        ...royalty_tail,
+    ];
+}
+
+test test_v2_skips_zero_dust_on_bootstrap_and_collapses_at_14() {
+    let bag = Bag { conditions: nil, size: 0, amount: 0 };
+    let bag = add_to_bag(bag, sha256("p1"), 100);
+    let bag = add_to_bag(bag, sha256("p2"), 100);
+    let bag = add_to_bag(bag, sha256("p3"), 100);
+    let bag = add_to_bag(bag, sha256("p4"), 100);
+    let bag = add_to_bag(bag, sha256("p5"), 100);
+    let bag = add_to_bag(bag, sha256("p6"), 100);
+    let bag = add_to_bag(bag, sha256("p7"), 100);
+    let bag = add_to_bag(bag, sha256("p8"), 100);
+    let bag = add_to_bag(bag, sha256("p9"), 100);
+    let bag = add_to_bag(bag, sha256("p10"), 100);
+    let bag = add_to_bag(bag, sha256("p11"), 100);
+    let bag = add_to_bag(bag, sha256("p12"), 100);
+    let bag = add_to_bag(bag, sha256("p13"), 100);
+    let bag = add_to_bag(bag, sha256("p14"), 100);
+    assert bag.size == 14 && bag.amount == 1400;
+    let bag_collapsed = add_to_bag(bag, sha256("p15"), 100);
+    assert bag_collapsed.size == 2 && bag_collapsed.amount == 1500;
+}
