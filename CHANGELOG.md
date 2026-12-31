@@ -1,9 +1,55 @@
 # Changelog
 
-All notable changes to **Blue** (`blue-lang`) are documented in this file.
+All notable changes to **Blue** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.9.0] - 2026-12-30
+
+### Added
+- **Expanded `blue-lsp` (`LSP 3.17` over `stdio`) Language Intelligence:**
+  - Context-aware auto-suggestions (`textDocument/completion`) for `#[puzzle]` / `#[curried]` / `#[max_cost(N)]` / `#[should_fail]` attributes, Blood `needs { ... }` & `fails { ... }` capability headers, `emit` Chia consensus conditions (with opcode & consensus cost previews), struct fields, `List<T>` `.first`/`.rest`, and Coin-Set types/intrinsics.
+  - Active parameter hints (`textDocument/signatureHelp`), quick-fix code actions (`textDocument/codeAction` for `BLUE-L001` 1-byte fail tags, missing `needs` headers, and `blue-fmt`), and LSP 3.17 semantic highlighting (`textDocument/semanticTokens/full`).
+- **Official `oh-my-pi` (`omp`) IDE & Agent Integration (`editors/oh-my-pi/`):**
+  - `lsp.json` auto-registration for `blue-lsp`, `@proven-blue/omp-extension` (`src/index.ts`) registering `blue_check`, `blue_verify_z3`, `blue_profile_mempool`, `blue_test`, `blue_format`, and `blue_migrate_rue`, Tree-sitter grammar & `highlights.scm`, `ast-grep` rules, `proven-blue` TUI theme, and one-command `install.sh`.
+- **Official `vi`, `Vim` & `Neovim` Package (`editors/vim/`):**
+  - Zero-plugin `ftdetect`, `syntax/blue.vim`, `indent/blue.vim`, `ftplugin/blue.vim`, `<C-x><C-o>` `omnifunc` auto-suggestions (`autoload/blue.vim`), `:make` Quickfix (`compiler/blue.vim`), Universal Ctags (`ctags/blue.ctags` for `Ctrl-]` in classic `vi`), native Neovim `lua/blue_nvim/init.lua` LSP setup, and `install.sh`.
+
+### Changed
+- Migrated canonical documentation, playground, and package metadata URLs to `https://proven.blue`, `https://learn.proven.blue`, and `https://verify.proven.blue` under `Cerebreal Labs, Inc.` open-source dual licensing (`MIT OR Apache-2.0`).
+
+## [0.8.0] - 2026-12-30
+
+### Added
+- **54-Contract Chia Ecosystem CHIPs 3-Way Corpus (`examples/chips/`, `18` puzzles × `3` languages):**
+  - Clean-room `MIT OR Apache-2.0` implementations of **CHIP-0050** (Action Layer, Default/Reserve Finalizers, Singleton-Delegated Reserve Vault, Slot, Precommit Layer), **CHIP-0051** (Reward Distributor Sync, New Epoch, Commit/Withdraw Incentives, Initiate Payout, Stake), and **CHIP-0054** (XCHandles Register, Extend, Expire, Time-Locked Update, Resolution Oracle, Dutch-Auction Pricing) across Chialisp 26, Rue `0.13.1`, and **Blue `0.8.0`**, plus `blue bench --chips`.
+- **First-Class CHIP-0050/0051/0054 Consensus Intrinsics & Conditions:**
+  - `ReserveCreateCoin` (`-42` reserve-routed `CREATE_COIN`, gated by `Ledger.CreateCoin`), announcement conditions `60..63` (`CreateCoinAnnouncement`, `AssertCoinAnnouncement`, `CreatePuzzleAnnouncement`, `AssertPuzzleAnnouncement`), `divmod(a, b)` -> `(divmod a b)`, `gt_bytes(a, b)` -> `(>s a b)`, and Z3 SMT-LIB2 `(div a b)` / `(mod a b)` support.
+- **Five `SEP-2640` MCP 2.0 Downloadable Agent Skills (`skills/*/SKILL.md`):**
+  - `blue-smart-contracts`, `blue-security-and-z3-verification`, `blue-clvm-cost-superoptimization`, `blue-chip-action-layer-dapps`, and `blue-migration-from-chialisp-and-rue`.
+
+### Changed
+- Added Layer-1 `dominated_atoms` totality tracking, boolean `(i C B ())` -> `(all C B)` / `(i C 1 B)` -> `(any C B)` lowering, strict ancestor-pair sibling dominance, and common `(c H ...)` conditional prefix factoring in `blue-egraph`, alongside batch independent `Stmt::Let` Kraft-Huffman frame packing, `Stmt::Assert` `&&` conjunct flattening, `Stmt::If` pure-assert guard joining, `(c head tail)` structural `tree_hash` unrolling, and cost-driven structural `tree_hash` / recursive spine selection in `blue-hir`.
+- Achieved an **`18 / 18` clean sweep** across the entire CHIP-0050/0051/0054 suite (**`12,171 B`** vs. **Rue `0.13.1` `12,968 B`, `-6.15%`** and **Chialisp 26 `15,881 B`, `-23.36%`**, `18/18` bit-for-bit identical `chia_rs` `MEMPOOL_MODE` spend outputs), bringing Blue to **`31 / 31` undefeated** across all 13 `chia-dao-v1` and 18 Chia Ecosystem CHIP puzzles while shrinking the 16-puzzle `examples/chia_dao_v1` directory further from `28,466 B` to **`28,072 B`**.
+
+## [0.7.0] - 2026-12-30
+
+### Added
+- Four new workspace crates expanding Blue from `10` to **`14` crates**:
+  - `blue-fmt` (`blue fmt` / `blue fmt --check`): Lossless comment-preserving canonical `.blue` source formatter with fail-closed AST round-trip verification.
+  - `blue-lint` (`blue lint` / `--deny-warnings` / `--json`): Chia consensus security, least-authority `needs` capability hygiene, `AggSigUnsafe` replay-anchor, and Kraft Depth-6 64-slot path-cliff linter.
+  - `blue-lsp` (`blue-lsp` binary) + `editors/vscode`: Zero-bloat `LSP 3.17` server over `stdio` with live diagnostics, Z3/mempool cost hovers, document formatting, and symbol navigation for Antigravity, VS Code, and Cursor.
+  - `blue-wasm`: Standalone `wasm32-unknown-unknown` in-browser compiler, `clvmr 0.22.0` profiler, formatter, linter, test runner, and Rue migrator powering `code.blue-lang.dev`.
+- Four new formal-verification and language differentiators:
+  - **Z3 E-Graph Translation Validation**: Mechanically proves superoptimizer rewrite soundness over `ClvmVal` in Z3 (`:rlimit 500000`) and embeds deterministic `SHA-256` `TranslationProofReceipt` certificates in `<puzzle>.abi.json` (`blue-chip0043-abi/v2`).
+  - **First-Class Inline `test` Blocks (`blue test`)**: Executes `test name() { ... }` and `#[should_fail]` blocks directly on `clvmr 0.22.0` (`ChiaDialect`).
+  - **Multi-Puzzle SpendBundle Protocol Verifier (`blue vp`)**: Verifies cross-puzzle CHIP-0025 `SendMessage` (`66`) / `ReceiveMessage` (`67`) mode-bit closure and Z3 proof receipts across an entire protocol directory.
+  - **Parametric Mempool Cost Ceilings (`#[max_cost(N)]`)**: Enforces compile-time generator byte-cost floors and test-time `clvmr` execution budgets.
+
+### Changed
+- Added unified single-loop 76-byte `Q_CURRY` combinator, post-pool small-preimage `sha256` digest compression (`7..9 B` vs `35 B`), variadic `sha256`/`concat` adjacent constant coalescing, exact cost-delta `Q_CURRY` selection, and `&&`/`(all ...)` truthy-dominated strict `i` lowering—shrinking the 13-puzzle `chia-dao-v1` suite to **`24,161 B`** (`13/13` puzzles smaller than both **Rue `0.13.1` at `25,554 B`, `-5.45%`** and **Chialisp 26 at `31,764 B`, `-23.94%`**; all 15 puzzles `28,466 B` vs Rue `29,797 B`, `-4.47%`).
+- Standardized all prose, documentation, CLI banners, and ABI compiler metadata (`"Blue/0.7.0"`) to refer to the language strictly as **Blue**.
 
 ## [0.6.0] - 2026-12-30
 

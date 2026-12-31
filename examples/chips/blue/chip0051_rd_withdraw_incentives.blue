@@ -1,0 +1,74 @@
+// CHIP-0051: Reward Distributor Pre-Epoch Clawback / Withdraw Incentives Action (Blue 0.8.0)
+
+import chips_lib::*;
+
+verify clawback_penalty_floor(committed_value: Int, refund_amt: Int) {
+    assume committed_value > 0 && refund_amt >= 0 && committed_value >= refund_amt;
+    assert committed_value - refund_amt >= 0;
+}
+
+#[puzzle]
+#[max_cost(15000000)]
+export fn chip0051_rd_withdraw_incentives(
+    #[curried] reward_slot_1st_hash: Bytes32,
+    #[curried] commitment_slot_1st_hash: Bytes32,
+    #[curried] withdrawal_share_bps: Int,
+    truths: (Any, DistributorState),
+    slot_counter: Int,
+    slot_epoch_time: Int,
+    slot_next_init: Int,
+    slot_total_rewards: Int,
+    clawback_ph: Bytes32,
+    committed_value: Int,
+) -> ((Any, DistributorState), List<Condition>)
+  needs { Time.Assert, Msg.Receive, Msg.Send, Ledger.CreateCoin }
+  fails { InvalidClawbackAmount } {
+    let st: DistributorState = truths.rest;
+    assert committed_value > 0 && !(committed_value > slot_total_rewards), InvalidClawbackAmount;
+    let refund_amt = committed_value * withdrawal_share_bps / BPS_DENOM;
+    let old_reward_hash = tree_hash(
+        [
+            slot_counter,
+            slot_epoch_time,
+            slot_next_init,
+            slot_total_rewards,
+        ],
+    );
+    let new_reward_hash = tree_hash(
+        [
+            slot_counter + 1,
+            slot_epoch_time,
+            slot_next_init,
+            slot_total_rewards - refund_amt,
+        ],
+    );
+    let commit_hash = tree_hash([slot_epoch_time, clawback_ph, committed_value]);
+    let old_reward_ph = slot_puzzle_hash(reward_slot_1st_hash, old_reward_hash);
+    let new_reward_ph = slot_puzzle_hash(reward_slot_1st_hash, new_reward_hash);
+    let commit_ph = slot_puzzle_hash(commitment_slot_1st_hash, commit_hash);
+    let auth_msg = "w" + tree_hash_pair(tree_hash_atom(slot_epoch_time), tree_hash_atom(committed_value));
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount - refund_amt,
+        cumulative_payout: st.cumulative_payout,
+        remaining_rewards: st.remaining_rewards,
+        active_shares: st.active_shares,
+        last_update: st.last_update,
+        epoch_end: st.epoch_end,
+    };
+    return ((truths.first, new_state), [
+        AssertBeforeSecondsAbsolute { seconds: slot_epoch_time },
+        ReceiveMessage { mode: MSG_PUZZLE_TO_PUZZLE, message: auth_msg, sender: [clawback_ph] },
+        SendMessage { mode: MSG_PUZZLE_TO_PUZZLE, message: commit_hash, receiver: [commit_ph] },
+        SendMessage {
+            mode: MSG_PUZZLE_TO_PUZZLE,
+            message: old_reward_hash,
+            receiver: [old_reward_ph],
+        },
+        CreateCoin { puzzle_hash: new_reward_ph, amount: 0, memos: Memos { value: [clawback_ph] } },
+        ReserveCreateCoin {
+            puzzle_hash: clawback_ph,
+            amount: refund_amt,
+            memos: Memos { value: [clawback_ph] },
+        },
+    ]);
+}

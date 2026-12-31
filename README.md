@@ -1,34 +1,36 @@
-# Blue (`blue-lang`)
+# Blue
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Docs](https://img.shields.io/badge/docs-blue--lang.dev%2Fdocs-2563eb.svg)](https://blue-lang.dev/docs/)
-[![Playground](https://img.shields.io/badge/playground-code.blue--lang.dev-7c3aed.svg)](https://code.blue-lang.dev)
+[![Learn](https://img.shields.io/badge/learn-learn.proven.blue-2563eb.svg)](https://learn.proven.blue)
+[![Verify](https://img.shields.io/badge/verify-verify.proven.blue-7c3aed.svg)](https://verify.proven.blue)
 
-> **Etymology:** **Bl**ood ([blood-lang.org](https://blood-lang.org)) + R**ue** ([rue-lang.com](https://rue-lang.com)) = **Blue** (`blue-lang`)
+> **Etymology:** **Bl**ood ([blood-lang.org](https://blood-lang.org)) + R**ue** ([rue-lang.com](https://rue-lang.com)) = **Blue**
 
 **Blue** is an open-source, formally verified, e-graph superoptimizing smart-transaction and Coin-Set systems language targeting the **Chia Lisp Virtual Machine (CLVM)** and unified off-chain SpendBundle drivers.
 
 Blue fuses **Blood's** core language innovations—explicit typed effects (`needs` / `fails`), lifetime-free linear capabilities (`linear struct`), `SHA-256` content-addressed incremental compilation (`< 1 ms`), and built-in formal verification (`verify`)—with **Rue's** ergonomic Chia puzzle model and a consensus-exact **`clvmr 0.22.0`** + **`Z3`** + **Two-Sorted E-Graph** backend that outperforms both **Chialisp 26** and **Rue `0.13.1`** in compiled bytecode size, runtime CLVM execution cost, total mempool cost, and compilation speed.
 
-- **Website:** [https://blue-lang.dev](https://blue-lang.dev)
-- **Language Reference & Compiler Guide:** [https://blue-lang.dev/docs/](https://blue-lang.dev/docs/)
-- **Interactive Playground & Real-Time Profiler:** [https://code.blue-lang.dev](https://code.blue-lang.dev)
+- **Website:** [https://proven.blue](https://proven.blue)
+- **Learn (Language Reference & Compiler Guide):** [https://learn.proven.blue](https://learn.proven.blue)
+- **Verify (Formal Verifier, Playground & Real-Time Profiler):** [https://verify.proven.blue](https://verify.proven.blue)
 
 ---
 
 ## Verified Benchmark Results (`chia-dao-v1` Golden Corpus, `clvmr 0.22.0`)
 
-Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.6.0`** compiles to **`25,548 B`** total — outperforming both **Chialisp 26 (`31,764 B`, `-19.57%`)** and **Rue `0.13.1` (`25,554 B`)**, with **`34,485,849`** mean total mempool cost (`-15.82%` vs. Chialisp 26, `-0.28%` vs. Rue `0.13.1`).
+Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.8.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles** — and also achieves an **`18 / 18` (`100%`) clean sweep** across the **CHIP-0050 (Action Layer & Slots)**, **CHIP-0051 (Reward Distributor)**, and **CHIP-0054 (XCHandles)** ecosystem suite (**`12,171 B`** vs. **Rue `0.13.1` `12,968 B`, `-6.15%`** and **Chialisp 26 `15,881 B`, `-23.36%`**; see [`examples/chips/`](examples/chips/README.md)) for **`31 / 31` undefeated puzzles**.
 
-| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.6.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
+| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.7.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | [`dao_mint_eve`](examples/chia_dao_v1/dao_mint_eve.blue) | `273 B` | `192 B` | **`166 B`** | **`-39.19%`** | **`-13.54%`** |
 | [`dao_vault_payout`](examples/chia_dao_v1/dao_vault_payout.blue) | `417 B` | `288 B` | **`232 B`** | **`-44.36%`** | **`-19.44%`** |
-| [`dao_escrow`](examples/chia_dao_v1/dao_escrow.blue) (`0` `unchecked_cast`s) | `2,550 B` | `2,020 B` | **`2,010 B`** | **`-21.18%`** | **`-0.50%`** |
-| [`dao_proposal`](examples/chia_dao_v1/dao_proposal.blue) | `4,701 B` | `3,755 B` | **`3,648 B`** | **`-22.40%`** | **`-2.85%`** |
-| [`dao_treasury`](examples/chia_dao_v1/dao_treasury.blue) | `6,156 B` | `4,861 B` | **`4,660 B`** | **`-24.30%`** | **`-4.13%`** |
+| [`dao_gov_tail`](examples/chia_dao_v1/dao_gov_tail.blue) | `750 B` | `568 B` | **`528 B`** | **`-29.60%`** | **`-7.04%`** |
+| [`p2_dao_vault`](examples/chia_dao_v1/p2_dao_vault.blue) | `1,210 B` | `1,021 B` | **`916 B`** | **`-24.30%`** | **`-10.28%`** |
+| [`dao_escrow`](examples/chia_dao_v1/dao_escrow.blue) (`0` `unchecked_cast`s) | `2,550 B` | `2,020 B` | **`1,871 B`** | **`-26.63%`** | **`-7.38%`** |
+| [`dao_proposal`](examples/chia_dao_v1/dao_proposal.blue) | `4,701 B` | `3,755 B` | **`3,481 B`** | **`-25.95%`** | **`-7.30%`** |
+| [`dao_treasury`](examples/chia_dao_v1/dao_treasury.blue) | `6,156 B` | `4,861 B` | **`4,519 B`** | **`-26.59%`** | **`-7.04%`** |
 | [`dao_shrincs_member`](examples/chia_dao_v1/dao_shrincs_member.blue) (Post-Quantum) | `4,846 B` | `3,861 B` | **`3,829 B`** | **`-20.99%`** | **`-0.83%`** |
-| **All 13 Core `chia-dao-v1` Modules** | `31,764 B` | `25,554 B` | **`25,548 B`** | **`-19.57%`** | **`-0.02%`** |
+| **All 13 Core `chia-dao-v1` Modules (`13/13` Wins)** | `31,764 B` | `25,554 B` | **`24,161 B`** | **`-23.94%`** | **`-5.45%`** |
 
 - **Runtime CLVM & Total Mempool Cost (`Exec + 12,000/Byte`):**
   - `dao_mint_eve` (Single Mint): **`-8.97%` raw CLVM exec cost** (`3,980` → `3,623`), **`-9.63%` total mempool cost** vs. Rue `0.13.1` (`100%` byte-for-byte identical consensus conditions).
@@ -74,31 +76,54 @@ cargo run -p blue-cli -- inspect examples/chia_dao_v1/dao_vault_payout.blue
 # 7. Migrate an existing Rue 0.13.x puzzle into idiomatic Blue
 cargo run -p blue-cli -- migrate /path/to/puzzle.rue -o migrated.blue
 
-# 8. Run 3-way consensus benchmark (Chialisp 26 vs. Rue 0.13.1 vs. Blue 0.6.0)
+# 8. Canonically format, lint, run inline clvmr tests, and verify multi-puzzle SpendBundle protocols
+cargo run -p blue-cli -- fmt --check examples/chia_dao_v1
+cargo run -p blue-cli -- lint --deny-warnings examples/chia_dao_v1
+cargo run -p blue-cli -- test examples/chia_dao_v1
+cargo run -p blue-cli -- vp examples/chia_dao_v1
+
+# 9. Run 3-way consensus benchmarks (`chia-dao-v1` and 18-puzzle CHIP-0050/0051/0054 suites)
 cargo run --release -p blue-cli -- bench
+cargo run --release -p blue-cli -- bench --chips
 ```
 
 ---
 
-## Workspace Architecture (`10` Modular Rust Crates)
+## Workspace Architecture (`14` Modular Rust Crates)
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`crates/blue-syntax`](crates/blue-syntax) | Span-tracked lexer, recursive-descent + Pratt expression parser (`needs`, `fails`, `linear`, `verify`, `#[puzzle]`, `#[curried]`), and AST. |
+| [`crates/blue-syntax`](crates/blue-syntax) | Span-tracked lexer (with lossless comment extraction), recursive-descent + Pratt parser (`needs`, `fails`, `linear`, `verify`, `test`, `#[puzzle]`, `#[curried]`, `#[max_cost(N)]`), and AST. |
 | [`crates/blue-types`](crates/blue-types) | Static type checker, transitive Blood capability effect checker (`needs` / `fails`), and lifetime-free linear UTXO capability checker (`SingletonLineage`, `MojoBalance`, `TailMeltAuth`). |
-| [`crates/blue-verify`](crates/blue-verify) | Deterministic Z3 (`:rlimit 500000`) SMT-LIB2 invariant prover and Adversarial Layer-1 `ClvmVal` Crash-Subsumption Prover (eliminating `unchecked_cast` at `0` on-chain bytes). |
-| [`crates/blue-hir`](crates/blue-hir) | High-level IR, compile-time partial `sha256tree` constant folder, single tail-consed `needs` output spine threader, shared `Q_CURRY` combinator, and Kraft Depth-6 Huffman frame lowerer. |
-| [`crates/blue-egraph`](crates/blue-egraph) | Deterministic `BTreeMap` Two-Sorted Evaluated-AST E-Graph Superoptimizer (`7`-byte `(a 2 1)` identity trampolines, totality-guided strict `i` lowering, `(i (not C) T E) -> (i C E T)`, `(sha256 (concat A B)) -> (sha256 A B)`, and Kraft-6 Constant Pool hoisting). |
+| [`crates/blue-verify`](crates/blue-verify) | Deterministic Z3 (`:rlimit 500000`) SMT-LIB2 invariant prover, Z3 `ClvmVal` Fault-Equivalence Guard-Elision Prover, E-Graph Translation Validation Prover, and Pure-Rust `wasm32` algebraic prover. |
+| [`crates/blue-hir`](crates/blue-hir) | High-level IR, partial `sha256tree` constant folder, single-spine `needs` output threader, unified 76-byte `Q_CURRY` combinator, Kraft Depth-6 Huffman frame lowerer, `clvmr` inline `test` runner, and `blue vp` SpendBundle protocol verifier. |
+| [`crates/blue-egraph`](crates/blue-egraph) | Deterministic `BTreeMap` Two-Sorted Evaluated-AST E-Graph Superoptimizer (`7`-byte `(a 2 1)` identity trampolines, totality-guided strict `i` lowering, variadic `sha256`/`concat` constant coalescing, small-preimage digest compression, and Kraft-6 `(CODE . POOL)` hoisting). |
 | [`crates/blue-clvm`](crates/blue-clvm) | Closed-form `O(1)` path composition, Kraft-invariant Depth-6 Length-Limited Huffman packer, `sha256tree` `mod_hash`, standard `curry`, and `clvmr 0.22.0` `ChiaDialect` profiler. |
 | [`crates/blue-store`](crates/blue-store) | Domain-separated `SHA-256` content-addressed Merkle compilation & Z3 proof certificate store (`.blue-cache/`). |
-| [`crates/blue-codegen`](crates/blue-codegen) | Unified Dual-Target Driver & Clear-Signing Codegen: `<name>.driver.rs`, `<name>.driver.ts` (zero-dependency), and `<name>.abi.json` (`SEP-2640` & `CHIP-0043`). |
+| [`crates/blue-codegen`](crates/blue-codegen) | Unified Dual-Target Driver & Clear-Signing Codegen: `<name>.driver.rs`, `<name>.driver.ts` (zero-dependency), and `<name>.abi.json` (`SEP-2640` & `CHIP-0043` with Z3 translation proof receipts). |
 | [`crates/blue-migrate`](crates/blue-migrate) | Automated `.rue` → `.blue` AST-to-AST source migrator (`blue migrate`), inferring `needs`/`fails`, `#[curried]`, and upgrading `unchecked_cast` to Z3 crash-subsumed guards. |
-| [`crates/blue-cli`](crates/blue-cli) | `blue` CLI binary (`check`, `verify`, `build`, `inspect`, `profile`, `migrate`, `bench`). |
+| [`crates/blue-fmt`](crates/blue-fmt) | Lossless comment-preserving canonical `.blue` code formatter (`blue fmt` / `blue fmt --check`) with fail-closed AST round-trip verification. |
+| [`crates/blue-lint`](crates/blue-lint) | Chia consensus security, least-authority `needs` hygiene, replay-anchor, and Kraft Depth-6 mempool-cliff linter (`blue lint`). |
+| [`crates/blue-lsp`](crates/blue-lsp) | Language Server Protocol (`LSP 3.17`) server (`blue-lsp`) providing real-time diagnostics, context-aware auto-suggestions (`textDocument/completion`), active parameter hints (`signatureHelp`), quick-fix code actions, semantic tokens, Z3/mempool cost hovers, formatting, and symbol navigation for [`editors/oh-my-pi`](editors/oh-my-pi) (`oh-my-pi` / `omp`), [`editors/vim`](editors/vim) (`vi`, `Vim` & `Neovim`), and [`editors/vscode`](editors/vscode) (VS Code, Antigravity & Cursor). |
+| [`crates/blue-wasm`](crates/blue-wasm) | WebAssembly (`wasm32-unknown-unknown`) in-browser compiler, `clvmr 0.22.0` profiler, formatter, linter, test runner, and Rue migrator powering `verify.proven.blue`. |
+| [`crates/blue-cli`](crates/blue-cli) | `blue` CLI binary (`check`, `fmt`, `lint`, `test`, `verify`, `vp`, `build`, `inspect`, `profile`, `migrate`, `bench`). |
 
 ---
 
-## Documentation & Community
+## IDE & Editor Integrations (`oh-my-pi`, `vi` / `Vim` / `Neovim`, VS Code)
 
+| Editor / IDE | Package | Setup & Capabilities |
+| :--- | :--- | :--- |
+| **`oh-my-pi` (`omp`)** | [`editors/oh-my-pi`](editors/oh-my-pi) | `bash editors/oh-my-pi/install.sh` — Registers `blue-lsp` in `~/.omp/agent/lsp.json` (auto-suggestions, hovers, code actions, semantic tokens, and post-hashline-edit diagnostics), installs 6 native `omp` tools (`blue_check`, `blue_verify_z3`, `blue_profile_mempool`, `blue_test`, `blue_format`, `blue_migrate_rue`), Tree-sitter `highlights.scm` + `ast-grep` rules, the `proven-blue` TUI theme, and all 5 `SEP-2640` `SKILL.md` playbooks. |
+| **`vi`, `Vim` & `Neovim`** | [`editors/vim`](editors/vim) | `bash editors/vim/install.sh` — Zero-plugin `syntax/blue.vim`, `indent/blue.vim`, `<C-x><C-o>` `omnifunc` auto-suggestions (`autoload/blue.vim`), `:make` Quickfix (`compiler/blue.vim`), Universal Ctags (`Ctrl-]` in classic `vi`), and `require("blue_nvim").setup()` native Neovim `blue-lsp` integration. |
+| **VS Code / Antigravity / Cursor** | [`editors/vscode`](editors/vscode) | TextMate grammar (`blue.tmLanguage.json`), bracket/comment configuration, and automatic `blue-lsp` client activation on `.blue` workspaces. |
+
+---
+
+## Documentation, Agent Skills & Community
+
+- [MCP 2.0 (`SEP-2640`) Downloadable Agent Skills (`skills/`)](skills/) — `blue-smart-contracts`, `blue-security-and-z3-verification`, `blue-clvm-cost-superoptimization`, `blue-chip-action-layer-dapps`, and `blue-migration-from-chialisp-and-rue`
+- [Chia Ecosystem CHIPs 3-Way Benchmarks (`CHIP-0050`, `CHIP-0051`, `CHIP-0054`)](examples/chips/README.md)
 - [Compiler Internals & Mathematical Proofs Guide](docs/COMPILER_INTERNALS.md)
 - [Architecture & Design Decision Ledger (`D1`–`D8`)](docs/ARCHITECTURE_DECISIONS.md)
 - [Contributing Guide](CONTRIBUTING.md)

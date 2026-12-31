@@ -34,10 +34,10 @@ We treat the following classes of defects as high/critical severity:
 
 **Please do NOT open a public GitHub issue or pull request for suspected consensus, verifier, or soundness vulnerabilities.**
 
-Instead, report security vulnerabilities privately via email to:
+Report security vulnerabilities privately via [GitHub Private Vulnerability Reporting](https://github.com/dcarrith/blue-lang/security/advisories/new):
 
-- **Email:** `security@cerebreal.ai`
-- **Subject:** `[SECURITY][blue-lang] <brief summary>`
+- **Advisory Portal:** `https://github.com/dcarrith/blue-lang/security/advisories/new`
+- **Summary Prefix:** `[SECURITY][Blue] <brief summary>`
 
 Please include:
 1. A minimal `.blue` reproduction program (and adversarial CLVM solution hex, if applicable).

@@ -1,4 +1,4 @@
-//! Recursive-Descent & Pratt Expression Parser for `blue-lang`.
+//! Recursive-Descent & Pratt Expression Parser for Blue.
 
 use crate::ast::*;
 use crate::lexer::{tokenize, Token, TokenKind};
@@ -99,12 +99,29 @@ impl Parser {
         let start_span = self.span();
         let mut is_puzzle = false;
         let mut abi = PuzzleAbi::ChiaStandard;
+        let mut max_cost: Option<u64> = None;
+        let mut should_fail = false;
 
-        // Parse attributes `#[puzzle]`, `#[abi(packed)]`, `#[abi(chia_standard)]`
+        // Parse attributes `#[puzzle]`, `#[abi(packed)]`, `#[abi(chia_standard)]`, `#[max_cost(N)]`, `#[should_fail]`
         while self.eat(&TokenKind::HashBracket) {
             let attr_name = self.expect_ident()?;
             match attr_name.as_str() {
                 "puzzle" => is_puzzle = true,
+                "should_fail" => should_fail = true,
+                "max_cost" => {
+                    self.expect(&TokenKind::LParen)?;
+                    let tok = self.advance();
+                    match tok.kind {
+                        TokenKind::IntLit(v) if v >= 0 => max_cost = Some(v as u64),
+                        other => {
+                            return Err(format!(
+                                "expected non-negative integer in #[max_cost(...)], found {other:?} at {}:{}",
+                                tok.span.line, tok.span.col
+                            ));
+                        }
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                }
                 "abi" => {
                     self.expect(&TokenKind::LParen)?;
                     let mode = self.expect_ident()?;
@@ -255,6 +272,8 @@ impl Parser {
                 let body = self.parse_block()?;
                 Ok(Item::Test(TestDecl {
                     name,
+                    should_fail,
+                    max_cost,
                     body,
                     span: start_span,
                 }))
@@ -291,6 +310,7 @@ impl Parser {
                     ret_ty,
                     needs,
                     fails,
+                    max_cost,
                     body,
                     span: start_span,
                 }))

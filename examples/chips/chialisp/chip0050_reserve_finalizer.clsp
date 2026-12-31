@@ -1,0 +1,58 @@
+(mod (
+    ACTION_LAYER_MOD_HASH
+    RESERVE_FULL_PH
+    RESERVE_INNER_PH
+    HINT
+    FINALIZER_SELF_HASH
+    merkle_root
+    initial_state
+    new_state
+    conditions
+    reserve_parent_id
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (defun split_reserve_conds (conds reserve_recreate)
+    (if conds
+        (assign
+          cur (f conds)
+          rest_split (split_reserve_conds (r conds) reserve_recreate)
+          (if (= (f cur) RESERVE_COND_TAG)
+              (c (f rest_split) (c (r cur) (r rest_split)))
+              (c (c cur (f rest_split)) (r rest_split))
+          )
+        )
+        (c () (list reserve_recreate))
+    )
+  )
+
+  (assign
+    old_reserve_amt (f initial_state)
+    new_reserve_amt (f new_state)
+    reserve_recreate (list CREATE_COIN RESERVE_INNER_PH new_reserve_amt (list RESERVE_INNER_PH))
+    split (split_reserve_conds conditions reserve_recreate)
+    singleton_conds (f split)
+    reserve_conds (r split)
+    delegated_ph (sha256tree_pair H_ONE (sha256tree reserve_conds))
+    reserve_coin_id (coinid reserve_parent_id RESERVE_FULL_PH old_reserve_amt)
+    next_inner_ph (curry_hashes_inline
+      ACTION_LAYER_MOD_HASH
+      (list
+        FINALIZER_SELF_HASH
+        (sha256tree_atom merkle_root)
+        (sha256tree new_state)
+      )
+    )
+    (if (> new_reserve_amt -1)
+        (c
+          (list CREATE_COIN next_inner_ph 1 (list HINT))
+          (c
+            (list SEND_MESSAGE MSG_PUZZLE_TO_COIN delegated_ph reserve_coin_id)
+            singleton_conds
+          )
+        )
+        (x)
+    )
+  )
+)

@@ -1,0 +1,31 @@
+(mod (
+    HANDLE_SLOT_1ST_HASH
+    (ephemeral . state)
+    slot_counter
+    handle_hash
+    left_key
+    right_key
+    expiration
+    owner_launcher_id
+    resolved_launcher_id
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if (> slot_counter -1)
+      (assign
+        body_tail (list (c handle_hash (c left_key right_key)) (c expiration (c owner_launcher_id resolved_launcher_id)))
+        old_slot_hash (sha256tree (c slot_counter body_tail))
+        new_slot_hash (sha256tree (c (+ slot_counter 1) body_tail))
+        (c
+          (c ephemeral state)
+          (list
+            (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_slot_hash (slot_puzzle_hash HANDLE_SLOT_1ST_HASH old_slot_hash))
+            (list CREATE_COIN (slot_puzzle_hash HANDLE_SLOT_1ST_HASH new_slot_hash) 0 (list resolved_launcher_id))
+            (list CREATE_PUZZLE_ANNOUNCEMENT (concat "o" old_slot_hash))
+          )
+        )
+      )
+      (x)
+  )
+)

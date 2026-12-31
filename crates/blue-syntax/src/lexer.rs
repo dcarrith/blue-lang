@@ -1,6 +1,13 @@
-//! Span-tracked Lexer for `blue-lang`.
+//! Span-tracked Lexer for Blue (with lossless comment extraction for `blue fmt`).
 
 use crate::ast::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub text: String,
+    pub is_block: bool,
+    pub span: Span,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
@@ -91,11 +98,16 @@ pub struct Token {
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    Ok(tokenize_with_comments(src)?.0)
+}
+
+pub fn tokenize_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Comment>), String> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
     let mut col = 1usize;
     let mut tokens = Vec::new();
+    let mut comments = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -112,13 +124,30 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
 
         // Line comments `//`
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let c_start = i;
+            let c_line = line;
+            let c_col = col;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
+                col += 1;
             }
+            comments.push(Comment {
+                text: src[c_start..i].to_string(),
+                is_block: false,
+                span: Span {
+                    start: c_start,
+                    end: i,
+                    line: c_line,
+                    col: c_col,
+                },
+            });
             continue;
         }
         // Block comments `/* ... */`
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let c_start = i;
+            let c_line = line;
+            let c_col = col;
             i += 2;
             col += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
@@ -132,6 +161,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             }
             i = (i + 2).min(bytes.len());
             col += 2;
+            comments.push(Comment {
+                text: src[c_start..i].to_string(),
+                is_block: true,
+                span: Span {
+                    start: c_start,
+                    end: i,
+                    line: c_line,
+                    col: c_col,
+                },
+            });
             continue;
         }
 
@@ -381,5 +420,5 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             col,
         },
     });
-    Ok(tokens)
+    Ok((tokens, comments))
 }

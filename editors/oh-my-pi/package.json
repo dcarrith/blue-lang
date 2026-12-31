@@ -1,0 +1,22 @@
+{
+  "name": "@proven-blue/omp-extension",
+  "version": "0.8.0",
+  "description": "Official oh-my-pi (omp) IDE integration for Blue (proven.blue): blue-lsp wiring, Z3 formal verification, Chia CLVM mempool cost profiling, Tree-sitter highlights, ast-grep rules, and Rue migration tools.",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://proven.blue",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dcarrith/blue-lang.git",
+    "directory": "editors/oh-my-pi"
+  },
+  "type": "module",
+  "main": "./src/index.ts",
+  "omp": {
+    "extensions": ["./src/index.ts"],
+    "lsp": "./lsp.json",
+    "themes": ["./themes/proven-blue.json"]
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  }
+}

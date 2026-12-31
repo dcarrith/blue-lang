@@ -1,0 +1,30 @@
+// CHIP-0050: Default Action Layer Finalizer (Blue 0.8.0)
+verify singleton_odd_amount_invariant(singleton_amt: Int) {
+    assume singleton_amt == 1;
+    assert singleton_amt % 2 == 1;
+}
+
+#[puzzle]
+#[max_cost(6000000)]
+export fn chip0050_default_finalizer(
+    #[curried] action_layer_mod_hash: Bytes32,
+    #[curried] hint: Bytes32,
+    #[curried] finalizer_self_hash: Bytes32,
+    merkle_root: Bytes32,
+    _initial_state: Any,
+    new_state: Any,
+    conditions: List<Condition>,
+    finalizer_solution: Any,
+) -> List<Condition>
+  needs { Ledger.CreateCoin }
+  fails { UnexpectedFinalizerSolution } {
+    assert finalizer_solution is nil, UnexpectedFinalizerSolution;
+    let next_inner_ph = curry_tree_hash(
+        action_layer_mod_hash,
+        [finalizer_self_hash, tree_hash_atom(merkle_root), tree_hash(new_state)],
+    );
+    return [
+        CreateCoin { puzzle_hash: next_inner_ph, amount: 1, memos: Memos { value: [hint] } },
+        ...conditions,
+    ];
+}

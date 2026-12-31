@@ -1,0 +1,83 @@
+(mod (
+    FINALIZER
+    MERKLE_ROOT
+    STATE
+    puzzles
+    selectors_and_proofs
+    solutions
+    finalizer_solution
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (defun merkle_root_from_proof (leaf_hash path_bits siblings)
+    (if siblings
+        (merkle_root_from_proof
+          (if (logand path_bits 1)
+              (sha256 2 (f siblings) leaf_hash)
+              (sha256 2 leaf_hash (f siblings))
+          )
+          (ash path_bits -1)
+          (r siblings)
+        )
+        leaf_hash
+    )
+  )
+
+  (defun contains_selector (sel seen)
+    (if seen
+        (if (= sel (f seen))
+            1
+            (contains_selector sel (r seen))
+        )
+        0
+    )
+  )
+
+  (defun append_conds (xs ys)
+    (if xs
+        (c (f xs) (append_conds (r xs) ys))
+        ys
+    )
+  )
+
+  (defun run_actions (merkle_root puzzles sel_proofs sols seen eph st acc_conds)
+    (if sel_proofs
+        (assign
+          entry (f sel_proofs)
+          sel (f entry)
+          proof (r entry)
+          action_puz (a sel puzzles)
+          verified (if proof
+                       (= (merkle_root_from_proof (sha256tree action_puz) (f proof) (r proof)) merkle_root)
+                       (contains_selector sel seen)
+                   )
+          action_out (if verified
+                         (a action_puz (c (c eph st) (f sols)))
+                         (x)
+                     )
+          next_pair (f action_out)
+          action_conds (r action_out)
+          (run_actions
+            merkle_root
+            puzzles
+            (r sel_proofs)
+            (r sols)
+            (c sel seen)
+            (f next_pair)
+            (r next_pair)
+            (append_conds action_conds acc_conds)
+          )
+        )
+        (list st acc_conds)
+    )
+  )
+
+  (if selectors_and_proofs
+      (assign
+        res (run_actions MERKLE_ROOT puzzles selectors_and_proofs solutions () () STATE ())
+        (a FINALIZER (list MERKLE_ROOT STATE (f res) (f (r res)) finalizer_solution))
+      )
+      (x)
+  )
+)

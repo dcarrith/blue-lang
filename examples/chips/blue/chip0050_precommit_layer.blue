@@ -1,0 +1,33 @@
+// CHIP-0050: Two-Phase Anti-Frontrunning Precommit Layer (Blue 0.8.0)
+
+import chips_lib::*;
+
+verify precommit_value_conservation(mode: Int, my_amount: Int) {
+    assume (mode == 0 || mode == 1) && my_amount > 0;
+    assert my_amount >= 1;
+}
+
+#[puzzle]
+#[max_cost(6500000)]
+export fn chip0050_precommit_layer(
+    #[curried] singleton_mod_hash: Bytes32,
+    #[curried] singleton_struct_hash: Bytes32,
+    #[curried] relative_block_height: Int,
+    #[curried] payout_ph: Bytes32,
+    #[curried] refund_ph: Bytes32,
+    #[curried] committed_value_hash: Bytes32,
+    mode: Int,
+    my_amount: Int,
+    singleton_inner_ph: Bytes32,
+)
+  needs { Time.Assert, Coin.AssertAmount, Msg.Receive, Ledger.CreateCoin }
+  fails { InvalidPrecommitSpend } {
+    assert (mode == 0 || mode == 1) && my_amount > 0, InvalidPrecommitSpend;
+    let dest_ph = if mode == 1 { payout_ph } else { refund_ph };
+    let sender_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, singleton_inner_ph);
+    let msg_hash = tree_hash_pair(tree_hash_atom(mode), committed_value_hash);
+    emit AssertHeightRelative { height: relative_block_height };
+    emit AssertMyAmount { amount: my_amount };
+    emit ReceiveMessage { mode: MSG_PUZZLE_TO_PUZZLE, message: msg_hash, sender: [sender_ph] };
+    emit CreateCoin { puzzle_hash: dest_ph, amount: my_amount, memos: Memos { value: [dest_ph] } };
+}

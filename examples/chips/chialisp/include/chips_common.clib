@@ -1,0 +1,73 @@
+;; ============================================================================
+;; chips_common.clib — Clean-Room MIT/Apache-2.0 Shared Chialisp Helpers
+;; Specifications: CHIP-0050, CHIP-0051, CHIP-0054 (CC0-1.0)
+;; ============================================================================
+(
+  (defconstant CREATE_COIN 51)
+  (defconstant CREATE_COIN_ANNOUNCEMENT 60)
+  (defconstant ASSERT_COIN_ANNOUNCEMENT 61)
+  (defconstant CREATE_PUZZLE_ANNOUNCEMENT 62)
+  (defconstant ASSERT_PUZZLE_ANNOUNCEMENT 63)
+  (defconstant SEND_MESSAGE 66)
+  (defconstant RECEIVE_MESSAGE 67)
+  (defconstant ASSERT_MY_COIN_ID 70)
+  (defconstant ASSERT_MY_PARENT_ID 71)
+  (defconstant ASSERT_MY_PUZZLEHASH 72)
+  (defconstant ASSERT_MY_AMOUNT 73)
+  (defconstant ASSERT_SECONDS_RELATIVE 80)
+  (defconstant ASSERT_SECONDS_ABSOLUTE 81)
+  (defconstant ASSERT_HEIGHT_RELATIVE 82)
+  (defconstant ASSERT_HEIGHT_ABSOLUTE 83)
+  (defconstant ASSERT_BEFORE_SECONDS_ABSOLUTE 85)
+  (defconstant ASSERT_BEFORE_HEIGHT_ABSOLUTE 87)
+
+  (defconstant MSG_PUZZLE_TO_PUZZLE 18) ;; 0x12
+  (defconstant MSG_PUZZLE_TO_COIN 23)   ;; 0x17
+  (defconstant RESERVE_COND_TAG -42)
+  (defconstant BPS_DENOM 10000)
+  (defun-inline h_op_a () (sha256 0x0102))
+  (defun-inline h_op_q () (sha256 0x0101))
+  (defun-inline h_op_c () (sha256 0x0104))
+  (defconst H_ONE (sha256 0x0101))
+  (defconst H_NIL (sha256 1 ()))
+
+  (defun-inline sha256tree_atom (x)
+    (sha256 1 x)
+  )
+
+  (defun-inline sha256tree_pair (l r)
+    (sha256 2 l r)
+  )
+
+  (defun sha256tree (x)
+    (if (l x)
+        (sha256 2 (sha256tree (f x)) (sha256tree (r x)))
+        (sha256 1 x)
+    )
+  )
+
+  (defun curry_env_hash (args)
+    (if args
+        (sha256 2 (h_op_c)
+          (sha256 2
+            (sha256 2 (h_op_q) (f args))
+            (sha256 2 (curry_env_hash (r args)) H_NIL)
+          )
+        )
+        (h_op_q)
+    )
+  )
+
+  (defun curry_hashes_inline (mod_hash args)
+    (sha256 2 (h_op_a)
+      (sha256 2
+        (sha256 2 (h_op_q) mod_hash)
+        (sha256 2 (curry_env_hash args) H_NIL)
+      )
+    )
+  )
+
+  (defun slot_puzzle_hash (slot_1st_curry_hash value_hash)
+    (curry_hashes_inline slot_1st_curry_hash (list (sha256tree_atom value_hash)))
+  )
+)

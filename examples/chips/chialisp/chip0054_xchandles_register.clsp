@@ -1,0 +1,66 @@
+(mod (
+    PRECOMMIT_1ST_HASH
+    HANDLE_SLOT_1ST_HASH
+    (ephemeral . (cat_maker_ph pricing_ph expired_pricing_ph))
+    handle
+    buy_time
+    num_periods
+    pricing_puzzle
+    left_counter
+    left_key
+    left_left
+    left_exp
+    left_data
+    right_counter
+    right_key
+    right_right
+    right_exp
+    right_data
+    owner_launcher_id
+    resolved_launcher_id
+    owner_ph
+    refund_ph_hash
+    secret
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (assign
+    handle_hash (sha256tree_atom handle)
+    (if (all
+          (>s handle_hash left_key)
+          (>s right_key handle_hash)
+          (= (sha256tree pricing_puzzle) pricing_ph)
+        )
+        (assign
+          price_out (a pricing_puzzle (list buy_time 0 handle num_periods))
+          price (f price_out)
+          reg_time (r price_out)
+          expiration (+ buy_time reg_time)
+          commit_val_hash (sha256tree (list handle_hash owner_launcher_id resolved_launcher_id price secret))
+          precommit_ph (curry_hashes_inline PRECOMMIT_1ST_HASH (list refund_ph_hash (sha256tree_atom commit_val_hash)))
+          precommit_msg (sha256tree_pair H_ONE commit_val_hash)
+          old_left_hash (sha256tree (list left_counter (c left_key (c left_left right_key)) (c left_exp left_data)))
+          old_right_hash (sha256tree (list right_counter (c right_key (c left_key right_right)) (c right_exp right_data)))
+          new_left_hash (sha256tree (list (+ left_counter 1) (c left_key (c left_left handle_hash)) (c left_exp left_data)))
+          new_slot_hash (sha256tree (list 0 (c handle_hash (c left_key right_key)) (c expiration (c owner_launcher_id resolved_launcher_id))))
+          new_right_hash (sha256tree (list (+ right_counter 1) (c right_key (c handle_hash right_right)) (c right_exp right_data)))
+          (c
+            (c ephemeral (list cat_maker_ph pricing_ph expired_pricing_ph))
+            (list
+              (list ASSERT_SECONDS_ABSOLUTE buy_time)
+              (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE precommit_msg precommit_ph)
+              (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_left_hash (slot_puzzle_hash HANDLE_SLOT_1ST_HASH old_left_hash))
+              (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_right_hash (slot_puzzle_hash HANDLE_SLOT_1ST_HASH old_right_hash))
+              (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE (concat "a" precommit_ph) owner_ph)
+              (list CREATE_COIN (slot_puzzle_hash HANDLE_SLOT_1ST_HASH new_left_hash) 0 (list owner_ph))
+              (list CREATE_COIN (slot_puzzle_hash HANDLE_SLOT_1ST_HASH new_slot_hash) 0 (list owner_ph))
+              (list CREATE_COIN (slot_puzzle_hash HANDLE_SLOT_1ST_HASH new_right_hash) 0 (list owner_ph))
+              (list CREATE_PUZZLE_ANNOUNCEMENT (concat "r" precommit_ph))
+            )
+          )
+        )
+        (x)
+    )
+  )
+)

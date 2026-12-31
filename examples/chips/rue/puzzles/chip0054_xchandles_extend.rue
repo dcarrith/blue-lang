@@ -1,0 +1,68 @@
+// CHIP-0054: XCHandles Unexpired Handle Extension Action (Rue 0.13.1)
+import chips_lib::*;
+
+struct RegistryState {
+    cat_maker_ph: Bytes32,
+    pricing_ph: Bytes32,
+    expired_pricing_ph: Bytes32,
+}
+
+export fn main(
+    payout_ph: Bytes32,
+    handle_slot_1st_hash: Bytes32,
+    truths: (Any, RegistryState),
+    handle: String,
+    buy_time: Int,
+    num_periods: Int,
+    pricing_puzzle: fn(bt: Int, ce: Int, h: String, np: Int) -> (Int, Int),
+    slot_counter: Int,
+    left_key: Bytes32,
+    right_key: Bytes32,
+    current_expiration: Int,
+    owner_launcher_id: Bytes32,
+    resolved_launcher_id: Bytes32,
+) -> ((Any, RegistryState), List<Condition>) {
+    let st = truths.rest;
+    assert current_expiration > buy_time && tree_hash(pricing_puzzle) == st.pricing_ph;
+    let price_out = pricing_puzzle(buy_time, current_expiration, handle, num_periods);
+    let price = price_out.first;
+    let reg_time = price_out.rest;
+    let handle_hash = tree_hash_atom(handle);
+    let data = HandleData { owner_launcher_id, resolved_launcher_id };
+    let neighbors = HandleNeighbors { left_value: left_key, right_value: right_key };
+    let old_slot_hash = tree_hash(HandleSlotValue {
+        counter: slot_counter,
+        key_and_neighbors: (handle_hash, neighbors),
+        exp_and_data: (current_expiration, data),
+    });
+    let new_slot_hash = tree_hash(HandleSlotValue {
+        counter: slot_counter + 1,
+        key_and_neighbors: (handle_hash, neighbors),
+        exp_and_data: (current_expiration + reg_time, data),
+    });
+    let pay_msg = "p" + tree_hash_pair(handle_hash, hash_int(price));
+    let ann_msg = "e" + tree_hash_pair(hash_int(price), handle_hash);
+    (
+        (truths.first, st),
+        [
+            AssertSecondsAbsolute { seconds: buy_time },
+            AssertBeforeSecondsAbsolute { seconds: current_expiration },
+            ReceiveMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: pay_msg,
+                sender: [payout_ph],
+            },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_slot_hash,
+                receiver: [slot_puzzle_hash(handle_slot_1st_hash, old_slot_hash)],
+            },
+            CreateCoin {
+                puzzle_hash: slot_puzzle_hash(handle_slot_1st_hash, new_slot_hash),
+                amount: 0,
+                memos: Memos { value: [payout_ph] },
+            },
+            CreatePuzzleAnnouncement { message: ann_msg },
+        ],
+    )
+}

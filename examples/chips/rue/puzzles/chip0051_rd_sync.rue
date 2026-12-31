@@ -1,0 +1,34 @@
+// CHIP-0051: Reward Distributor Continuous Per-Second Sync Action (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    truths: (Any, DistributorState),
+    update_time: Int,
+) -> ((Any, DistributorState), List<Condition>) {
+    let st = truths.rest;
+    assert update_time > st.last_update && !(update_time > st.epoch_end);
+    let elapsed = update_time - st.last_update;
+    let window = st.epoch_end - st.last_update;
+    let per_share = if st.active_shares > 0 {
+        (st.remaining_rewards * elapsed) / (st.active_shares * window)
+    } else {
+        0
+    };
+    let distributed = per_share * st.active_shares;
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount,
+        cumulative_payout: st.cumulative_payout + per_share,
+        remaining_rewards: st.remaining_rewards - distributed,
+        active_shares: st.active_shares,
+        last_update: update_time,
+        epoch_end: st.epoch_end,
+    };
+    let ann = "s" + tree_hash_pair(hash_int(update_time), hash_int(st.epoch_end));
+    (
+        (truths.first, new_state),
+        [
+            AssertSecondsAbsolute { seconds: update_time },
+            CreatePuzzleAnnouncement { message: ann },
+        ],
+    )
+}

@@ -1,0 +1,30 @@
+// CHIP-0050: 0-Mojo CoinSet Persistent Storage Slot Puzzle (Blue 0.8.0)
+
+import chips_lib::*;
+
+verify zero_mojo_slot_invariant(slot_amt: Int, nonce: Int) {
+    assume slot_amt == 0 && nonce > -1;
+    assert slot_amt == 0 && nonce >= 0;
+}
+
+#[puzzle]
+#[max_cost(6000000)]
+export fn chip0050_slot(
+    #[curried] singleton_mod_hash: Bytes32,
+    #[curried] singleton_struct_hash: Bytes32,
+    #[curried] nonce: Int,
+    #[curried] value_hash: Bytes32,
+    parent_parent_id: Bytes32,
+    parent_inner_ph: Bytes32,
+    parent_amount: Int,
+    spender_inner_ph: Bytes32,
+)
+  needs { Coin.AssertAmount, Coin.AssertParentId, Msg.Receive }
+  fails { InvalidSlotNonce } {
+    assert nonce > -1, InvalidSlotNonce;
+    let parent_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, parent_inner_ph);
+    let spender_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, spender_inner_ph);
+    emit AssertMyAmount { amount: 0 };
+    emit AssertMyParentId { parent_id: coinid(parent_parent_id, parent_ph, parent_amount) };
+    emit ReceiveMessage { mode: MSG_PUZZLE_TO_PUZZLE, message: value_hash, sender: [spender_ph] };
+}

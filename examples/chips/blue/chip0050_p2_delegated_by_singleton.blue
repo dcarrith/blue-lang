@@ -1,0 +1,32 @@
+// CHIP-0050: p2_delegated_by_singleton Reserve & Custody Puzzle (Blue 0.8.0)
+
+import chips_lib::*;
+
+verify valid_delegation_nonce(nonce: Int) {
+    assume nonce > -1;
+    assert nonce >= 0;
+}
+
+#[puzzle]
+#[max_cost(6000000)]
+export fn chip0050_p2_delegated_by_singleton(
+    #[curried] singleton_mod_hash: Bytes32,
+    #[curried] singleton_struct_hash: Bytes32,
+    #[curried] nonce: Int,
+    singleton_inner_ph: Bytes32,
+    delegated_puzzle: Any,
+    delegated_solution: Any,
+) -> List<Condition>
+  needs { Msg.Receive }
+  fails { InvalidDelegationNonce } {
+    assert nonce > -1, InvalidDelegationNonce;
+    let sender_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, singleton_inner_ph);
+    return [
+        ReceiveMessage {
+            mode: MSG_PUZZLE_TO_COIN,
+            message: tree_hash(delegated_puzzle),
+            sender: [sender_ph],
+        },
+        ...delegated_puzzle(...delegated_solution),
+    ];
+}

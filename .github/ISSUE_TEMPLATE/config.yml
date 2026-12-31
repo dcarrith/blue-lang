@@ -1,11 +1,11 @@
 blank_issues_enabled: true
 contact_links:
   - name: Private Security & Consensus Soundness Disclosure
-    url: https://github.com/dcarrith/blue-lang/blob/main/SECURITY.md
-    about: Report compiler soundness, Z3 guard-erasure, or CLVM codegen vulnerabilities privately to security@cerebreal.ai
-  - name: Blue Language Documentation & Compiler Reference
-    url: https://blue-lang.dev/docs/
+    url: https://github.com/dcarrith/blue-lang/security/advisories/new
+    about: Report compiler soundness, Z3 guard-erasure, or CLVM codegen vulnerabilities privately via GitHub Security Advisories
+  - name: Learn Blue — Language Documentation & Compiler Reference
+    url: https://learn.proven.blue/
     about: Read the Blue language specification, compiler concepts guide, and Rue migration handbook
-  - name: Interactive Blue Playground & CLVM Profiler
-    url: https://code.blue-lang.dev
-    about: Compile, migrate, and profile Blue puzzles interactively in the browser
+  - name: Verify Blue — Interactive Verifier & CLVM Profiler
+    url: https://verify.proven.blue
+    about: Verify, compile, migrate, and profile Blue puzzles interactively in the browser

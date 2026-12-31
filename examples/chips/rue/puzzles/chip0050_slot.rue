@@ -1,0 +1,26 @@
+// CHIP-0050: 0-Mojo CoinSet Persistent Storage Slot Puzzle (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    singleton_mod_hash: Bytes32,
+    singleton_struct_hash: Bytes32,
+    nonce: Int,
+    value_hash: Bytes32,
+    parent_parent_id: Bytes32,
+    parent_inner_ph: Bytes32,
+    parent_amount: Int,
+    spender_inner_ph: Bytes32,
+) -> List<Condition> {
+    assert nonce > -1;
+    let parent_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, parent_inner_ph);
+    let spender_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, spender_inner_ph);
+    [
+        AssertMyAmount { amount: 0 },
+        AssertMyParentId { parent_id: coinid(parent_parent_id, parent_ph, parent_amount) },
+        ReceiveMessage {
+            mode: MSG_PUZZLE_TO_PUZZLE,
+            message: value_hash,
+            sender: [spender_ph],
+        },
+    ]
+}

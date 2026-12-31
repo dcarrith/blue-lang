@@ -1,0 +1,63 @@
+(mod (
+    RELATIVE_BLOCK_HEIGHT
+    HANDLE_SLOT_1ST_HASH
+    UPDATE_SLOT_1ST_HASH
+    (ephemeral . state)
+    is_execute
+    slot_counter
+    handle_hash
+    left_key
+    right_key
+    expiration
+    old_owner_id
+    old_resolved_id
+    new_owner_id
+    new_resolved_id
+    owner_ph
+    new_owner_ph
+    height_anchor
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (assign
+    old_slot_hash (sha256tree (list slot_counter (c handle_hash (c left_key right_key)) (c expiration (c old_owner_id old_resolved_id))))
+    exec_height (if (= is_execute 1) height_anchor (+ height_anchor RELATIVE_BLOCK_HEIGHT))
+    update_val_hash (sha256tree (c (c owner_ph exec_height) (c handle_hash (c new_owner_id new_resolved_id))))
+    update_slot_ph (slot_puzzle_hash UPDATE_SLOT_1ST_HASH update_val_hash)
+    (if (= is_execute 0)
+        (assign
+          same_slot_hash (sha256tree (list (+ slot_counter 1) (c handle_hash (c left_key right_key)) (c expiration (c old_owner_id old_resolved_id))))
+          (c
+            (c ephemeral state)
+            (list
+              (list ASSERT_BEFORE_SECONDS_ABSOLUTE expiration)
+              (list ASSERT_BEFORE_HEIGHT_ABSOLUTE height_anchor)
+              (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE (concat "i" update_val_hash) owner_ph)
+              (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_slot_hash (slot_puzzle_hash HANDLE_SLOT_1ST_HASH old_slot_hash))
+              (list CREATE_COIN (slot_puzzle_hash HANDLE_SLOT_1ST_HASH same_slot_hash) 0 (list owner_ph))
+              (list CREATE_COIN update_slot_ph 0 (list owner_ph))
+            )
+          )
+        )
+        (if (= is_execute 1)
+            (assign
+              updated_slot_hash (sha256tree (list (+ slot_counter 1) (c handle_hash (c left_key right_key)) (c expiration (c new_owner_id new_resolved_id))))
+              (c
+                (c ephemeral state)
+                (list
+                  (list ASSERT_BEFORE_SECONDS_ABSOLUTE expiration)
+                  (list ASSERT_HEIGHT_ABSOLUTE exec_height)
+                  (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE (concat "u" update_val_hash) owner_ph)
+                  (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE (concat "o" update_val_hash) new_owner_ph)
+                  (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE update_val_hash update_slot_ph)
+                  (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_slot_hash (slot_puzzle_hash HANDLE_SLOT_1ST_HASH old_slot_hash))
+                  (list CREATE_COIN (slot_puzzle_hash HANDLE_SLOT_1ST_HASH updated_slot_hash) 0 (list new_owner_ph))
+                )
+              )
+            )
+            (x)
+        )
+    )
+  )
+)

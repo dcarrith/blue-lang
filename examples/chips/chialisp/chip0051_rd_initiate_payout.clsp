@@ -1,0 +1,48 @@
+(mod (
+    ENTRY_SLOT_1ST_HASH
+    PAYOUT_THRESHOLD
+    PRECISION
+    (ephemeral . (reserve_amount cumulative_payout remaining_rewards active_shares last_update epoch_end))
+    slot_counter
+    entry_payout_ph
+    entry_initial_cum_payout
+    entry_shares
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (assign
+    qr (divmod (* entry_shares (- cumulative_payout entry_initial_cum_payout)) PRECISION)
+    payout_amt (f qr)
+    rounding_err (r qr)
+    (if (all (> entry_shares 0) (not (> PAYOUT_THRESHOLD payout_amt)))
+        (assign
+          old_entry_hash (sha256tree (c slot_counter (c entry_payout_ph (c entry_initial_cum_payout entry_shares))))
+          new_entry_hash (sha256tree (c (+ slot_counter 1) (c entry_payout_ph (c cumulative_payout entry_shares))))
+          old_entry_ph (slot_puzzle_hash ENTRY_SLOT_1ST_HASH old_entry_hash)
+          new_entry_ph (slot_puzzle_hash ENTRY_SLOT_1ST_HASH new_entry_hash)
+          new_state (list
+            (- reserve_amount payout_amt)
+            cumulative_payout
+            (+ remaining_rewards rounding_err)
+            active_shares
+            last_update
+            epoch_end
+          )
+          (c
+            (c ephemeral new_state)
+            (list
+              (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_entry_hash old_entry_ph)
+              (list CREATE_COIN new_entry_ph 0 (list entry_payout_ph))
+              (list RESERVE_COND_TAG CREATE_COIN entry_payout_ph payout_amt (list entry_payout_ph))
+              (list
+                CREATE_PUZZLE_ANNOUNCEMENT
+                (concat "p" (sha256tree_pair (sha256tree_atom entry_payout_ph) (sha256tree_atom payout_amt)))
+              )
+            )
+          )
+        )
+        (x)
+    )
+  )
+)

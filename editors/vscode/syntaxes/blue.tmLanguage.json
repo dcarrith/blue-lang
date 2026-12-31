@@ -1,0 +1,67 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Blue",
+  "scopeName": "source.blue",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#strings" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.blue", "match": "//.*$" },
+        { "name": "comment.block.blue", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.blue entity.other.attribute-name.blue",
+          "match": "#\\[[a-zA-Z_][a-zA-Z0-9_]*(?:\\([^\\]]*\\))?\\]"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.blue",
+          "match": "\\b(if|else|for|in|fold|return|emit|consume|assert|fail|assume)\\b"
+        },
+        {
+          "name": "keyword.other.blue",
+          "match": "\\b(import|export|inline|const|struct|linear|type|fn|needs|fails|verify|test|let|is|as)\\b"
+        },
+        {
+          "name": "constant.language.blue",
+          "match": "\\b(nil|true|false)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.blue",
+          "match": "\\b(Int|Bool|Bytes|Bytes32|PublicKey|Any|Condition|List|SingletonLineage|MojoBalance|TailMeltAuth)\\b"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.blue",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.blue", "match": "\\\\." }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.blue", "match": "\\b0[xX][0-9a-fA-F_]+\\b" },
+        { "name": "constant.numeric.integer.blue", "match": "\\b[0-9][0-9_]*\\b" }
+      ]
+    }
+  }
+}

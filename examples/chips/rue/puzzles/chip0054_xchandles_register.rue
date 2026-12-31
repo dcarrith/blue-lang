@@ -1,0 +1,117 @@
+// CHIP-0054: XCHandles Sorted Doubly-Linked Slot Uniqueness Register Action (Rue 0.13.1)
+import chips_lib::*;
+
+struct RegistryState {
+    cat_maker_ph: Bytes32,
+    pricing_ph: Bytes32,
+    expired_pricing_ph: Bytes32,
+}
+
+export fn main(
+    precommit_1st_hash: Bytes32,
+    handle_slot_1st_hash: Bytes32,
+    truths: (Any, RegistryState),
+    handle: String,
+    buy_time: Int,
+    num_periods: Int,
+    pricing_puzzle: fn(bt: Int, ce: Int, h: String, np: Int) -> (Int, Int),
+    left_counter: Int,
+    left_key: Bytes32,
+    left_left: Bytes32,
+    left_exp: Int,
+    left_data: HandleData,
+    right_counter: Int,
+    right_key: Bytes32,
+    right_right: Bytes32,
+    right_exp: Int,
+    right_data: HandleData,
+    owner_launcher_id: Bytes32,
+    resolved_launcher_id: Bytes32,
+    owner_ph: Bytes32,
+    refund_ph_hash: Bytes32,
+    secret: Bytes32,
+) -> ((Any, RegistryState), List<Condition>) {
+    let st = truths.rest;
+    let handle_hash = tree_hash_atom(handle);
+    assert handle_hash > left_key
+        && right_key > handle_hash
+        && tree_hash(pricing_puzzle) == st.pricing_ph;
+    let price_out = pricing_puzzle(buy_time, 0, handle, num_periods);
+    let price = price_out.first;
+    let expiration = buy_time + price_out.rest;
+    let commit_val_hash = tree_hash([handle_hash, owner_launcher_id, resolved_launcher_id, price, secret]);
+    let precommit_ph = curry_tree_hash(precommit_1st_hash, [refund_ph_hash, tree_hash_atom(commit_val_hash)]);
+    let precommit_msg = tree_hash_pair(H_ONE, commit_val_hash);
+
+    let old_left_hash = tree_hash(HandleSlotValue {
+        counter: left_counter,
+        key_and_neighbors: (left_key, HandleNeighbors { left_value: left_left, right_value: right_key }),
+        exp_and_data: (left_exp, left_data),
+    });
+    let old_right_hash = tree_hash(HandleSlotValue {
+        counter: right_counter,
+        key_and_neighbors: (right_key, HandleNeighbors { left_value: left_key, right_value: right_right }),
+        exp_and_data: (right_exp, right_data),
+    });
+    let new_left_hash = tree_hash(HandleSlotValue {
+        counter: left_counter + 1,
+        key_and_neighbors: (left_key, HandleNeighbors { left_value: left_left, right_value: handle_hash }),
+        exp_and_data: (left_exp, left_data),
+    });
+    let new_slot_hash = tree_hash(HandleSlotValue {
+        counter: 0,
+        key_and_neighbors: (handle_hash, HandleNeighbors { left_value: left_key, right_value: right_key }),
+        exp_and_data: (
+            expiration,
+            HandleData { owner_launcher_id, resolved_launcher_id },
+        ),
+    });
+    let new_right_hash = tree_hash(HandleSlotValue {
+        counter: right_counter + 1,
+        key_and_neighbors: (right_key, HandleNeighbors { left_value: handle_hash, right_value: right_right }),
+        exp_and_data: (right_exp, right_data),
+    });
+
+    (
+        (truths.first, st),
+        [
+            AssertSecondsAbsolute { seconds: buy_time },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: precommit_msg,
+                receiver: [precommit_ph],
+            },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_left_hash,
+                receiver: [slot_puzzle_hash(handle_slot_1st_hash, old_left_hash)],
+            },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_right_hash,
+                receiver: [slot_puzzle_hash(handle_slot_1st_hash, old_right_hash)],
+            },
+            ReceiveMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: "a" + precommit_ph,
+                sender: [owner_ph],
+            },
+            CreateCoin {
+                puzzle_hash: slot_puzzle_hash(handle_slot_1st_hash, new_left_hash),
+                amount: 0,
+                memos: Memos { value: [owner_ph] },
+            },
+            CreateCoin {
+                puzzle_hash: slot_puzzle_hash(handle_slot_1st_hash, new_slot_hash),
+                amount: 0,
+                memos: Memos { value: [owner_ph] },
+            },
+            CreateCoin {
+                puzzle_hash: slot_puzzle_hash(handle_slot_1st_hash, new_right_hash),
+                amount: 0,
+                memos: Memos { value: [owner_ph] },
+            },
+            CreatePuzzleAnnouncement { message: "r" + precommit_ph },
+        ],
+    )
+}

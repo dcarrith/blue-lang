@@ -1,0 +1,27 @@
+(mod (
+    SINGLETON_MOD_HASH
+    SINGLETON_STRUCT_HASH
+    NONCE
+    singleton_inner_ph
+    delegated_puzzle
+    delegated_solution
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if (> NONCE -1)
+      (c
+        (list
+          RECEIVE_MESSAGE
+          MSG_PUZZLE_TO_COIN
+          (sha256tree delegated_puzzle)
+          (curry_hashes_inline
+            SINGLETON_MOD_HASH
+            (list SINGLETON_STRUCT_HASH (sha256tree_atom singleton_inner_ph))
+          )
+        )
+        (a delegated_puzzle delegated_solution)
+      )
+      (x)
+  )
+)

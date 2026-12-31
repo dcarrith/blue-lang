@@ -1,0 +1,46 @@
+// ============================================================================
+// chips_lib.blue — Clean-Room MIT/Apache-2.0 Shared Blue 0.8.0 Helpers
+// Specifications: CHIP-0050, CHIP-0051, CHIP-0054 (CC0-1.0)
+// ============================================================================
+export inline const MSG_PUZZLE_TO_PUZZLE: Int = 18;
+export inline const MSG_PUZZLE_TO_COIN: Int = 23;
+export inline const RESERVE_COND_TAG: Int = -42;
+export inline const BPS_DENOM: Int = 10000;
+export inline const H_ONE: Bytes32 = tree_hash_atom(1);
+
+export struct DistributorState {
+    reserve_amount: Int,
+    cumulative_payout: Int,
+    remaining_rewards: Int,
+    active_shares: Int,
+    last_update: Int,
+    epoch_end: Int,
+}
+
+export struct HandleNeighbors {
+    left_value: Bytes32,
+    ...right_value: Bytes32,
+}
+
+export struct HandleData {
+    owner_launcher_id: Bytes32,
+    ...resolved_launcher_id: Bytes32,
+}
+
+export struct HandleSlotValue {
+    counter: Int,
+    key_and_neighbors: (Bytes32, HandleNeighbors),
+    exp_and_data: (Int, HandleData),
+}
+
+export inline fn slot_puzzle_hash(slot_1st_curry_hash: Bytes32, value_hash: Bytes32) -> Bytes32 {
+    return curry_tree_hash(slot_1st_curry_hash, [tree_hash_atom(value_hash)]);
+}
+
+export inline fn singleton_full_ph(
+    singleton_mod_hash: Bytes32,
+    singleton_struct_hash: Bytes32,
+    inner_ph: Bytes32,
+) -> Bytes32 {
+    return curry_tree_hash(singleton_mod_hash, [singleton_struct_hash, tree_hash_atom(inner_ph)]);
+}

@@ -1,0 +1,100 @@
+// CHIP-0054: XCHandles Length/Digit Factor Pricing & 28-Day Dutch Auction Puzzle (Blue 0.8.0)
+verify valid_handle_length_and_positive_periods(len: Int, num_periods: Int, reg_period: Int) {
+    assume len >= 3 && len <= 63 && num_periods >= 1 && reg_period >= 1;
+    assert num_periods * reg_period >= reg_period;
+}
+
+fn scan_handle(
+    s: Bytes,
+    idx: Int,
+    len: Int,
+    has_digit: Int,
+) -> Int
+  fails { InvalidHandleCharacter } {
+    if idx == len {
+        return has_digit;
+    }
+    let ch = s[idx..idx + 1];
+    let is_digit = gt_bytes(ch, "/") && gt_bytes(":", ch);
+    let is_lower = gt_bytes(ch, "`") && gt_bytes("{", ch);
+    assert is_digit || is_lower, InvalidHandleCharacter;
+    let next_digit = if is_digit { 1 } else { has_digit };
+    return scan_handle(s, idx + 1, len, next_digit);
+}
+
+#[puzzle]
+#[max_cost(9000000)]
+export fn chip0054_xchandles_pricing(
+    #[curried] base_price: Int,
+    #[curried] registration_period: Int,
+    #[curried] halving_period: Int,
+    #[curried] start_premium: Int,
+    #[curried] end_value: Int,
+    buy_time: Int,
+    current_expiration: Int,
+    handle: Bytes,
+    num_periods: Int,
+) -> (Int, Int)
+  fails { InvalidHandleLength, InvalidHandleCharacter } {
+    let len = handle.length;
+    assert len > 2 && !(len > 63) && num_periods > 0, InvalidHandleLength;
+    let has_digit = scan_handle(handle, 0, len, 0);
+    let len_factor = if len == 3 {
+        128
+    } else if len == 4 {
+        64
+    } else if len == 5 { 16 } else { 2 };
+    let divisor = if has_digit == 1 { 2 } else { 1 };
+    let unit_price = base_price * len_factor / divisor;
+    let base_total = unit_price * num_periods;
+    let premium = if current_expiration > 0 && buy_time > current_expiration {
+        let halvings = (buy_time - current_expiration) / halving_period;
+        let decayed = if halvings > 28 { 0 } else { start_premium >> halvings };
+        if decayed > end_value { decayed - end_value } else { 0 }
+    } else {
+        0
+    };
+    return (base_total + premium, num_periods * registration_period);
+}
+
+test xchandles_pricing_3char_and_digit_halving() {
+    let p_abc = chip0054_xchandles_pricing(
+        5,
+        31536000,
+        86400,
+        100000000,
+        0,
+        1700000000,
+        0,
+        "yak",
+        1,
+    );
+    assert p_abc.first == 640 && p_abc.rest == 31536000;
+    let p_digit = chip0054_xchandles_pricing(
+        5,
+        31536000,
+        86400,
+        100000000,
+        0,
+        1700000000,
+        0,
+        "y4k",
+        1,
+    );
+    assert p_digit.first == 320;
+}
+
+#[should_fail]
+test xchandles_pricing_rejects_uppercase_or_short() {
+    let _bad = chip0054_xchandles_pricing(
+        5,
+        31536000,
+        86400,
+        100000000,
+        0,
+        1700000000,
+        0,
+        "YAK",
+        1,
+    );
+}

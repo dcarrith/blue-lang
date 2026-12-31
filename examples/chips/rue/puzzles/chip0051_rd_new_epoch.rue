@@ -1,0 +1,58 @@
+// CHIP-0051: Reward Distributor New Epoch Rollover Action (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    reward_slot_1st_hash: Bytes32,
+    fee_payout_ph: Bytes32,
+    fee_bps: Int,
+    epoch_seconds: Int,
+    precision: Int,
+    truths: (Any, DistributorState),
+    slot_counter: Int,
+    slot_epoch_time: Int,
+    slot_next_init: Int,
+    slot_total_rewards: Int,
+) -> ((Any, DistributorState), List<ActionCondition>) {
+    let st = truths.rest;
+    assert st.last_update == st.epoch_end
+        && slot_epoch_time == st.epoch_end
+        && slot_total_rewards > -1;
+    let old_val_hash = tree_hash([slot_counter, slot_epoch_time, slot_next_init, slot_total_rewards]);
+    let next_epoch = st.epoch_end + epoch_seconds;
+    let new_val_hash = tree_hash([slot_counter + 1, next_epoch, 0, 0]);
+    let old_slot_ph = slot_puzzle_hash(reward_slot_1st_hash, old_val_hash);
+    let new_slot_ph = slot_puzzle_hash(reward_slot_1st_hash, new_val_hash);
+    let fee = (slot_total_rewards * fee_bps) / BPS_DENOM;
+    let net_rewards = slot_total_rewards - fee;
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount - fee,
+        cumulative_payout: st.cumulative_payout,
+        remaining_rewards: st.remaining_rewards + net_rewards * precision,
+        active_shares: st.active_shares,
+        last_update: st.epoch_end,
+        epoch_end: next_epoch,
+    };
+    (
+        (truths.first, new_state),
+        [
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_val_hash,
+                receiver: [old_slot_ph],
+            },
+            CreateCoin {
+                puzzle_hash: new_slot_ph,
+                amount: 0,
+                memos: Memos { value: [fee_payout_ph] },
+            },
+            ReserveCreateCoin {
+                puzzle_hash: fee_payout_ph,
+                amount: fee,
+                memos: [fee_payout_ph],
+            },
+            CreatePuzzleAnnouncement {
+                message: "e" + hash_int(st.epoch_end),
+            },
+        ],
+    )
+}

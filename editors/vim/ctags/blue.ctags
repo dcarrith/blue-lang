@@ -1,0 +1,15 @@
+# Universal Ctags definitions for classic vi / nvi / Vim tag jumping (`Ctrl-]`) on *.blue files
+--langdef=blue
+--map-blue=+.blue
+--kinddef-blue=f,function,functions and puzzle entrypoints
+--kinddef-blue=s,struct,structs and linear UTXO capabilities
+--kinddef-blue=v,verify,Z3 formal proof obligations
+--kinddef-blue=t,test,inline clvmr consensus unit tests
+--kinddef-blue=c,const,compile-time constants
+--kinddef-blue=a,alias,type aliases
+--regex-blue=/^[ \t]*(export[ \t]+)?(inline[ \t]+)?fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)/\3/f/
+--regex-blue=/^[ \t]*(export[ \t]+)?(linear[ \t]+)?struct[ \t]+([A-Za-z_][A-Za-z0-9_]*)/\3/s/
+--regex-blue=/^[ \t]*verify[ \t]+([A-Za-z_][A-Za-z0-9_]*)/\1/v/
+--regex-blue=/^[ \t]*test[ \t]+([A-Za-z_][A-Za-z0-9_]*)/\1/t/
+--regex-blue=/^[ \t]*(export[ \t]+)?(inline[ \t]+)?const[ \t]+([A-Za-z_][A-Za-z0-9_]*)/\3/c/
+--regex-blue=/^[ \t]*(export[ \t]+)?type[ \t]+([A-Za-z_][A-Za-z0-9_]*)/\2/a/

@@ -1,0 +1,44 @@
+// CHIP-0054: XCHandles On-Chain Handle Resolution Oracle Action (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    handle_slot_1st_hash: Bytes32,
+    truths: (Any, Any),
+    slot_counter: Int,
+    handle_hash: Bytes32,
+    left_key: Bytes32,
+    right_key: Bytes32,
+    expiration: Int,
+    owner_launcher_id: Bytes32,
+    resolved_launcher_id: Bytes32,
+) -> ((Any, Any), List<Condition>) {
+    assert slot_counter > -1;
+    let neighbors = HandleNeighbors { left_value: left_key, right_value: right_key };
+    let data = HandleData { owner_launcher_id, resolved_launcher_id };
+    let old_slot_hash = tree_hash(HandleSlotValue {
+        counter: slot_counter,
+        key_and_neighbors: (handle_hash, neighbors),
+        exp_and_data: (expiration, data),
+    });
+    let new_slot_hash = tree_hash(HandleSlotValue {
+        counter: slot_counter + 1,
+        key_and_neighbors: (handle_hash, neighbors),
+        exp_and_data: (expiration, data),
+    });
+    (
+        truths,
+        [
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_slot_hash,
+                receiver: [slot_puzzle_hash(handle_slot_1st_hash, old_slot_hash)],
+            },
+            CreateCoin {
+                puzzle_hash: slot_puzzle_hash(handle_slot_1st_hash, new_slot_hash),
+                amount: 0,
+                memos: Memos { value: [resolved_launcher_id] },
+            },
+            CreatePuzzleAnnouncement { message: "o" + old_slot_hash },
+        ],
+    )
+}

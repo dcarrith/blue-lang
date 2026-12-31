@@ -1,0 +1,22 @@
+{
+  "name": "proven-blue",
+  "description": "Calm blacklight UV purple, sapphire blue, and crimson-origin TUI syntax theme for oh-my-pi (proven.blue).",
+  "colors": {
+    "fg": "#f2f5ff",
+    "bg": "#02030d",
+    "surface": "#070b22",
+    "border": "#1e3a8a",
+    "accent": "#60a5fa",
+    "accentSecondary": "#a855f7",
+    "keyword": "#c084fc",
+    "type": "#38bdf8",
+    "function": "#60a5fa",
+    "attribute": "#f43f5e",
+    "string": "#34d399",
+    "number": "#93c5fd",
+    "comment": "#6e7bb2",
+    "error": "#fb7185",
+    "warning": "#fbbf24",
+    "success": "#34d399"
+  }
+}

@@ -1,6 +1,6 @@
-# Blue (`blue-lang`) — Architecture & Design Decision Tree
+# Blue — Architecture & Design Decision Tree
 
-> **Etymology:** **Bl**ood ([blood-lang.org](https://blood-lang.org)) + R**ue** ([rue-lang.com](https://rue-lang.com)) = **Blue** (`blue-lang`)
+> **Etymology:** **Bl**ood ([blood-lang.org](https://blood-lang.org)) + R**ue** ([rue-lang.com](https://rue-lang.com)) = **Blue**
 > **Mission:** An agent-native, formally verified, superoptimizing smart-transaction and Coin-Set systems language targeting the Chia Lisp Virtual Machine (**CLVM**) and off-chain SpendBundle drivers.
 
 ---
@@ -9,7 +9,7 @@
 
 Reference corpus: `chia-dao-standard/assets/chip-dcarrith-chia-dao-standard/` (`140` consensus & adversarial test suites, `31` `clvm_rs` VM spend benchmarks, `COST_PER_BYTE = 12,000`, `MAX_COST = 11,000,000,000`).
 
-| Metric | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | `blue-lang` Target Goal |
+| Metric | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | Blue Target Goal |
 | :--- | :---: | :---: | :---: |
 | **Total Suite Bytecode (13 modules)** | `31,764 B` | `25,554 B` (`-19.55%`) | **`<= 22,500 B` (`-12%+` vs. Rue)** |
 | **Mean Runtime CLVM Exec Cost** | `1,255,659` | `1,078,410` (`-14.12%`) | **`<= 950,000` (`0` regressions vs. Opus/Rue)** |
@@ -51,3 +51,8 @@ Reference corpus: `chia-dao-standard/assets/chip-dcarrith-chia-dao-standard/` (`
 - [x] **D6 (Locked):** Standard Chia `curry` spine at `#[puzzle]` boundaries (`cat_v2` / `singleton_top_layer_v1_1` / `did_innerpuz` 100% compatible) + frequency-weighted Huffman binary trees for all internal calls/loops + opt-in `#[abi(packed)]`.
 - [x] **D7 (Locked):** Strict deterministic e-graph fuel (`BTreeMap` canonical ordering, fixed iteration/enode budgets) & Z3 `:rlimit` steps for 100% bit-for-bit reproducible `mod_hash` across ARM64/x86/CI, optimizing scenario-weighted mempool cost (`12,000 * bytes + sum(w_i * exec_cost_i)`).
 - [x] **D8 (Locked):** Emit all three off-chain artifacts alongside `.clvm.hex` and `mod_hashes.json`: Rust typed driver (`*.driver.rs`), zero-dependency TypeScript codec/driver (`*.driver.ts`), and Agent `SEP-2640` / `CHIP-0043` Clear-Signing ABI JSON (`*.abi.json`).
+- [x] **D9 (Locked):** Refer to the language strictly as **Blue** across all prose, documentation, CLI banners, PWA titles, and ABI compiler metadata (`"Blue/0.7.0"`), retaining `"blue-lang"` only for GitHub repository URLs, domain hostnames (`blue-lang.dev`), and Cargo crate/submodule paths.
+- [x] **D10 (Locked):** Enable unified 76-byte `Q_CURRY`, small-preimage `sha256` digest compression, variadic `sha256`/`concat` constant coalescing, and truthy-dominated strict `i` lowering by default in **Blue `0.7.0`** (`24,161 B`, `13/13` clean sweep vs. Rue `25,554 B` and Chialisp 26 `31,764 B`).
+- [x] **D11 (Locked):** Ship Z3 E-Graph Translation Validation proof receipts (`TranslationProofReceipt` in `.abi.json`), inline `test` blocks (`blue test` on `clvmr 0.22.0`), multi-puzzle SpendBundle protocol verification (`blue vp`), and `#[max_cost(N)]` mempool cost ceilings.
+- [x] **D12 (Locked):** Hybrid `blue-wasm` (`wasm32-unknown-unknown` C-ABI JSON bridge running real Rust compiler + `clvmr 0.22.0` + `blue-fmt` + `blue-lint` + algebraic prover in browser) paired with rate-limited `POST /api/verify` native Z3 (`:rlimit 500000`) in the hardened `code.blue-lang.dev` container.
+- [x] **D13 (Locked):** Expand workspace to **14 crates** (`blue-fmt`, `blue-lint`, `blue-lsp`, `blue-wasm`), ship `editors/vscode` for Antigravity/VS Code/Cursor, and enforce `blue fmt --check`, `blue lint --deny-warnings`, `blue test`, and `blue vp` in CI.

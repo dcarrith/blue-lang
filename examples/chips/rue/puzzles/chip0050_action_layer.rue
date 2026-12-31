@@ -1,0 +1,90 @@
+// CHIP-0050: Action Layer Singleton Inner Puzzle (Rue 0.13.1)
+
+struct SelectorProof {
+    selector: Any,
+    ...proof: (Int, List<Bytes32>) | nil,
+}
+
+type ActionFn = fn(truths: (Any, Any), ...sol: Any) -> ((Any, Any), List<Any>);
+
+fn merkle_root_from_proof(leaf_hash: Bytes32, path_bits: Int, siblings: List<Bytes32>) -> Bytes32 {
+    if siblings is nil {
+        return leaf_hash;
+    }
+    let next_hash = if (path_bits & 1) != 0 {
+        tree_hash_pair(siblings.first, leaf_hash)
+    } else {
+        tree_hash_pair(leaf_hash, siblings.first)
+    };
+    merkle_root_from_proof(next_hash, path_bits >> 1, siblings.rest)
+}
+
+fn contains_selector(sel: Int, seen: List<Int>) -> Bool {
+    if seen is nil {
+        return false;
+    }
+    if sel == seen.first {
+        return true;
+    }
+    contains_selector(sel, seen.rest)
+}
+
+fn append_conds(xs: List<Any>, ys: List<Any>) -> List<Any> {
+    if xs is nil {
+        return ys;
+    }
+    [xs.first, ...append_conds(xs.rest, ys)]
+}
+
+fn run_actions(
+    merkle_root: Bytes32,
+    puzzles: Any,
+    sel_proofs: List<SelectorProof>,
+    sols: List<Any>,
+    seen: List<Int>,
+    eph: Any,
+    st: Any,
+    acc_conds: List<Any>,
+) -> (Any, List<Any>) {
+    if sel_proofs is nil {
+        return (st, acc_conds);
+    }
+    assert !(sols is nil);
+    let entry = sel_proofs.first;
+    let sel_fn = unchecked_cast::<fn(...p: Any) -> Any>(entry.selector);
+    let sel_id = unchecked_cast::<Int>(entry.selector);
+    let action_puz = sel_fn(...puzzles);
+    let proof = entry.proof;
+    if !(proof is nil) {
+        assert merkle_root_from_proof(tree_hash(action_puz), proof.first, proof.rest) == merkle_root;
+    } else {
+        assert contains_selector(sel_id, seen);
+    }
+    let action_fn = unchecked_cast::<ActionFn>(action_puz);
+    let action_out = action_fn((eph, st), ...sols.first);
+    let next_pair = action_out.first;
+    run_actions(
+        merkle_root,
+        puzzles,
+        sel_proofs.rest,
+        sols.rest,
+        [sel_id, ...seen],
+        next_pair.first,
+        next_pair.rest,
+        append_conds(action_out.rest, acc_conds),
+    )
+}
+
+export fn main(
+    finalizer: fn(mr: Bytes32, init_s: Any, new_s: Any, conds: List<Any>, fsol: Any) -> List<Condition>,
+    merkle_root: Bytes32,
+    state: Any,
+    puzzles: Any,
+    selectors_and_proofs: List<SelectorProof>,
+    solutions: List<Any>,
+    finalizer_solution: Any,
+) -> List<Condition> {
+    assert !(selectors_and_proofs is nil);
+    let res = run_actions(merkle_root, puzzles, selectors_and_proofs, solutions, nil, nil, state, nil);
+    finalizer(merkle_root, state, res.first, res.rest, finalizer_solution)
+}

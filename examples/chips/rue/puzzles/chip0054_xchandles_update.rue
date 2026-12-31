@@ -1,0 +1,111 @@
+// CHIP-0054: XCHandles Time-Locked Initiate & Execute Update Action (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    relative_block_height: Int,
+    handle_slot_1st_hash: Bytes32,
+    update_slot_1st_hash: Bytes32,
+    truths: (Any, Any),
+    is_execute: Int,
+    slot_counter: Int,
+    handle_hash: Bytes32,
+    left_key: Bytes32,
+    right_key: Bytes32,
+    expiration: Int,
+    old_owner_id: Bytes32,
+    old_resolved_id: Bytes32,
+    new_owner_id: Bytes32,
+    new_resolved_id: Bytes32,
+    owner_ph: Bytes32,
+    new_owner_ph: Bytes32,
+    height_anchor: Int,
+) -> ((Any, Any), List<Condition>) {
+    let neighbors = HandleNeighbors { left_value: left_key, right_value: right_key };
+    let old_data = HandleData { owner_launcher_id: old_owner_id, resolved_launcher_id: old_resolved_id };
+    let old_slot_hash = tree_hash(HandleSlotValue {
+        counter: slot_counter,
+        key_and_neighbors: (handle_hash, neighbors),
+        exp_and_data: (expiration, old_data),
+    });
+    let exec_height = if is_execute == 1 {
+        height_anchor
+    } else {
+        height_anchor + relative_block_height
+    };
+    let new_data = HandleData { owner_launcher_id: new_owner_id, resolved_launcher_id: new_resolved_id };
+    let update_val_hash = tree_hash(((owner_ph, exec_height), (handle_hash, new_data)));
+    let update_slot_ph = slot_puzzle_hash(update_slot_1st_hash, update_val_hash);
+
+    if is_execute == 0 {
+        let same_slot_hash = tree_hash(HandleSlotValue {
+            counter: slot_counter + 1,
+            key_and_neighbors: (handle_hash, neighbors),
+            exp_and_data: (expiration, old_data),
+        });
+        return (
+            truths,
+            [
+                AssertBeforeSecondsAbsolute { seconds: expiration },
+                AssertBeforeHeightAbsolute { height: height_anchor },
+                ReceiveMessage {
+                    mode: MSG_PUZZLE_TO_PUZZLE,
+                    message: "i" + update_val_hash,
+                    sender: [owner_ph],
+                },
+                SendMessage {
+                    mode: MSG_PUZZLE_TO_PUZZLE,
+                    message: old_slot_hash,
+                    receiver: [slot_puzzle_hash(handle_slot_1st_hash, old_slot_hash)],
+                },
+                CreateCoin {
+                    puzzle_hash: slot_puzzle_hash(handle_slot_1st_hash, same_slot_hash),
+                    amount: 0,
+                    memos: Memos { value: [owner_ph] },
+                },
+                CreateCoin {
+                    puzzle_hash: update_slot_ph,
+                    amount: 0,
+                    memos: Memos { value: [owner_ph] },
+                },
+            ],
+        );
+    }
+    assert is_execute == 1;
+    let updated_slot_hash = tree_hash(HandleSlotValue {
+        counter: slot_counter + 1,
+        key_and_neighbors: (handle_hash, neighbors),
+        exp_and_data: (expiration, new_data),
+    });
+    (
+        truths,
+        [
+            AssertBeforeSecondsAbsolute { seconds: expiration },
+            AssertHeightAbsolute { height: exec_height },
+            ReceiveMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: "u" + update_val_hash,
+                sender: [owner_ph],
+            },
+            ReceiveMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: "o" + update_val_hash,
+                sender: [new_owner_ph],
+            },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: update_val_hash,
+                receiver: [update_slot_ph],
+            },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_slot_hash,
+                receiver: [slot_puzzle_hash(handle_slot_1st_hash, old_slot_hash)],
+            },
+            CreateCoin {
+                puzzle_hash: slot_puzzle_hash(handle_slot_1st_hash, updated_slot_hash),
+                amount: 0,
+                memos: Memos { value: [new_owner_ph] },
+            },
+        ],
+    )
+}

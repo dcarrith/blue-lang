@@ -1,0 +1,32 @@
+(mod (
+    SINGLETON_MOD_HASH
+    SINGLETON_STRUCT_HASH
+    NONCE
+    VALUE_HASH
+    parent_parent_id
+    parent_inner_ph
+    parent_amount
+    spender_inner_ph
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if (> NONCE -1)
+      (assign
+        parent_ph (curry_hashes_inline
+          SINGLETON_MOD_HASH
+          (list SINGLETON_STRUCT_HASH (sha256tree_atom parent_inner_ph))
+        )
+        spender_ph (curry_hashes_inline
+          SINGLETON_MOD_HASH
+          (list SINGLETON_STRUCT_HASH (sha256tree_atom spender_inner_ph))
+        )
+        (list
+          (list ASSERT_MY_AMOUNT 0)
+          (list ASSERT_MY_PARENT_ID (coinid parent_parent_id parent_ph parent_amount))
+          (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE VALUE_HASH spender_ph)
+        )
+      )
+      (x)
+  )
+)

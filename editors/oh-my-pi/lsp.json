@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "blue-lsp": {
+      "command": "blue-lsp",
+      "args": [],
+      "filetypes": ["blue"],
+      "extensions": [".blue"],
+      "rootMarkers": ["Blue.toml", "Cargo.toml", ".blue-cache", ".git"]
+    }
+  }
+}

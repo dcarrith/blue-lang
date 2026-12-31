@@ -1,0 +1,32 @@
+(mod (
+    SINGLETON_MOD_HASH
+    SINGLETON_STRUCT_HASH
+    RELATIVE_BLOCK_HEIGHT
+    PAYOUT_PH
+    REFUND_PH
+    COMMITTED_VALUE_HASH
+    mode
+    my_amount
+    singleton_inner_ph
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if (all (any (= mode 0) (= mode 1)) (> my_amount 0))
+      (assign
+        dest_ph (if (= mode 1) PAYOUT_PH REFUND_PH)
+        sender_ph (curry_hashes_inline
+          SINGLETON_MOD_HASH
+          (list SINGLETON_STRUCT_HASH (sha256tree_atom singleton_inner_ph))
+        )
+        msg_hash (sha256tree_pair (sha256tree_atom mode) COMMITTED_VALUE_HASH)
+        (list
+          (list ASSERT_HEIGHT_RELATIVE RELATIVE_BLOCK_HEIGHT)
+          (list ASSERT_MY_AMOUNT my_amount)
+          (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE msg_hash sender_ph)
+          (list CREATE_COIN dest_ph my_amount (list dest_ph))
+        )
+      )
+      (x)
+  )
+)

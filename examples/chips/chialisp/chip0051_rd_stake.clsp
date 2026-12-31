@@ -1,0 +1,66 @@
+(mod (
+    ENTRY_SLOT_1ST_HASH
+    MAX_SECOND_OFFSET
+    LOCK_PUZZLE
+    (ephemeral . (reserve_amount cumulative_payout remaining_rewards active_shares last_update epoch_end))
+    lock_solution
+    existing_counter
+    custody_ph
+    existing_cum_payout
+    existing_shares
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (assign
+    cur_eph (if ephemeral ephemeral 0)
+    lock_out (a LOCK_PUZZLE (c cur_eph (c custody_ph lock_solution)))
+    added_shares (f lock_out)
+    lock_conds (r lock_out)
+    (if (> added_shares 0)
+        (assign
+          new_shares (+ existing_shares added_shares)
+          forfeited (if (> existing_counter -1)
+                        (* existing_shares (- cumulative_payout existing_cum_payout))
+                        0
+                    )
+          new_entry_hash (sha256tree (c (+ existing_counter 1) (c custody_ph (c cumulative_payout new_shares))))
+          new_entry_ph (slot_puzzle_hash ENTRY_SLOT_1ST_HASH new_entry_hash)
+          base_conds (c
+            (list ASSERT_BEFORE_SECONDS_ABSOLUTE (+ last_update MAX_SECOND_OFFSET))
+            (c
+              (list CREATE_COIN new_entry_ph 0 (list custody_ph))
+              (c
+                (list CREATE_PUZZLE_ANNOUNCEMENT (concat "t" new_entry_hash))
+                lock_conds
+              )
+            )
+          )
+          full_conds (if (> existing_counter -1)
+                         (assign
+                           old_entry_hash (sha256tree (c existing_counter (c custody_ph (c existing_cum_payout existing_shares))))
+                           old_entry_ph (slot_puzzle_hash ENTRY_SLOT_1ST_HASH old_entry_hash)
+                           (c
+                             (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_entry_hash old_entry_ph)
+                             (c
+                               (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE (concat "s" (sha256tree_atom forfeited)) custody_ph)
+                               base_conds
+                             )
+                           )
+                         )
+                         base_conds
+                     )
+          new_state (list
+            reserve_amount
+            cumulative_payout
+            (+ remaining_rewards forfeited)
+            (+ active_shares added_shares)
+            last_update
+            epoch_end
+          )
+          (c (c (+ cur_eph 1) new_state) full_conds)
+        )
+        (x)
+    )
+  )
+)

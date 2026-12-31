@@ -1,0 +1,27 @@
+[package]
+name = "blue-lsp"
+description = "Language Server Protocol (LSP 3.17) server for Blue with live diagnostics, Z3/mempool cost hovers, formatting, and navigation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[[bin]]
+name = "blue-lsp"
+path = "src/main.rs"
+
+[dependencies]
+blue-clvm = { path = "../blue-clvm" }
+blue-egraph = { path = "../blue-egraph" }
+blue-fmt = { path = "../blue-fmt" }
+blue-hir = { path = "../blue-hir" }
+blue-lint = { path = "../blue-lint" }
+blue-syntax = { path = "../blue-syntax" }
+blue-types = { path = "../blue-types" }
+blue-verify = { path = "../blue-verify" }
+serde.workspace = true
+serde_json.workspace = true

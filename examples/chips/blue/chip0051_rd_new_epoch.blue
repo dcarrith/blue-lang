@@ -1,0 +1,67 @@
+// CHIP-0051: Reward Distributor New Epoch Rollover Action (Blue 0.8.0)
+
+import chips_lib::*;
+
+verify epoch_fee_conservation(total_rewards: Int, fee: Int) {
+    assume total_rewards >= 0 && fee >= 0 && total_rewards >= fee;
+    assert total_rewards - fee + fee == total_rewards;
+}
+
+#[puzzle]
+#[max_cost(12000000)]
+export fn chip0051_rd_new_epoch(
+    #[curried] reward_slot_1st_hash: Bytes32,
+    #[curried] fee_payout_ph: Bytes32,
+    #[curried] fee_bps: Int,
+    #[curried] epoch_seconds: Int,
+    #[curried] precision: Int,
+    truths: (Any, DistributorState),
+    slot_counter: Int,
+    slot_epoch_time: Int,
+    slot_next_init: Int,
+    slot_total_rewards: Int,
+) -> ((Any, DistributorState), List<Condition>)
+  needs { Msg.Send, Ledger.CreateCoin, Announce.Puzzle }
+  fails { EpochNotReady } {
+    let st: DistributorState = truths.rest;
+    assert st.last_update == st.epoch_end && slot_epoch_time == st.epoch_end && slot_total_rewards > -1, EpochNotReady;
+    let old_val_hash = tree_hash(
+        [
+            slot_counter,
+            slot_epoch_time,
+            slot_next_init,
+            slot_total_rewards,
+        ],
+    );
+    let next_epoch = st.epoch_end + epoch_seconds;
+    let new_val_hash = tree_hash(
+        [
+            slot_counter + 1,
+            next_epoch,
+            0,
+            0,
+        ],
+    );
+    let old_slot_ph = slot_puzzle_hash(reward_slot_1st_hash, old_val_hash);
+    let new_slot_ph = slot_puzzle_hash(reward_slot_1st_hash, new_val_hash);
+    let fee = slot_total_rewards * fee_bps / BPS_DENOM;
+    let net_rewards = slot_total_rewards - fee;
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount - fee,
+        cumulative_payout: st.cumulative_payout,
+        remaining_rewards: st.remaining_rewards + net_rewards * precision,
+        active_shares: st.active_shares,
+        last_update: st.epoch_end,
+        epoch_end: next_epoch,
+    };
+    return ((truths.first, new_state), [
+        SendMessage { mode: MSG_PUZZLE_TO_PUZZLE, message: old_val_hash, receiver: [old_slot_ph] },
+        CreateCoin { puzzle_hash: new_slot_ph, amount: 0, memos: Memos { value: [fee_payout_ph] } },
+        ReserveCreateCoin {
+            puzzle_hash: fee_payout_ph,
+            amount: fee,
+            memos: Memos { value: [fee_payout_ph] },
+        },
+        CreatePuzzleAnnouncement { message: "e" + tree_hash_atom(st.epoch_end) },
+    ]);
+}

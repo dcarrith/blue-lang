@@ -1,0 +1,53 @@
+// CHIP-0051: Reward Distributor Initiate Accrued Payout Action (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    entry_slot_1st_hash: Bytes32,
+    payout_threshold: Int,
+    precision: Int,
+    truths: (Any, DistributorState),
+    slot_counter: Int,
+    entry_payout_ph: Bytes32,
+    entry_initial_cum_payout: Int,
+    entry_shares: Int,
+) -> ((Any, DistributorState), List<ActionCondition>) {
+    let st = truths.rest;
+    let qr = divmod(entry_shares * (st.cumulative_payout - entry_initial_cum_payout), precision);
+    let payout_amt = qr.first;
+    let rounding_err = qr.rest;
+    assert entry_shares > 0 && !(payout_threshold > payout_amt);
+    let old_entry_hash = tree_hash((slot_counter, (entry_payout_ph, (entry_initial_cum_payout, entry_shares))));
+    let new_entry_hash = tree_hash((slot_counter + 1, (entry_payout_ph, (st.cumulative_payout, entry_shares))));
+    let old_entry_ph = slot_puzzle_hash(entry_slot_1st_hash, old_entry_hash);
+    let new_entry_ph = slot_puzzle_hash(entry_slot_1st_hash, new_entry_hash);
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount - payout_amt,
+        cumulative_payout: st.cumulative_payout,
+        remaining_rewards: st.remaining_rewards + rounding_err,
+        active_shares: st.active_shares,
+        last_update: st.last_update,
+        epoch_end: st.epoch_end,
+    };
+    let ann = "p" + tree_hash_pair(tree_hash_atom(entry_payout_ph), hash_int(payout_amt));
+    (
+        (truths.first, new_state),
+        [
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_entry_hash,
+                receiver: [old_entry_ph],
+            },
+            CreateCoin {
+                puzzle_hash: new_entry_ph,
+                amount: 0,
+                memos: Memos { value: [entry_payout_ph] },
+            },
+            ReserveCreateCoin {
+                puzzle_hash: entry_payout_ph,
+                amount: payout_amt,
+                memos: [entry_payout_ph],
+            },
+            CreatePuzzleAnnouncement { message: ann },
+        ],
+    )
+}

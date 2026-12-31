@@ -1,0 +1,47 @@
+(mod (
+    PAYOUT_PH
+    HANDLE_SLOT_1ST_HASH
+    (ephemeral . (cat_maker_ph pricing_ph expired_pricing_ph))
+    handle
+    buy_time
+    num_periods
+    pricing_puzzle
+    slot_counter
+    left_key
+    right_key
+    current_expiration
+    owner_launcher_id
+    resolved_launcher_id
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if (all
+        (> current_expiration buy_time)
+        (= (sha256tree pricing_puzzle) pricing_ph)
+      )
+      (assign
+        price_out (a pricing_puzzle (list buy_time current_expiration handle num_periods))
+        price (f price_out)
+        reg_time (r price_out)
+        handle_hash (sha256tree_atom handle)
+        data_pair (c owner_launcher_id resolved_launcher_id)
+        old_slot_hash (sha256tree (list slot_counter (c handle_hash (c left_key right_key)) (c current_expiration data_pair)))
+        new_slot_hash (sha256tree (list (+ slot_counter 1) (c handle_hash (c left_key right_key)) (c (+ current_expiration reg_time) data_pair)))
+        pay_msg (concat "p" (sha256tree_pair handle_hash (sha256tree_atom price)))
+        ann_msg (concat "e" (sha256tree_pair (sha256tree_atom price) handle_hash))
+        (c
+          (c ephemeral (list cat_maker_ph pricing_ph expired_pricing_ph))
+          (list
+            (list ASSERT_SECONDS_ABSOLUTE buy_time)
+            (list ASSERT_BEFORE_SECONDS_ABSOLUTE current_expiration)
+            (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE pay_msg PAYOUT_PH)
+            (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_slot_hash (slot_puzzle_hash HANDLE_SLOT_1ST_HASH old_slot_hash))
+            (list CREATE_COIN (slot_puzzle_hash HANDLE_SLOT_1ST_HASH new_slot_hash) 0 (list PAYOUT_PH))
+            (list CREATE_PUZZLE_ANNOUNCEMENT ann_msg)
+          )
+        )
+      )
+      (x)
+  )
+)

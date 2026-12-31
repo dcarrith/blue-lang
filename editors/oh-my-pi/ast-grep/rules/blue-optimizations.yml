@@ -1,0 +1,21 @@
+id: blue-no-string-assert-payload
+language: blue
+severity: warning
+message: "String assertion reasons burn 12,000 Chia mempool cost per byte (BLUE-L001). Replace with a 1-byte typed fail channel declared in fails { ... }."
+rule:
+  pattern: assert $COND, "$MSG";
+fix: assert $COND, InvalidSpend;
+---
+id: blue-no-unchecked-cast
+language: blue
+severity: error
+message: "Eliminate legacy Rue unchecked_cast::<T>(x); use structural union narrowing (if x is nil ... else ...) so Z3 proves crash-subsumption."
+rule:
+  pattern: unchecked_cast::<$TY>($EXPR)
+---
+id: blue-audit-aggsig-unsafe
+language: blue
+severity: warning
+message: "AggSigUnsafe lacks coin-ID and genesis-challenge domain separation (BLUE-L002). Prefer AggSigMe unless cross-coin replay is explicitly domain-prefixed."
+rule:
+  pattern: emit AggSigUnsafe { $$$FIELDS };

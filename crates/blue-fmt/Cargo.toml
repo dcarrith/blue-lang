@@ -1,0 +1,14 @@
+[package]
+name = "blue-fmt"
+description = "Lossless comment-preserving canonical source formatter for the Blue smart-coin language."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+blue-syntax = { path = "../blue-syntax" }

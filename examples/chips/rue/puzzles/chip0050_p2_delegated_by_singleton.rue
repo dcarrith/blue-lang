@@ -1,0 +1,22 @@
+// CHIP-0050: p2_delegated_by_singleton Reserve & Custody Puzzle (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    singleton_mod_hash: Bytes32,
+    singleton_struct_hash: Bytes32,
+    nonce: Int,
+    singleton_inner_ph: Bytes32,
+    delegated_puzzle: fn(...sol: Any) -> List<Condition>,
+    delegated_solution: Any,
+) -> List<Condition> {
+    assert nonce > -1;
+    let sender_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, singleton_inner_ph);
+    [
+        ReceiveMessage {
+            mode: MSG_PUZZLE_TO_COIN,
+            message: tree_hash(delegated_puzzle),
+            sender: [sender_ph],
+        },
+        ...delegated_puzzle(...delegated_solution),
+    ]
+}

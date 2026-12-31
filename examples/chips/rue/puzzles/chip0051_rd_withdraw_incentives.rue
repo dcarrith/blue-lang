@@ -1,0 +1,70 @@
+// CHIP-0051: Reward Distributor Pre-Epoch Clawback / Withdraw Incentives Action (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    reward_slot_1st_hash: Bytes32,
+    commitment_slot_1st_hash: Bytes32,
+    withdrawal_share_bps: Int,
+    truths: (Any, DistributorState),
+    slot_counter: Int,
+    slot_epoch_time: Int,
+    slot_next_init: Int,
+    slot_total_rewards: Int,
+    clawback_ph: Bytes32,
+    committed_value: Int,
+) -> ((Any, DistributorState), List<ActionCondition>) {
+    let st = truths.rest;
+    assert committed_value > 0 && !(committed_value > slot_total_rewards);
+    let refund_amt = (committed_value * withdrawal_share_bps) / BPS_DENOM;
+    let old_reward_hash = tree_hash([slot_counter, slot_epoch_time, slot_next_init, slot_total_rewards]);
+    let new_reward_hash = tree_hash([
+        slot_counter + 1,
+        slot_epoch_time,
+        slot_next_init,
+        slot_total_rewards - refund_amt,
+    ]);
+    let commit_hash = tree_hash([slot_epoch_time, clawback_ph, committed_value]);
+    let old_reward_ph = slot_puzzle_hash(reward_slot_1st_hash, old_reward_hash);
+    let new_reward_ph = slot_puzzle_hash(reward_slot_1st_hash, new_reward_hash);
+    let commit_ph = slot_puzzle_hash(commitment_slot_1st_hash, commit_hash);
+    let auth_msg = "w" + tree_hash_pair(hash_int(slot_epoch_time), hash_int(committed_value));
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount - refund_amt,
+        cumulative_payout: st.cumulative_payout,
+        remaining_rewards: st.remaining_rewards,
+        active_shares: st.active_shares,
+        last_update: st.last_update,
+        epoch_end: st.epoch_end,
+    };
+    (
+        (truths.first, new_state),
+        [
+            AssertBeforeSecondsAbsolute { seconds: slot_epoch_time },
+            ReceiveMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: auth_msg,
+                sender: [clawback_ph],
+            },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: commit_hash,
+                receiver: [commit_ph],
+            },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_reward_hash,
+                receiver: [old_reward_ph],
+            },
+            CreateCoin {
+                puzzle_hash: new_reward_ph,
+                amount: 0,
+                memos: Memos { value: [clawback_ph] },
+            },
+            ReserveCreateCoin {
+                puzzle_hash: clawback_ph,
+                amount: refund_amt,
+                memos: [clawback_ph],
+            },
+        ],
+    )
+}

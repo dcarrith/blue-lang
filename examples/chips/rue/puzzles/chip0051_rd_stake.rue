@@ -1,0 +1,66 @@
+// CHIP-0051: Reward Distributor Permissionless CAT/NFT Stake Action (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    entry_slot_1st_hash: Bytes32,
+    max_second_offset: Int,
+    lock_puzzle: fn(eph: Int, cust: Bytes32, ...sol: Any) -> (Int, List<Condition>),
+    truths: (Int, DistributorState),
+    lock_solution: Any,
+    existing_counter: Int,
+    custody_ph: Bytes32,
+    existing_cum_payout: Int,
+    existing_shares: Int,
+) -> ((Int, DistributorState), List<Condition>) {
+    let st = truths.rest;
+    let cur_eph = truths.first;
+    let lock_out = lock_puzzle(cur_eph, custody_ph, ...lock_solution);
+    let added_shares = lock_out.first;
+    assert added_shares > 0;
+    let new_shares = existing_shares + added_shares;
+    let forfeited = if existing_counter > -1 {
+        existing_shares * (st.cumulative_payout - existing_cum_payout)
+    } else {
+        0
+    };
+    let new_entry_hash = tree_hash((existing_counter + 1, (custody_ph, (st.cumulative_payout, new_shares))));
+    let new_entry_ph = slot_puzzle_hash(entry_slot_1st_hash, new_entry_hash);
+    let base_conds: List<Condition> = [
+        AssertBeforeSecondsAbsolute { seconds: st.last_update + max_second_offset },
+        CreateCoin {
+            puzzle_hash: new_entry_ph,
+            amount: 0,
+            memos: Memos { value: [custody_ph] },
+        },
+        CreatePuzzleAnnouncement { message: "t" + new_entry_hash },
+        ...lock_out.rest,
+    ];
+    let full_conds: List<Condition> = if existing_counter > -1 {
+        let old_entry_hash = tree_hash((existing_counter, (custody_ph, (existing_cum_payout, existing_shares))));
+        let old_entry_ph = slot_puzzle_hash(entry_slot_1st_hash, old_entry_hash);
+        [
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_entry_hash,
+                receiver: [old_entry_ph],
+            },
+            ReceiveMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: "s" + hash_int(forfeited),
+                sender: [custody_ph],
+            },
+            ...base_conds,
+        ]
+    } else {
+        base_conds
+    };
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount,
+        cumulative_payout: st.cumulative_payout,
+        remaining_rewards: st.remaining_rewards + forfeited,
+        active_shares: st.active_shares + added_shares,
+        last_update: st.last_update,
+        epoch_end: st.epoch_end,
+    };
+    ((cur_eph + 1, new_state), full_conds)
+}

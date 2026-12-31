@@ -1,0 +1,28 @@
+[package]
+name = "blue-wasm"
+description = "WebAssembly in-browser compiler, clvmr 0.22.0 profiler, formatter, linter, test runner, and Rue migrator for Blue (verify.proven.blue)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blue-clvm = { path = "../blue-clvm" }
+blue-codegen = { path = "../blue-codegen" }
+blue-egraph = { path = "../blue-egraph" }
+blue-fmt = { path = "../blue-fmt" }
+blue-hir = { path = "../blue-hir" }
+blue-lint = { path = "../blue-lint" }
+blue-migrate = { path = "../blue-migrate" }
+blue-syntax = { path = "../blue-syntax" }
+blue-types = { path = "../blue-types" }
+blue-verify = { path = "../blue-verify" }
+serde.workspace = true
+serde_json.workspace = true

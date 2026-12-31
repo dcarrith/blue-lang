@@ -1,7 +1,8 @@
-//! Abstract Syntax Tree (AST) for `blue-lang` (**Bl**ood + R**ue**).
+//! Abstract Syntax Tree (AST) for Blue (**Bl**ood + R**ue**).
 //!
 //! Captures Blood's capability effects (`needs` / `fails`), lifetime-free linear capabilities
-//! (`linear struct`), first-class Z3 `verify` invariant blocks, and Chia CLVM `#[puzzle]` ABI layout.
+//! (`linear struct`), first-class Z3 `verify` invariant blocks, inline `test` blocks,
+//! parametric `#[max_cost(N)]` ceilings, and Chia CLVM `#[puzzle]` ABI layout.
 
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +96,9 @@ pub struct FnDecl {
     pub needs: Vec<String>,
     /// Blood-style typed error channels (`fails { InsufficientFunds, NonPositiveAmount }`).
     pub fails: Vec<String>,
+    /// Optional compile-time & test-time mempool cost ceiling (`#[max_cost(30_000_000)]`).
+    #[serde(default)]
+    pub max_cost: Option<u64>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -117,6 +121,10 @@ pub enum VerifyStmt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestDecl {
     pub name: String,
+    #[serde(default)]
+    pub should_fail: bool,
+    #[serde(default)]
+    pub max_cost: Option<u64>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }

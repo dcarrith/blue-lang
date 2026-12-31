@@ -1,0 +1,45 @@
+(mod (
+    REWARD_SLOT_1ST_HASH
+    FEE_PAYOUT_PH
+    FEE_BPS
+    EPOCH_SECONDS
+    PRECISION
+    (ephemeral . (reserve_amount cumulative_payout remaining_rewards active_shares last_update epoch_end))
+    slot_counter
+    slot_epoch_time
+    slot_next_init
+    slot_total_rewards
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if (all (= last_update epoch_end) (= slot_epoch_time epoch_end) (> slot_total_rewards -1))
+      (assign
+        old_val_hash (sha256tree (list slot_counter slot_epoch_time slot_next_init slot_total_rewards))
+        next_epoch (+ epoch_end EPOCH_SECONDS)
+        new_val_hash (sha256tree (list (+ slot_counter 1) next_epoch 0 0))
+        old_slot_ph (slot_puzzle_hash REWARD_SLOT_1ST_HASH old_val_hash)
+        new_slot_ph (slot_puzzle_hash REWARD_SLOT_1ST_HASH new_val_hash)
+        fee (/ (* slot_total_rewards FEE_BPS) BPS_DENOM)
+        net_rewards (- slot_total_rewards fee)
+        new_state (list
+          (- reserve_amount fee)
+          cumulative_payout
+          (+ remaining_rewards (* net_rewards PRECISION))
+          active_shares
+          epoch_end
+          next_epoch
+        )
+        (c
+          (c ephemeral new_state)
+          (list
+            (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_val_hash old_slot_ph)
+            (list CREATE_COIN new_slot_ph 0 (list FEE_PAYOUT_PH))
+            (list RESERVE_COND_TAG CREATE_COIN FEE_PAYOUT_PH fee (list FEE_PAYOUT_PH))
+            (list CREATE_PUZZLE_ANNOUNCEMENT (concat "e" (sha256tree_atom epoch_end)))
+          )
+        )
+      )
+      (x)
+  )
+)

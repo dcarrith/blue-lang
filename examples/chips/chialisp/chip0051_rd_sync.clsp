@@ -1,0 +1,38 @@
+(mod (
+    (ephemeral . (reserve_amount cumulative_payout remaining_rewards active_shares last_update epoch_end))
+    update_time
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if (all (> update_time last_update) (not (> update_time epoch_end)))
+      (assign
+        elapsed (- update_time last_update)
+        window (- epoch_end last_update)
+        per_share (if (> active_shares 0)
+                      (/ (* remaining_rewards elapsed) (* active_shares window))
+                      0
+                  )
+        distributed (* per_share active_shares)
+        new_state (list
+          reserve_amount
+          (+ cumulative_payout per_share)
+          (- remaining_rewards distributed)
+          active_shares
+          update_time
+          epoch_end
+        )
+        (c
+          (c ephemeral new_state)
+          (list
+            (list ASSERT_SECONDS_ABSOLUTE update_time)
+            (list
+              CREATE_PUZZLE_ANNOUNCEMENT
+              (concat "s" (sha256tree_pair (sha256tree_atom update_time) (sha256tree_atom epoch_end)))
+            )
+          )
+        )
+      )
+      (x)
+  )
+)

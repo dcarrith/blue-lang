@@ -1,0 +1,79 @@
+// CHIP-0054: XCHandles Post-Expiry Dutch Auction Re-Registration Action (Rue 0.13.1)
+import chips_lib::*;
+
+struct RegistryState {
+    cat_maker_ph: Bytes32,
+    pricing_ph: Bytes32,
+    expired_pricing_ph: Bytes32,
+}
+
+export fn main(
+    precommit_1st_hash: Bytes32,
+    handle_slot_1st_hash: Bytes32,
+    truths: (Any, RegistryState),
+    handle: String,
+    buy_time: Int,
+    num_periods: Int,
+    expired_pricing_puzzle: fn(bt: Int, ce: Int, h: String, np: Int) -> (Int, Int),
+    slot_counter: Int,
+    left_key: Bytes32,
+    right_key: Bytes32,
+    old_expiration: Int,
+    old_data: HandleData,
+    new_owner_id: Bytes32,
+    new_resolved_id: Bytes32,
+    new_owner_ph: Bytes32,
+    refund_ph_hash: Bytes32,
+    secret: Bytes32,
+) -> ((Any, RegistryState), List<Condition>) {
+    let st = truths.rest;
+    assert buy_time > old_expiration && tree_hash(expired_pricing_puzzle) == st.expired_pricing_ph;
+    let price_out = expired_pricing_puzzle(buy_time, old_expiration, handle, num_periods);
+    let price = price_out.first;
+    let reg_time = price_out.rest;
+    let handle_hash = tree_hash_atom(handle);
+    let commit_val_hash = tree_hash([handle_hash, new_owner_id, new_resolved_id, price, secret]);
+    let precommit_ph = curry_tree_hash(precommit_1st_hash, [refund_ph_hash, tree_hash_atom(commit_val_hash)]);
+    let precommit_msg = tree_hash_pair(H_ONE, commit_val_hash);
+    let neighbors = HandleNeighbors { left_value: left_key, right_value: right_key };
+    let old_slot_hash = tree_hash(HandleSlotValue {
+        counter: slot_counter,
+        key_and_neighbors: (handle_hash, neighbors),
+        exp_and_data: (old_expiration, old_data),
+    });
+    let new_slot_hash = tree_hash(HandleSlotValue {
+        counter: slot_counter + 1,
+        key_and_neighbors: (handle_hash, neighbors),
+        exp_and_data: (
+            buy_time + reg_time,
+            HandleData { owner_launcher_id: new_owner_id, resolved_launcher_id: new_resolved_id },
+        ),
+    });
+    (
+        (truths.first, st),
+        [
+            AssertSecondsAbsolute { seconds: buy_time },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: precommit_msg,
+                receiver: [precommit_ph],
+            },
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_slot_hash,
+                receiver: [slot_puzzle_hash(handle_slot_1st_hash, old_slot_hash)],
+            },
+            ReceiveMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: "e" + precommit_ph,
+                sender: [new_owner_ph],
+            },
+            CreateCoin {
+                puzzle_hash: slot_puzzle_hash(handle_slot_1st_hash, new_slot_hash),
+                amount: 0,
+                memos: Memos { value: [new_owner_ph] },
+            },
+            CreatePuzzleAnnouncement { message: "x" + precommit_ph },
+        ],
+    )
+}

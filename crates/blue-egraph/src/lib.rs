@@ -18,7 +18,8 @@
 //!    (when `B` is total), `(r (c A B)) ==> B` (when `A` is total), `(not (not b)) ==> b` (on Bool).
 
 use blue_clvm::{
-    decode_clvm_int, op, path_first, path_rest, serialized_atom_len, ClvmExpr, COST_PER_BYTE,
+    decode_clvm_int, op, path_first, path_rest, serialized_atom_len, sha256_atom, ClvmExpr,
+    COST_PER_BYTE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,6 +69,7 @@ pub struct SuperoptStats {
     pub bytes_after: usize,
     pub lazy_ifs_lowered_to_strict: usize,
     pub spine_reconstructions_fused: usize,
+    pub const_prefixes_coalesced: usize,
 }
 
 /// 100% Deterministic E-Graph (`BTreeMap` & `BTreeSet` only — zero randomized hash seeds).
@@ -373,45 +375,333 @@ fn pair_op_exec_cost(head: &ClvmExpr) -> u64 {
 ///   `89` WAS JUST EVALUATED IN `COND` (`(i 89 ...)`), so if `89` didn't fault during `COND`,
 ///   `89` is 100% guaranteed not to fault inside `(c 89 ())`!!
 pub fn is_guaranteed_total(expr: &ClvmExpr, dominated_paths: &BTreeSet<u128>) -> bool {
+    is_guaranteed_total_with_atoms(expr, dominated_paths, &BTreeSet::new())
+}
+
+pub fn is_guaranteed_total_with_atoms(
+    expr: &ClvmExpr,
+    dominated_paths: &BTreeSet<u128>,
+    dominated_atoms: &BTreeSet<u128>,
+) -> bool {
+    if is_guaranteed_total_cheap_atom(expr, dominated_paths, dominated_atoms) {
+        return true;
+    }
     match expr {
-        ClvmExpr::Atom(b) if b.is_empty() => true, // () always returns ()
+        ClvmExpr::Atom(b) if b.is_empty() => true,
         ClvmExpr::Atom(b) => {
             let v = decode_clvm_int(b);
             v == 1 || (v > 0 && dominated_paths.contains(&(v as u128)))
         }
         ClvmExpr::Pair(head, rest) => match head.as_ref() {
-            ClvmExpr::Atom(b) if b == &[op::QUOTE] => true, // (q . X) is always total!
+            ClvmExpr::Atom(b) if b == &[op::QUOTE] => true,
             ClvmExpr::Atom(b) if b == &[op::CONS] => {
-                // `(c A B)` never faults if `A` and `B` are total!
                 if let Some([a, b_arg]) = extract_fixed_args::<2>(rest) {
-                    is_guaranteed_total(a, dominated_paths)
-                        && is_guaranteed_total(b_arg, dominated_paths)
+                    is_guaranteed_total_with_atoms(a, dominated_paths, dominated_atoms)
+                        && is_guaranteed_total_with_atoms(b_arg, dominated_paths, dominated_atoms)
                 } else {
                     false
                 }
             }
-            ClvmExpr::Atom(b) if b == &[op::LISTP] => {
-                // `(l X)` never faults on atom or pair if `X` is total!
+            ClvmExpr::Atom(b) if b == &[op::LISTP] || b == &[op::NOT] => {
                 if let Some([x]) = extract_fixed_args::<1>(rest) {
-                    is_guaranteed_total(x, dominated_paths)
+                    is_guaranteed_total_with_atoms(x, dominated_paths, dominated_atoms)
                 } else {
                     false
                 }
+            }
+            ClvmExpr::Atom(b) if b == &[op::ANY] || b == &[op::ALL] => {
+                let mut cursor = rest.as_ref();
+                while let ClvmExpr::Pair(arg, next) = cursor {
+                    if !is_guaranteed_total_with_atoms(arg, dominated_paths, dominated_atoms) {
+                        return false;
+                    }
+                    cursor = next;
+                }
+                cursor.is_nil()
             }
             ClvmExpr::Atom(b) if b == &[op::IF] => {
                 if let Some([c, t, e]) = extract_fixed_args::<3>(rest) {
-                    if !is_guaranteed_total(c, dominated_paths) {
+                    if !is_guaranteed_total_with_atoms(c, dominated_paths, dominated_atoms) {
                         return false;
                     }
                     let mut dom = dominated_paths.clone();
+                    let mut dom_a = dominated_atoms.clone();
                     collect_evaluated_paths(c, &mut dom);
-                    is_guaranteed_total(t, &dom) && is_guaranteed_total(e, &dom)
+                    collect_evaluated_atoms(c, &mut dom_a);
+                    is_guaranteed_total_with_atoms(t, &dom, &dom_a)
+                        && is_guaranteed_total_with_atoms(e, &dom, &dom_a)
                 } else {
                     false
                 }
             }
             _ => false,
         },
+    }
+}
+
+fn is_guaranteed_total_cheap_atom(
+    expr: &ClvmExpr,
+    dominated_paths: &BTreeSet<u128>,
+    dominated_atoms: &BTreeSet<u128>,
+) -> bool {
+    match expr {
+        ClvmExpr::Atom(b) if b.is_empty() => true,
+        ClvmExpr::Atom(b) => {
+            let v = decode_clvm_int(b);
+            if v <= 0 {
+                false
+            } else {
+                let p = v as u128;
+                dominated_paths.contains(&p) && dominated_atoms.contains(&p)
+            }
+        }
+        ClvmExpr::Pair(head, rest) => match head.as_ref() {
+            ClvmExpr::Atom(b) if b == &[op::QUOTE] => matches!(rest.as_ref(), ClvmExpr::Atom(_)),
+            ClvmExpr::Atom(b) if b == &[op::LISTP] || b == &[op::NOT] => {
+                if let Some([x]) = extract_fixed_args::<1>(rest) {
+                    is_guaranteed_total_with_atoms(x, dominated_paths, dominated_atoms)
+                } else {
+                    false
+                }
+            }
+            ClvmExpr::Atom(b) if b == &[op::ANY] || b == &[op::ALL] => {
+                let mut cursor = rest.as_ref();
+                while let ClvmExpr::Pair(arg, next) = cursor {
+                    if !is_guaranteed_total_with_atoms(arg, dominated_paths, dominated_atoms) {
+                        return false;
+                    }
+                    cursor = next;
+                }
+                cursor.is_nil()
+            }
+            ClvmExpr::Atom(b) if b == &[op::STRLEN] || b == &[op::LOGNOT] => {
+                if let Some([x]) = extract_fixed_args::<1>(rest) {
+                    is_guaranteed_total_cheap_atom(x, dominated_paths, dominated_atoms)
+                } else {
+                    false
+                }
+            }
+            ClvmExpr::Atom(b)
+                if b.len() == 1 && matches!(b[0], op::EQ | op::GT | op::GT_BYTES) =>
+            {
+                if let Some([x, y]) = extract_fixed_args::<2>(rest) {
+                    is_guaranteed_total_cheap_atom(x, dominated_paths, dominated_atoms)
+                        && is_guaranteed_total_cheap_atom(y, dominated_paths, dominated_atoms)
+                } else {
+                    false
+                }
+            }
+            ClvmExpr::Atom(b)
+                if b.len() == 1
+                    && matches!(
+                        b[0],
+                        op::ADD | op::SUB | op::LOGAND | op::LOGIOR | op::LOGXOR
+                    ) =>
+            {
+                let mut cursor = rest.as_ref();
+                while let ClvmExpr::Pair(arg, next) = cursor {
+                    if !is_guaranteed_total_cheap_atom(arg, dominated_paths, dominated_atoms) {
+                        return false;
+                    }
+                    cursor = next;
+                }
+                cursor.is_nil()
+            }
+            ClvmExpr::Atom(b) if b == &[op::IF] => {
+                if let Some([c, t, e]) = extract_fixed_args::<3>(rest) {
+                    if !is_guaranteed_total_with_atoms(c, dominated_paths, dominated_atoms) {
+                        return false;
+                    }
+                    let mut dom = dominated_paths.clone();
+                    let mut dom_a = dominated_atoms.clone();
+                    collect_evaluated_paths(c, &mut dom);
+                    collect_evaluated_atoms(c, &mut dom_a);
+                    is_guaranteed_total_cheap_atom(t, &dom, &dom_a)
+                        && is_guaranteed_total_cheap_atom(e, &dom, &dom_a)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+    }
+}
+
+fn is_atom_requiring_opcode(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        op::EQ
+            | op::GT
+            | op::GT_BYTES
+            | op::ADD
+            | op::SUB
+            | op::MUL
+            | op::DIV
+            | op::DIVMOD
+            | op::STRLEN
+            | op::SUBSTR
+            | op::CONCAT
+            | op::SHA256
+            | op::LOGAND
+            | op::LOGIOR
+            | op::LOGXOR
+            | op::LOGNOT
+            | op::ASH
+            | op::LSH
+    )
+}
+
+fn returns_guaranteed_atom(expr: &ClvmExpr) -> bool {
+    if expr.is_nil() {
+        return true;
+    }
+    if let ClvmExpr::Pair(h, r) = expr {
+        if let ClvmExpr::Atom(hb) = h.as_ref() {
+            if hb == &[op::QUOTE] {
+                return matches!(r.as_ref(), ClvmExpr::Atom(_));
+            }
+            if hb.len() == 1 {
+                return matches!(
+                    hb[0],
+                    op::EQ
+                        | op::GT
+                        | op::GT_BYTES
+                        | op::NOT
+                        | op::LISTP
+                        | op::ALL
+                        | op::ANY
+                        | op::ADD
+                        | op::SUB
+                        | op::MUL
+                        | op::DIV
+                        | op::STRLEN
+                        | op::SUBSTR
+                        | op::CONCAT
+                        | op::SHA256
+                        | op::COINID
+                        | op::LOGAND
+                        | op::LOGIOR
+                        | op::LOGXOR
+                        | op::LOGNOT
+                        | op::ASH
+                        | op::LSH
+                );
+            }
+        }
+    }
+    false
+}
+
+fn is_boolean_01_expr(expr: &ClvmExpr) -> bool {
+    if expr.is_nil() {
+        return true;
+    }
+    if let ClvmExpr::Pair(h, r) = expr {
+        if let ClvmExpr::Atom(hb) = h.as_ref() {
+            if hb == &[op::QUOTE] {
+                return **r == ClvmExpr::int(1);
+            }
+            if hb.len() == 1
+                && matches!(
+                    hb[0],
+                    op::EQ | op::GT | op::GT_BYTES | op::NOT | op::LISTP | op::ALL | op::ANY
+                )
+            {
+                let mut cur = r.as_ref();
+                while let ClvmExpr::Pair(_, next) = cur {
+                    cur = next;
+                }
+                return cur.is_nil();
+            }
+        }
+    }
+    false
+}
+
+/// Collect every tree path `p` proven to be a runtime CLVM atom whenever `expr` completes without trapping.
+pub fn collect_evaluated_atoms(expr: &ClvmExpr, out: &mut BTreeSet<u128>) {
+    if let ClvmExpr::Pair(head, rest) = expr {
+        if matches!(head.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+            return;
+        }
+        let requires_atoms = matches!(
+            head.as_ref(),
+            ClvmExpr::Atom(b) if b.len() == 1 && is_atom_requiring_opcode(b[0])
+        );
+        let mut items = Vec::new();
+        let mut cursor = rest.as_ref();
+        while let ClvmExpr::Pair(arg, next) = cursor {
+            items.push(arg.as_ref());
+            cursor = next;
+        }
+        if cursor.is_nil() {
+            for arg in items {
+                if requires_atoms {
+                    if let ClvmExpr::Atom(b) = arg {
+                        if !b.is_empty() {
+                            let v = decode_clvm_int(b);
+                            if v >= 2 {
+                                out.insert(v as u128);
+                            }
+                        }
+                    }
+                }
+                collect_evaluated_atoms(arg, out);
+            }
+        }
+    }
+}
+
+/// Collect every tree path `p` proven to be a runtime CLVM atom whenever `cond` evaluates to truthy.
+pub fn collect_truthy_dominated_atoms(cond: &ClvmExpr, out: &mut BTreeSet<u128>) {
+    collect_evaluated_atoms(cond, out);
+    // `(not (l X))` truthy ==> `(l X)` was `()` ==> `X` is an atom!
+    if let Some(inner) = unwrap_not_call(cond) {
+        if let ClvmExpr::Pair(lh, largs) = &inner {
+            if matches!(lh.as_ref(), ClvmExpr::Atom(b) if b == &[op::LISTP]) {
+                if let Some([ClvmExpr::Atom(b)]) = extract_fixed_args::<1>(largs) {
+                    if !b.is_empty() {
+                        let v = decode_clvm_int(b);
+                        if v >= 2 {
+                            out.insert(v as u128);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((a, qb, qe)) = is_lazy_if_apply(cond) {
+        if qe.is_nil() {
+            collect_truthy_dominated_atoms(a, out);
+            if let Some(b_body) = unquote(qb) {
+                collect_truthy_dominated_atoms(&b_body, out);
+            }
+        }
+    }
+    if let Some(args) = extract_same_variadic_op(cond, op::ALL) {
+        for a in &args {
+            collect_truthy_dominated_atoms(a, out);
+        }
+    }
+}
+
+/// Collect every tree path `p` guaranteed to have been safely evaluated whenever `cond` evaluates to truthy (`!= ()`).
+pub fn collect_truthy_dominated_paths(cond: &ClvmExpr, out: &mut BTreeSet<u128>) {
+    collect_evaluated_paths(cond, out);
+    // Short-circuit logical AND `(a (i A (q . B) ()) 1)`: if truthy, BOTH `A` and `B` evaluated truthy without trapping!
+    if let Some((a, qb, qe)) = is_lazy_if_apply(cond) {
+        if qe.is_nil() {
+            collect_truthy_dominated_paths(a, out);
+            if let Some(b_body) = unquote(qb) {
+                collect_truthy_dominated_paths(&b_body, out);
+            }
+        }
+    }
+    // Variadic `(all A B C ...)`: if truthy, EVERY argument evaluated truthy without trapping!
+    if let Some(args) = extract_same_variadic_op(cond, op::ALL) {
+        for a in &args {
+            collect_truthy_dominated_paths(a, out);
+        }
     }
 }
 
@@ -444,10 +734,13 @@ fn add_path_and_ancestors(p: u128, out: &mut BTreeSet<u128>) {
     if p <= 1 {
         return;
     }
-    // Walk down from root 1 along p's bit steps so every prefix pair is marked valid!
+    // Walk down from root 1 along p's bit steps: every strict ancestor `cur` before the final step
+    // was traversed as a `Pair`, so BOTH `path_first(cur)` and `path_rest(cur)` exist without faulting!
     let mut cur = 1u128;
     let mut rem = p;
     while rem > 1 {
+        out.insert(path_first(cur));
+        out.insert(path_rest(cur));
         cur = if rem & 1 == 0 {
             path_first(cur)
         } else {
@@ -456,6 +749,55 @@ fn add_path_and_ancestors(p: u128, out: &mut BTreeSet<u128>) {
         out.insert(cur);
         rem >>= 1;
     }
+}
+
+fn try_peel_cons_head_from_branch(
+    branch: &ClvmExpr,
+    expected_head: Option<&ClvmExpr>,
+) -> Option<(ClvmExpr, ClvmExpr)> {
+    if let ClvmExpr::Pair(h, args) = branch {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+            if let Some([head_val, tail_val]) = extract_fixed_args::<2>(args) {
+                if expected_head.is_none_or(|exp| exp == head_val) {
+                    return Some((head_val.clone(), tail_val.clone()));
+                }
+            }
+        }
+        // Peel through assertion-guarded branch `(a (i C2 (q . SUB_T) (q . (x))) 1)` (or symmetric)!
+        if let Some((c2, qt, qe)) = is_lazy_if_apply(branch) {
+            if let (Some(t2), Some(e2)) = (unquote(qt), unquote(qe)) {
+                if is_unconditional_raise(&e2) {
+                    let (peeled_h, next_t2) = try_peel_cons_head_from_branch(&t2, expected_head)?;
+                    let rebuilt = ClvmExpr::call_op(
+                        op::APPLY,
+                        [
+                            ClvmExpr::call_op(
+                                op::IF,
+                                [c2.clone(), ClvmExpr::quote(next_t2), ClvmExpr::quote(e2)],
+                            ),
+                            ClvmExpr::path(1),
+                        ],
+                    );
+                    return Some((peeled_h, rebuilt));
+                }
+                if is_unconditional_raise(&t2) {
+                    let (peeled_h, next_e2) = try_peel_cons_head_from_branch(&e2, expected_head)?;
+                    let rebuilt = ClvmExpr::call_op(
+                        op::APPLY,
+                        [
+                            ClvmExpr::call_op(
+                                op::IF,
+                                [c2.clone(), ClvmExpr::quote(t2), ClvmExpr::quote(next_e2)],
+                            ),
+                            ClvmExpr::path(1),
+                        ],
+                    );
+                    return Some((peeled_h, rebuilt));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_fixed_args<const N: usize>(mut list: &ClvmExpr) -> Option<[&ClvmExpr; N]> {
@@ -650,15 +992,23 @@ fn extract_same_variadic_op(expr: &ClvmExpr, opcode: u8) -> Option<Vec<ClvmExpr>
     None
 }
 
-fn record_constructed_frame_paths(expr: &ClvmExpr, base: u128, dom: &mut BTreeSet<u128>) {
+fn record_constructed_frame_paths(
+    expr: &ClvmExpr,
+    base: u128,
+    dom: &mut BTreeSet<u128>,
+    dom_atoms: &mut BTreeSet<u128>,
+) {
     dom.insert(base);
+    if returns_guaranteed_atom(expr) {
+        dom_atoms.insert(base);
+    }
     if let ClvmExpr::Pair(h, args) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
             if let Some([l, r]) = extract_fixed_args::<2>(args) {
                 let lf = path_first(base);
                 let rf = path_rest(base);
-                record_constructed_frame_paths(l, lf, dom);
-                record_constructed_frame_paths(r, rf, dom);
+                record_constructed_frame_paths(l, lf, dom, dom_atoms);
+                record_constructed_frame_paths(r, rf, dom, dom_atoms);
             }
         }
     }
@@ -674,8 +1024,9 @@ pub fn superoptimize_clvm(expr: &ClvmExpr, config: OptConfig) -> (ClvmExpr, Supe
 
     let mut dom = BTreeSet::new();
     dom.insert(1);
+    let dom_atoms = BTreeSet::new();
     let known_pairs = guaranteed_evaluated_pairs(expr);
-    let rewritten = rewrite_recursive(expr, &dom, &known_pairs, &mut stats);
+    let rewritten = rewrite_recursive(expr, &dom, &dom_atoms, &known_pairs, &mut stats);
 
     // Populate deterministic e-graph with both original and rewritten forms + local algebraic equivalences
     let mut egraph = ClvmEGraph::new();
@@ -698,7 +1049,8 @@ pub fn superoptimize_clvm(expr: &ClvmExpr, config: OptConfig) -> (ClvmExpr, Supe
 
     stats.enodes_explored = egraph.enode_count();
     let extracted = egraph.extract(orig_id, config);
-    let best = hoist_quoted_pool(&extracted);
+    let pooled = hoist_quoted_pool(&extracted);
+    let best = post_pool_const_and_digest_compress(&pooled, config, &mut stats);
     stats.bytes_after = best.serialized_len();
     (best, stats)
 }
@@ -706,6 +1058,7 @@ pub fn superoptimize_clvm(expr: &ClvmExpr, config: OptConfig) -> (ClvmExpr, Supe
 fn rewrite_recursive(
     expr: &ClvmExpr,
     dominated_paths: &BTreeSet<u128>,
+    dominated_atoms: &BTreeSet<u128>,
     known_pairs: &BTreeSet<u128>,
     stats: &mut SuperoptStats,
 ) -> ClvmExpr {
@@ -734,10 +1087,12 @@ fn rewrite_recursive(
                                     let opt_init_tail = rewrite_recursive(
                                         init_tail,
                                         dominated_paths,
+                                        dominated_atoms,
                                         known_pairs,
                                         stats,
                                     );
                                     let mut inner_dom = BTreeSet::new();
+                                    let mut inner_atoms = BTreeSet::new();
                                     inner_dom.insert(1);
                                     inner_dom.insert(2);
                                     inner_dom.insert(3);
@@ -745,12 +1100,16 @@ fn rewrite_recursive(
                                         &opt_init_tail,
                                         3,
                                         &mut inner_dom,
+                                        &mut inner_atoms,
                                     );
-
+                                    // Note: inside recursive `func_body`, a frame slot might mutate to a pair on recursion,
+                                    // so `func_body` uses empty initial `dominated_atoms`, while non-recursive `caller` gets `inner_atoms`!
+                                    let empty_atoms = BTreeSet::new();
                                     let func_pairs = guaranteed_evaluated_pairs(&func_body);
                                     let opt_func = rewrite_recursive(
                                         &func_body,
                                         &inner_dom,
+                                        &empty_atoms,
                                         &func_pairs,
                                         stats,
                                     );
@@ -758,6 +1117,7 @@ fn rewrite_recursive(
                                     let opt_caller = rewrite_recursive(
                                         &caller,
                                         &inner_dom,
+                                        &inner_atoms,
                                         &opt_func_pairs,
                                         stats,
                                     );
@@ -778,9 +1138,13 @@ fn rewrite_recursive(
                                 let opt_val = rewrite_recursive(
                                     first_slot,
                                     dominated_paths,
+                                    dominated_atoms,
                                     known_pairs,
                                     stats,
                                 );
+                                let mut val_atoms = dominated_atoms.clone();
+                                collect_evaluated_atoms(&opt_val, &mut val_atoms);
+
                                 let mut body_dom = BTreeSet::new();
                                 body_dom.insert(1);
                                 body_dom.insert(2);
@@ -788,8 +1152,29 @@ fn rewrite_recursive(
                                 for &p in dominated_paths {
                                     body_dom.insert((p << 1) | 1);
                                 }
-                                let opt_body =
-                                    rewrite_recursive(&caller, &body_dom, known_pairs, stats);
+                                let mut body_atoms = BTreeSet::new();
+                                if returns_guaranteed_atom(&opt_val) {
+                                    body_atoms.insert(2);
+                                }
+                                if let ClvmExpr::Atom(b) = &opt_val {
+                                    if !b.is_empty() {
+                                        let pv = decode_clvm_int(b);
+                                        if pv >= 2 && val_atoms.contains(&(pv as u128)) {
+                                            body_atoms.insert(2);
+                                        }
+                                    }
+                                }
+                                for &a in &val_atoms {
+                                    body_atoms.insert((a << 1) | 1);
+                                }
+                                let body_pairs = guaranteed_evaluated_pairs(&caller);
+                                let opt_body = rewrite_recursive(
+                                    &caller,
+                                    &body_dom,
+                                    &body_atoms,
+                                    &body_pairs,
+                                    stats,
+                                );
                                 return ClvmExpr::call_op(
                                     op::APPLY,
                                     [
@@ -804,14 +1189,30 @@ fn rewrite_recursive(
                 // Case 2c: Closed helper call `(a (q . CLOSED_BODY) FRAME)` — optimize `CLOSED_BODY` too!
                 if let Some(closed_body) = unquote(q_caller) {
                     if !q_caller.is_nil() {
-                        let opt_frame =
-                            rewrite_recursive(env_build, dominated_paths, known_pairs, stats);
+                        let opt_frame = rewrite_recursive(
+                            env_build,
+                            dominated_paths,
+                            dominated_atoms,
+                            known_pairs,
+                            stats,
+                        );
                         let mut inner_dom = BTreeSet::new();
+                        let mut inner_atoms = BTreeSet::new();
                         inner_dom.insert(1);
-                        record_constructed_frame_paths(&opt_frame, 1, &mut inner_dom);
+                        record_constructed_frame_paths(
+                            &opt_frame,
+                            1,
+                            &mut inner_dom,
+                            &mut inner_atoms,
+                        );
                         let closed_pairs = guaranteed_evaluated_pairs(&closed_body);
-                        let opt_closed =
-                            rewrite_recursive(&closed_body, &inner_dom, &closed_pairs, stats);
+                        let opt_closed = rewrite_recursive(
+                            &closed_body,
+                            &inner_dom,
+                            &inner_atoms,
+                            &closed_pairs,
+                            stats,
+                        );
                         return ClvmExpr::call_op(
                             op::APPLY,
                             [ClvmExpr::quote(opt_closed), opt_frame],
@@ -823,7 +1224,7 @@ fn rewrite_recursive(
     }
 
     // 3. Totality-Guided Lazy-to-Strict `if` Lowering:
-    //    `(a (i COND (q . THEN) (q . ELSE)) 1) ==> (i COND THEN ELSE)`
+    //    `(a (i COND (q . THEN) (q . ELSE)) 1) ==> (i COND THEN ELSE)` (or `(all ...)` / `(any ...)`)
     if let ClvmExpr::Pair(h, args) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
             if let Some([prog, env]) = extract_fixed_args::<2>(args) {
@@ -831,8 +1232,13 @@ fn rewrite_recursive(
                     if let ClvmExpr::Pair(ih, iargs) = prog {
                         if matches!(ih.as_ref(), ClvmExpr::Atom(b) if b == &[op::IF]) {
                             if let Some([cond, q_then, q_else]) = extract_fixed_args::<3>(iargs) {
-                                let mut opt_cond =
-                                    rewrite_recursive(cond, dominated_paths, known_pairs, stats);
+                                let mut opt_cond = rewrite_recursive(
+                                    cond,
+                                    dominated_paths,
+                                    dominated_atoms,
+                                    known_pairs,
+                                    stats,
+                                );
                                 // 100% Universal Algebraic Identity: `(i (not C) T E) === (i C E T)`
                                 // Unwraps arbitrary chains `(not (not ... C))`!
                                 let mut swapped = false;
@@ -846,48 +1252,181 @@ fn rewrite_recursive(
                                     (q_then, q_else)
                                 };
 
-                                let mut branch_dom = dominated_paths.clone();
-                                collect_evaluated_paths(&opt_cond, &mut branch_dom);
+                                let mut then_dom = dominated_paths.clone();
+                                let mut then_atoms = dominated_atoms.clone();
+                                collect_truthy_dominated_paths(&opt_cond, &mut then_dom);
+                                collect_truthy_dominated_atoms(&opt_cond, &mut then_atoms);
+                                let mut else_dom = dominated_paths.clone();
+                                let mut else_atoms = dominated_atoms.clone();
+                                collect_evaluated_paths(&opt_cond, &mut else_dom);
+                                collect_evaluated_atoms(&opt_cond, &mut else_atoms);
+                                // Also handle `if x is Pair` / `if (l x)`: when `(l x)` is falsy (`else`), `x` IS an atom!
+                                if let ClvmExpr::Pair(lh, largs) = &opt_cond {
+                                    if matches!(lh.as_ref(), ClvmExpr::Atom(b) if b == &[op::LISTP]) {
+                                        if let Some([ClvmExpr::Atom(b)]) =
+                                            extract_fixed_args::<1>(largs)
+                                        {
+                                            if !b.is_empty() {
+                                                let v = decode_clvm_int(b);
+                                                if v >= 2 {
+                                                    else_atoms.insert(v as u128);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let mut unconditional_atoms = dominated_atoms.clone();
+                                collect_evaluated_atoms(&opt_cond, &mut unconditional_atoms);
 
                                 if let (Some(then_body), Some(else_body)) =
                                     (unquote(eff_q_then), unquote(eff_q_else))
                                 {
                                     let opt_then = rewrite_recursive(
                                         &then_body,
-                                        &branch_dom,
+                                        &then_dom,
+                                        &then_atoms,
                                         known_pairs,
                                         stats,
                                     );
                                     let opt_else = rewrite_recursive(
                                         &else_body,
-                                        &branch_dom,
+                                        &else_dom,
+                                        &else_atoms,
                                         known_pairs,
                                         stats,
                                     );
 
-                                    if is_guaranteed_total(&opt_then, &branch_dom)
-                                        && is_guaranteed_total(&opt_else, &branch_dom)
-                                    {
+                                    // Note: for strict `(i C T E)`, BOTH `T` and `E` execute regardless of whether `C` was truthy,
+                                    // so strict lowering requires totality under `(else_dom, unconditional_atoms)`!
+                                    if is_guaranteed_total_with_atoms(
+                                        &opt_then,
+                                        &else_dom,
+                                        &unconditional_atoms,
+                                    ) && is_guaranteed_total_with_atoms(
+                                        &opt_else,
+                                        &else_dom,
+                                        &unconditional_atoms,
+                                    ) {
                                         stats.lazy_ifs_lowered_to_strict += 1;
+                                        if opt_else.is_nil() && is_boolean_01_expr(&opt_then) {
+                                            let mut all_args = Vec::new();
+                                            if let Some(ca) =
+                                                extract_same_variadic_op(&opt_cond, op::ALL)
+                                            {
+                                                all_args.extend(ca);
+                                            } else {
+                                                all_args.push(opt_cond);
+                                            }
+                                            if let Some(ta) =
+                                                extract_same_variadic_op(&opt_then, op::ALL)
+                                            {
+                                                all_args.extend(ta);
+                                            } else {
+                                                all_args.push(opt_then);
+                                            }
+                                            return ClvmExpr::call_op(op::ALL, all_args);
+                                        }
+                                        if opt_then == ClvmExpr::quote(ClvmExpr::int(1))
+                                            && is_boolean_01_expr(&opt_else)
+                                        {
+                                            let mut any_args = Vec::new();
+                                            if let Some(ca) =
+                                                extract_same_variadic_op(&opt_cond, op::ANY)
+                                            {
+                                                any_args.extend(ca);
+                                            } else {
+                                                any_args.push(opt_cond);
+                                            }
+                                            if let Some(ea) =
+                                                extract_same_variadic_op(&opt_else, op::ANY)
+                                            {
+                                                any_args.extend(ea);
+                                            } else {
+                                                any_args.push(opt_else);
+                                            }
+                                            return ClvmExpr::call_op(op::ANY, any_args);
+                                        }
                                         return ClvmExpr::call_op(
                                             op::IF,
                                             [opt_cond, opt_then, opt_else],
                                         );
                                     }
 
-                                    return ClvmExpr::call_op(
+                                    // Factor common total `(c H ...)` list prefixes shared across all non-raising arms!
+                                    let candidate_lazy_if = ClvmExpr::call_op(
                                         op::APPLY,
                                         [
                                             ClvmExpr::call_op(
                                                 op::IF,
                                                 [
-                                                    opt_cond,
-                                                    ClvmExpr::quote(opt_then),
-                                                    ClvmExpr::quote(opt_else),
+                                                    opt_cond.clone(),
+                                                    ClvmExpr::quote(opt_then.clone()),
+                                                    ClvmExpr::quote(opt_else.clone()),
                                                 ],
                                             ),
                                             ClvmExpr::path(1),
                                         ],
+                                    );
+                                    let mut factor_dom = else_dom.clone();
+                                    for kp in guaranteed_evaluated_pairs(&candidate_lazy_if) {
+                                        factor_dom.insert(kp);
+                                        factor_dom.insert(path_first(kp));
+                                        factor_dom.insert(path_rest(kp));
+                                    }
+                                    let mut cur_then = opt_then;
+                                    let mut cur_else = opt_else;
+                                    let mut factored_heads = Vec::new();
+                                    while let Some((cand_h, next_t)) =
+                                        try_peel_cons_head_from_branch(&cur_then, None)
+                                    {
+                                        if !is_guaranteed_total_with_atoms(
+                                            &cand_h,
+                                            &factor_dom,
+                                            &unconditional_atoms,
+                                        ) {
+                                            break;
+                                        }
+                                        let Some((_, next_e)) =
+                                            try_peel_cons_head_from_branch(&cur_else, Some(&cand_h))
+                                        else {
+                                            break;
+                                        };
+                                        factored_heads.push(cand_h);
+                                        cur_then = next_t;
+                                        cur_else = next_e;
+                                    }
+
+                                    let residual_if = if is_guaranteed_total_with_atoms(
+                                        &cur_then,
+                                        &else_dom,
+                                        &unconditional_atoms,
+                                    ) && is_guaranteed_total_with_atoms(
+                                        &cur_else,
+                                        &else_dom,
+                                        &unconditional_atoms,
+                                    ) {
+                                        stats.lazy_ifs_lowered_to_strict += 1;
+                                        ClvmExpr::call_op(op::IF, [opt_cond, cur_then, cur_else])
+                                    } else {
+                                        ClvmExpr::call_op(
+                                            op::APPLY,
+                                            [
+                                                ClvmExpr::call_op(
+                                                    op::IF,
+                                                    [
+                                                        opt_cond,
+                                                        ClvmExpr::quote(cur_then),
+                                                        ClvmExpr::quote(cur_else),
+                                                    ],
+                                                ),
+                                                ClvmExpr::path(1),
+                                            ],
+                                        )
+                                    };
+                                    return factored_heads.into_iter().rev().fold(
+                                        residual_if,
+                                        |acc, h| ClvmExpr::call_op(op::CONS, [h, acc]),
                                     );
                                 }
                             }
@@ -898,21 +1437,40 @@ fn rewrite_recursive(
         }
     }
 
-    // 4. Recursively optimize children, tracking left-to-right dominated paths for strict operators
+    // 4. Recursively optimize children, tracking left-to-right dominated paths & atoms for strict operators
     match expr {
         ClvmExpr::Atom(_) => expr.clone(),
         ClvmExpr::Pair(head, tail) => {
-            let opt_head = rewrite_recursive(head, dominated_paths, known_pairs, stats);
+            let opt_head =
+                rewrite_recursive(head, dominated_paths, dominated_atoms, known_pairs, stats);
             let mut cur_dom = dominated_paths.clone();
+            let mut cur_atoms = dominated_atoms.clone();
+            let requires_atoms = matches!(
+                &opt_head,
+                ClvmExpr::Atom(b) if b.len() == 1 && is_atom_requiring_opcode(b[0])
+            );
             let mut items = Vec::new();
             let mut cursor = tail.as_ref();
             while let ClvmExpr::Pair(arg, next) = cursor {
-                let opt_arg = rewrite_recursive(arg, &cur_dom, known_pairs, stats);
+                let opt_arg =
+                    rewrite_recursive(arg, &cur_dom, &cur_atoms, known_pairs, stats);
                 collect_evaluated_paths(&opt_arg, &mut cur_dom);
+                collect_evaluated_atoms(&opt_arg, &mut cur_atoms);
+                if requires_atoms {
+                    if let ClvmExpr::Atom(b) = &opt_arg {
+                        if !b.is_empty() {
+                            let v = decode_clvm_int(b);
+                            if v >= 2 {
+                                cur_atoms.insert(v as u128);
+                            }
+                        }
+                    }
+                }
                 items.push(opt_arg);
                 cursor = next;
             }
-            let opt_tail = rewrite_recursive(cursor, &cur_dom, known_pairs, stats);
+            let opt_tail =
+                rewrite_recursive(cursor, &cur_dom, &cur_atoms, known_pairs, stats);
 
             // Flatten associative variadic CLVM operators: `all` (34), `any` (33), `+` (16), `concat` (14)
             // AND fuse `(sha256 (concat A B)) ==> (sha256 A B)` (eliminating intermediate heap concat!)
@@ -1066,13 +1624,23 @@ pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
     // Populate `key_to_lit`, rewriting any pooled closure body that transitively contains sub-candidates!
     let mut key_to_lit: BTreeMap<String, ClvmExpr> = BTreeMap::new();
     for (key, raw_lit) in &raw_key_to_lit {
-        let final_lit = if rec_bodies.contains(raw_lit) && ctx.has_strict_sub_candidate(raw_lit) {
+        let is_code_closure = rec_bodies.contains(raw_lit) || helper_bodies.contains(raw_lit);
+        let mut final_lit = if rec_bodies.contains(raw_lit) && ctx.has_strict_sub_candidate(raw_lit)
+        {
             rewrite_rec_body_with_pool(raw_lit, 0, &ctx)
         } else if helper_bodies.contains(raw_lit) && ctx.has_strict_sub_candidate(raw_lit) {
             rewrite_open_with_pool(raw_lit, 0, &ctx)
         } else {
             raw_lit.clone()
         };
+        if is_code_closure {
+            let mut dummy_stats = SuperoptStats::default();
+            final_lit = optimize_evaluated_code_post_pool(
+                &final_lit,
+                OptConfig::default(),
+                &mut dummy_stats,
+            );
+        }
         key_to_lit.insert(key.clone(), final_lit);
     }
 
@@ -1992,6 +2560,326 @@ fn rewrite_open_loop_body_with_pool(
             ClvmExpr::pair((**h).clone(), ClvmExpr::improper_list(items, tail))
         }
     }
+}
+
+fn post_pool_const_and_digest_compress(
+    expr: &ClvmExpr,
+    config: OptConfig,
+    stats: &mut SuperoptStats,
+) -> ClvmExpr {
+    // Handle top-level `(a (q . P_pooled) (c (q . POOL_DATA) 1))` wrapper without touching `POOL_DATA`!
+    if let ClvmExpr::Pair(h, args) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([q_prog, env_expr]) = extract_fixed_args::<2>(args) {
+                if let Some(prog_body) = unquote(q_prog) {
+                    if !q_prog.is_nil() {
+                        if let ClvmExpr::Pair(ch, cargs) = env_expr {
+                            if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+                                if let Some([first_slot, tail_one]) = extract_fixed_args::<2>(cargs)
+                                {
+                                    // Note: if `first_slot` is `(q . POOL_DATA)` and `prog_body` is NOT `(a 2 1)` / `(a 4 1)`,
+                                    // preserve `first_slot` untouched as static pool data and optimize `prog_body` as code!
+                                    if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1])
+                                        && matches!(first_slot, ClvmExpr::Pair(qh, _) if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]))
+                                        && !is_trampoline_caller_a_2_1(&prog_body)
+                                    {
+                                        let opt_prog = optimize_evaluated_code_post_pool(
+                                            &prog_body, config, stats,
+                                        );
+                                        return ClvmExpr::call_op(
+                                            op::APPLY,
+                                            [
+                                                ClvmExpr::quote(opt_prog),
+                                                ClvmExpr::call_op(
+                                                    op::CONS,
+                                                    [first_slot.clone(), ClvmExpr::path(1)],
+                                                ),
+                                            ],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    optimize_evaluated_code_post_pool(expr, config, stats)
+}
+
+fn is_trampoline_caller_a_4_1(expr: &ClvmExpr) -> bool {
+    if let ClvmExpr::Pair(ah, aargs) = expr {
+        if matches!(ah.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([p4, p1]) = extract_fixed_args::<2>(aargs) {
+                return matches!(p4, ClvmExpr::Atom(b) if b == &[4])
+                    && matches!(p1, ClvmExpr::Atom(b) if b == &[1]);
+            }
+        }
+    }
+    false
+}
+
+fn unquote_const_atom_bytes(expr: &ClvmExpr) -> Option<Vec<u8>> {
+    if expr.is_nil() {
+        return Some(Vec::new());
+    }
+    if let ClvmExpr::Pair(h, r) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+            if let ClvmExpr::Atom(bytes) = r.as_ref() {
+                return Some(bytes.clone());
+            }
+        }
+    }
+    None
+}
+
+fn try_compress_small_preimage_digest(bytes: &[u8]) -> Option<ClvmExpr> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    if bytes == sha256_atom(&[]) {
+        // `sha256(0x01)` = 7 bytes vs 35 bytes (-28 B)!
+        return Some(ClvmExpr::call_op(
+            op::SHA256,
+            [ClvmExpr::quote(ClvmExpr::int(1))],
+        ));
+    }
+    if bytes == sha256_atom(&[1]) {
+        // `sha256(0x0101)` = 9 bytes vs 35 bytes (-26 B)!
+        return Some(ClvmExpr::call_op(
+            op::SHA256,
+            [ClvmExpr::quote(ClvmExpr::Atom(vec![0x01, 0x01]))],
+        ));
+    }
+    if bytes == sha256_atom(&[2]) {
+        // `sha256(0x0102)` = 9 bytes vs 35 bytes (-26 B)!
+        return Some(ClvmExpr::call_op(
+            op::SHA256,
+            [ClvmExpr::quote(ClvmExpr::Atom(vec![0x01, 0x02]))],
+        ));
+    }
+    if bytes == sha256_atom(&[4]) {
+        // `sha256(0x0104)` = 9 bytes vs 35 bytes (-26 B)!
+        return Some(ClvmExpr::call_op(
+            op::SHA256,
+            [ClvmExpr::quote(ClvmExpr::Atom(vec![0x01, 0x04]))],
+        ));
+    }
+    None
+}
+
+fn optimize_evaluated_code_post_pool(
+    expr: &ClvmExpr,
+    config: OptConfig,
+    stats: &mut SuperoptStats,
+) -> ClvmExpr {
+    // 1. Unpooled 32-byte canonical small-preimage hash compression (`--opt=mempool` / `--opt=size`)
+    if let ClvmExpr::Pair(h, r) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+            if config.byte_weight >= 1000 {
+                if let ClvmExpr::Atom(bytes) = r.as_ref() {
+                    if let Some(compressed) = try_compress_small_preimage_digest(bytes) {
+                        stats.const_prefixes_coalesced += 1;
+                        return compressed;
+                    }
+                }
+            }
+            return expr.clone();
+        }
+    }
+
+    // 2. Lazy-if `(a (i C (q . T) (q . E)) 1)`: optimize `C`, `T`, `E` as evaluated code!
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        let opt_c = optimize_evaluated_code_post_pool(cond, config, stats);
+        let opt_qt = if let Some(tb) = unquote(qt) {
+            if tb.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                ClvmExpr::quote(optimize_evaluated_code_post_pool(&tb, config, stats))
+            }
+        } else {
+            optimize_evaluated_code_post_pool(qt, config, stats)
+        };
+        let opt_qe = if let Some(eb) = unquote(qe) {
+            if eb.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                ClvmExpr::quote(optimize_evaluated_code_post_pool(&eb, config, stats))
+            }
+        } else {
+            optimize_evaluated_code_post_pool(qe, config, stats)
+        };
+        return ClvmExpr::call_op(
+            op::APPLY,
+            [
+                ClvmExpr::call_op(op::IF, [opt_c, opt_qt, opt_qe]),
+                ClvmExpr::path(1),
+            ],
+        );
+    }
+
+    // 3. `(a PROG ENV)` closures & trampolines
+    if let ClvmExpr::Pair(h, args) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([prog, env_expr]) = extract_fixed_args::<2>(args) {
+                if let Some(prog_body) = unquote(prog) {
+                    if !prog.is_nil() {
+                        // Case 3a: `(a (q . (a 2 1)) (c (q . REC_BODY) INIT))`
+                        if is_trampoline_caller_a_2_1(&prog_body) {
+                            if let ClvmExpr::Pair(ch, cargs) = env_expr {
+                                if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+                                    if let Some([q_rec, init_args]) = extract_fixed_args::<2>(cargs)
+                                    {
+                                        if let Some(rec_body) = unquote(q_rec) {
+                                            if !q_rec.is_nil() {
+                                                let opt_rec = optimize_evaluated_code_post_pool(
+                                                    &rec_body, config, stats,
+                                                );
+                                                let opt_init = optimize_evaluated_code_post_pool(
+                                                    init_args, config, stats,
+                                                );
+                                                return ClvmExpr::call_op(
+                                                    op::APPLY,
+                                                    [
+                                                        prog.clone(),
+                                                        ClvmExpr::call_op(
+                                                            op::CONS,
+                                                            [ClvmExpr::quote(opt_rec), opt_init],
+                                                        ),
+                                                    ],
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Case 3b: `(a (q . (a 4 1)) (c (c (q . REC_BODY) POOL_PATH) INIT))`
+                        if is_trampoline_caller_a_4_1(&prog_body) {
+                            if let ClvmExpr::Pair(ch, cargs) = env_expr {
+                                if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+                                    if let Some([self_pair, init_args]) =
+                                        extract_fixed_args::<2>(cargs)
+                                    {
+                                        if let ClvmExpr::Pair(sch, scargs) = self_pair {
+                                            if matches!(sch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                                            {
+                                                if let Some([q_rec, pool_ref]) =
+                                                    extract_fixed_args::<2>(scargs)
+                                                {
+                                                    if let Some(rec_body) = unquote(q_rec) {
+                                                        if !q_rec.is_nil() {
+                                                            let opt_rec =
+                                                                optimize_evaluated_code_post_pool(
+                                                                    &rec_body, config, stats,
+                                                                );
+                                                            let opt_init =
+                                                                optimize_evaluated_code_post_pool(
+                                                                    init_args, config, stats,
+                                                                );
+                                                            return ClvmExpr::call_op(
+                                                                op::APPLY,
+                                                                [
+                                                                    prog.clone(),
+                                                                    ClvmExpr::call_op(
+                                                                        op::CONS,
+                                                                        [
+                                                                            ClvmExpr::call_op(
+                                                                                op::CONS,
+                                                                                [
+                                                                                    ClvmExpr::quote(
+                                                                                        opt_rec,
+                                                                                    ),
+                                                                                    pool_ref
+                                                                                        .clone(),
+                                                                                ],
+                                                                            ),
+                                                                            opt_init,
+                                                                        ],
+                                                                    ),
+                                                                ],
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Case 3c: General `(a (q . BODY) ENV)` (let-frame or unpooled helper)
+                        let opt_body = optimize_evaluated_code_post_pool(&prog_body, config, stats);
+                        let opt_env = optimize_evaluated_code_post_pool(env_expr, config, stats);
+                        return ClvmExpr::call_op(op::APPLY, [ClvmExpr::quote(opt_body), opt_env]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Operator calls — including variadic `sha256` & `concat` adjacent constant-byte coalescing!
+    match expr {
+        ClvmExpr::Atom(_) => expr.clone(),
+        ClvmExpr::Pair(head, tail) => {
+            let opt_head = optimize_evaluated_code_post_pool(head, config, stats);
+            let mut items = Vec::new();
+            let mut cursor = tail.as_ref();
+            while let ClvmExpr::Pair(arg, next) = cursor {
+                // Note: inside `(sha256 (q . 2) (q . <32-byte-hash>) ...)`, do NOT expand `<32-byte-hash>`
+                // into `(sha256 (q . 0x0104))` BEFORE checking if `(q . 2) + (q . <32-byte-hash>)` is small?
+                // Actually: `(sha256 (q . 2) (sha256 (q . 0x0104)) X)` = `4 + 9 = 13 B`, whereas
+                // `(sha256 (q . 0x02 || <32B>) X)` = `36 B`! `13 B` is 23 BYTES SMALLER than `36 B`!
+                // So expanding small-preimage digests FIRST and coalescing remaining adjacent quotes SECOND is strictly optimal!
+                items.push(optimize_evaluated_code_post_pool(arg, config, stats));
+                cursor = next;
+            }
+            let opt_tail = if cursor.is_nil() {
+                ClvmExpr::nil()
+            } else {
+                optimize_evaluated_code_post_pool(cursor, config, stats)
+            };
+
+            if opt_tail.is_nil() {
+                if let ClvmExpr::Atom(hb) = &opt_head {
+                    if hb.len() == 1 && matches!(hb[0], op::SHA256 | op::CONCAT) {
+                        let coalesced = coalesce_adjacent_const_atoms(items, stats);
+                        if hb[0] == op::CONCAT && coalesced.len() == 1 {
+                            if unquote_const_atom_bytes(&coalesced[0]).is_some() {
+                                return coalesced.into_iter().next().unwrap();
+                            }
+                        }
+                        return ClvmExpr::call_op(hb[0], coalesced);
+                    }
+                }
+            }
+
+            ClvmExpr::pair(opt_head, ClvmExpr::improper_list(items, opt_tail))
+        }
+    }
+}
+
+fn coalesce_adjacent_const_atoms(items: Vec<ClvmExpr>, stats: &mut SuperoptStats) -> Vec<ClvmExpr> {
+    let mut out: Vec<ClvmExpr> = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(cur_bytes) = unquote_const_atom_bytes(&item) {
+            if let Some(prev) = out.last_mut() {
+                if let Some(mut prev_bytes) = unquote_const_atom_bytes(prev) {
+                    prev_bytes.extend_from_slice(&cur_bytes);
+                    *prev = if prev_bytes.is_empty() {
+                        ClvmExpr::nil()
+                    } else {
+                        ClvmExpr::quote(ClvmExpr::Atom(prev_bytes))
+                    };
+                    stats.const_prefixes_coalesced += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(item);
+    }
+    out
 }
 
 #[cfg(test)]

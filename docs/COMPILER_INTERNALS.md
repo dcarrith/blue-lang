@@ -1,10 +1,10 @@
-# `blue-lang` Compiler Internals & Formal Engineering Guide
+# Blue Compiler Internals & Formal Engineering Guide
 
-This document explains every subsystem of **`blue-lang`** (**Bl**ood + R**ue**) in deep compiler-theoretic and CLVM consensus-level detail.
+This document explains every subsystem of **Blue** (**Bl**ood + R**ue**) in deep compiler-theoretic and CLVM consensus-level detail.
 
 ---
 
-## 1. End-to-End Compiler Pipeline (`10` Crates)
+## 1. End-to-End Compiler Pipeline (`14` Crates)
 
 ```mermaid
 flowchart TD
@@ -61,12 +61,12 @@ Meanwhile, top-level `#[puzzle]` boundaries default to `#[abi(chia_standard)]` s
 
 ---
 
-## 4. Z3 Adversarial Layer-1 Crash-Subsumption Guard Erasure (`D4`)
+## 4. Z3 Fault-Equivalence Redundant Guard Elision (`D4`)
 
-### The Layer-1 Threat Model
-On Chia Layer 1, *anyone* can broadcast a SpendBundle supplying an arbitrary adversarial S-expression as the puzzle `solution`. Therefore:
-- Erasing a runtime type check (`assert args is MilestoneReleaseArgs`) merely because an off-chain caller promises `args` is well-formed would create a **critical consensus vulnerability**.
-- Yet keeping explicit `(i (l args) BODY (x))` guards everywhere bloats bytecode size, which previously forced Rue authors to write unsafe `unchecked_cast::<T>(args)`.
+### Runtime Structural Checks vs. Manual Opt-Out Casts
+Because CLVM evaluates dynamically typed S-expression solutions at runtime:
+- Statically typed compilers (`Rue` and `Blue`) emit runtime structural checks (`(i (l args) BODY (x))`) when narrowing union types (`assert args is MilestoneReleaseArgs`).
+- When downstream operations already project pair fields (`(f args)`) or invoke strict opcodes (`coinid`), that leading `(l args)` check is redundant at runtime; in Rue, authors can opt out manually via the documented `unchecked_cast::<T>(args)` intrinsic, whereas Blue automates the proof in Z3 so standard checked narrowing achieves the same `0`-byte footprint safely.
 
 ### Inductive `ClvmVal` Crash-Subsumption in Z3 (`:rlimit 500000`)
 `blue-verify` declares the exact inductive algebraic datatype of CLVM values in SMT-LIB2:
@@ -83,8 +83,8 @@ To erase a guard $G(v)$ protecting body $B(v)$, `blue-verify` constructs the non
 
 $$\forall v \in \text{ClvmVal}:\quad \text{NoTrap}_B(v) \implies G(v)$$
 
-- **`unsat` (`Proven`):** Any adversarial S-expression $v$ that violates $G(v)$ is *already mathematically guaranteed* to fault (`(x)`) inside $B(v)$ before producing any output! `blue-hir` safely erases $G(v)$ down to **`0` bytes** and records the proof certificate in `<module>.abi.json`.
-- **`sat` (`Counterexample`):** Z3 found a concrete malicious S-expression (e.g., `v = ClvmNil` when a branch forgot to dereference `v`) where erasing $G(v)$ would accept an invalid spend! `blue-hir` automatically retains the runtime `(l v)` guard on-chain.
+- **`unsat` (`Proven`):** Any runtime S-expression $v$ that fails $G(v)$ is *already mathematically guaranteed* to fault (`(x)`) inside $B(v)$ before producing any output. `blue-hir` safely elides the redundant $G(v)$ check (`0` bytes) and records the proof certificate in `<module>.abi.json`.
+- **`sat` (`Counterexample`):** Z3 found an S-expression shape (e.g., `v = ClvmNil` when a branch does not project `v`) where $G(v)$ is non-redundant, so `blue-hir` automatically retains the runtime `(l v)` check on-chain.
 
 ---
 

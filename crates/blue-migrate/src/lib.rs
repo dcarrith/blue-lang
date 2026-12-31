@@ -1,6 +1,6 @@
 //! Automated `.rue` -> `.blue` AST-to-AST Source Migrator (`blue migrate`, Decision D2).
 //!
-//! Parses existing Rue (`0.13.x`) puzzle files and upgrades them into idiomatic `blue-lang`:
+//! Parses existing Rue (`0.13.x`) puzzle files and upgrades them into idiomatic Blue:
 //! 1. Infers complete transitive Blood capability signatures (`needs { ... }` & `fails { ... }`).
 //! 2. Eliminates `unchecked_cast::<T>(x)` escape hatches, converting them into safe Z3
 //!    crash-subsumption narrowing (`assert x is T;`).
@@ -410,7 +410,7 @@ fn scan_expr(expr: &Expr, needs: &mut BTreeSet<String>, callees: &mut BTreeSet<S
 
 fn render_blue_module(m: &Module) -> String {
     let mut out = format!(
-        "// Auto-migrated to blue-lang v{} (`blue migrate --from-rue`)\n\n",
+        "// Auto-migrated to Blue v{} (`blue migrate --from-rue`)\n\n",
         env!("CARGO_PKG_VERSION")
     );
     for item in &m.items {

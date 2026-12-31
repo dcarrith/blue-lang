@@ -1,0 +1,34 @@
+// CHIP-0051: Reward Distributor Continuous Per-Second Sync Action (Blue 0.8.0)
+
+import chips_lib::*;
+
+verify monotonic_sync_clock(last_update: Int, update_time: Int, epoch_end: Int) {
+    assume update_time > last_update && !(update_time > epoch_end);
+    assert update_time - last_update >= 1 && epoch_end - last_update >= 1;
+}
+
+#[puzzle]
+#[max_cost(6500000)]
+export fn chip0051_rd_sync(truths: (Any, DistributorState), update_time: Int) -> ((Any, DistributorState), List<Condition>)
+  needs { Time.Assert, Announce.Puzzle }
+  fails { InvalidSyncTimestamp } {
+    let st: DistributorState = truths.rest;
+    assert update_time > st.last_update && !(update_time > st.epoch_end), InvalidSyncTimestamp;
+    let elapsed = update_time - st.last_update;
+    let window = st.epoch_end - st.last_update;
+    let per_share = if st.active_shares > 0 { st.remaining_rewards * elapsed / (st.active_shares * window) } else { 0 };
+    let distributed = per_share * st.active_shares;
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount,
+        cumulative_payout: st.cumulative_payout + per_share,
+        remaining_rewards: st.remaining_rewards - distributed,
+        active_shares: st.active_shares,
+        last_update: update_time,
+        epoch_end: st.epoch_end,
+    };
+    let ann = "s" + tree_hash_pair(tree_hash_atom(update_time), tree_hash_atom(st.epoch_end));
+    return ((truths.first, new_state), [
+        AssertSecondsAbsolute { seconds: update_time },
+        CreatePuzzleAnnouncement { message: ann },
+    ]);
+}

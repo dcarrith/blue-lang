@@ -1,0 +1,58 @@
+// CHIP-0051: Reward Distributor Commit Future-Epoch Incentives Action (Rue 0.13.1)
+import chips_lib::*;
+
+export fn main(
+    reward_slot_1st_hash: Bytes32,
+    commitment_slot_1st_hash: Bytes32,
+    epoch_seconds: Int,
+    truths: (Any, DistributorState),
+    slot_counter: Int,
+    slot_epoch_time: Int,
+    slot_next_init: Int,
+    slot_total_rewards: Int,
+    clawback_ph: Bytes32,
+    rewards_to_add: Int,
+) -> ((Any, DistributorState), List<Condition>) {
+    let st = truths.rest;
+    assert !(st.epoch_end > slot_epoch_time) && rewards_to_add > 0 && epoch_seconds > 0;
+    let old_reward_hash = tree_hash([slot_counter, slot_epoch_time, slot_next_init, slot_total_rewards]);
+    let new_reward_hash = tree_hash([
+        slot_counter + 1,
+        slot_epoch_time,
+        slot_next_init,
+        slot_total_rewards + rewards_to_add,
+    ]);
+    let commit_hash = tree_hash([slot_epoch_time, clawback_ph, rewards_to_add]);
+    let old_reward_ph = slot_puzzle_hash(reward_slot_1st_hash, old_reward_hash);
+    let new_reward_ph = slot_puzzle_hash(reward_slot_1st_hash, new_reward_hash);
+    let commit_ph = slot_puzzle_hash(commitment_slot_1st_hash, commit_hash);
+    let new_state = DistributorState {
+        reserve_amount: st.reserve_amount + rewards_to_add,
+        cumulative_payout: st.cumulative_payout,
+        remaining_rewards: st.remaining_rewards,
+        active_shares: st.active_shares,
+        last_update: st.last_update,
+        epoch_end: st.epoch_end,
+    };
+    (
+        (truths.first, new_state),
+        [
+            SendMessage {
+                mode: MSG_PUZZLE_TO_PUZZLE,
+                message: old_reward_hash,
+                receiver: [old_reward_ph],
+            },
+            CreateCoin {
+                puzzle_hash: new_reward_ph,
+                amount: 0,
+                memos: Memos { value: [clawback_ph] },
+            },
+            CreateCoin {
+                puzzle_hash: commit_ph,
+                amount: 0,
+                memos: Memos { value: [clawback_ph] },
+            },
+            CreatePuzzleAnnouncement { message: "c" + commit_hash },
+        ],
+    )
+}

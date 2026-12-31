@@ -10,18 +10,22 @@ members = [
     "crates/blue-hir",
     "crates/blue-codegen",
     "crates/blue-migrate",
+    "crates/blue-fmt",
+    "crates/blue-lint",
+    "crates/blue-lsp",
+    "crates/blue-wasm",
     "crates/blue-cli",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.9.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.90"
 license = "MIT OR Apache-2.0"
-authors = ["David Carrithers <dcarrith@gmail.com>", "Blue Language Contributors"]
+authors = ["Cerebreal Labs, Inc.", "Blue Language Contributors"]
 repository = "https://github.com/dcarrith/blue-lang"
-homepage = "https://blue-lang.dev"
-documentation = "https://blue-lang.dev/docs/"
+homepage = "https://proven.blue"
+documentation = "https://learn.proven.blue"
 keywords = ["chia", "clvm", "smart-contracts", "egraph", "verification"]
 categories = ["compilers", "cryptography::cryptocurrencies"]
 

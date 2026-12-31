@@ -21,10 +21,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust 1.82+ stable toolchain
+      - name: Install Rust 1.90+ stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -45,11 +46,20 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Check all 10 workspace crates
-        run: cargo check --workspace --all-targets
+      - name: Check all 14 workspace crates (native + wasm32-unknown-unknown)
+        run: |
+          cargo check --workspace --all-targets
+          CC_wasm32_unknown_unknown=clang cargo check --target wasm32-unknown-unknown -p blue-wasm
 
-      - name: Run unit, Z3 crash-subsumption, and clvmr consensus parity tests
+      - name: Run unit, Z3 crash-subsumption, LSP, Wasm, and clvmr consensus parity tests
         run: cargo test --workspace
+
+      - name: Enforce canonical formatting, security lints, inline clvmr tests, and protocol verification
+        run: |
+          cargo run -p blue-cli -- fmt --check examples/chia_dao_v1
+          cargo run -p blue-cli -- lint --deny-warnings examples/chia_dao_v1
+          cargo run -p blue-cli -- test examples/chia_dao_v1
+          cargo run -p blue-cli -- vp examples/chia_dao_v1
 
       - name: Verify CLI build, inspect, and real-time profiler
         run: |

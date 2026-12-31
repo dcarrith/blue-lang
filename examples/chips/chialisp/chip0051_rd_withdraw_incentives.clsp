@@ -1,0 +1,48 @@
+(mod (
+    REWARD_SLOT_1ST_HASH
+    COMMITMENT_SLOT_1ST_HASH
+    WITHDRAWAL_SHARE_BPS
+    (ephemeral . (reserve_amount cumulative_payout remaining_rewards active_shares last_update epoch_end))
+    slot_counter
+    slot_epoch_time
+    slot_next_init
+    slot_total_rewards
+    clawback_ph
+    committed_value
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if (all (> committed_value 0) (not (> committed_value slot_total_rewards)))
+      (assign
+        refund_amt (/ (* committed_value WITHDRAWAL_SHARE_BPS) BPS_DENOM)
+        old_reward_hash (sha256tree (list slot_counter slot_epoch_time slot_next_init slot_total_rewards))
+        new_reward_hash (sha256tree (list (+ slot_counter 1) slot_epoch_time slot_next_init (- slot_total_rewards refund_amt)))
+        commit_hash (sha256tree (list slot_epoch_time clawback_ph committed_value))
+        old_reward_ph (slot_puzzle_hash REWARD_SLOT_1ST_HASH old_reward_hash)
+        new_reward_ph (slot_puzzle_hash REWARD_SLOT_1ST_HASH new_reward_hash)
+        commit_ph (slot_puzzle_hash COMMITMENT_SLOT_1ST_HASH commit_hash)
+        auth_msg (concat "w" (sha256tree_pair (sha256tree_atom slot_epoch_time) (sha256tree_atom committed_value)))
+        new_state (list
+          (- reserve_amount refund_amt)
+          cumulative_payout
+          remaining_rewards
+          active_shares
+          last_update
+          epoch_end
+        )
+        (c
+          (c ephemeral new_state)
+          (list
+            (list ASSERT_BEFORE_SECONDS_ABSOLUTE slot_epoch_time)
+            (list RECEIVE_MESSAGE MSG_PUZZLE_TO_PUZZLE auth_msg clawback_ph)
+            (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE commit_hash commit_ph)
+            (list SEND_MESSAGE MSG_PUZZLE_TO_PUZZLE old_reward_hash old_reward_ph)
+            (list CREATE_COIN new_reward_ph 0 (list clawback_ph))
+            (list RESERVE_COND_TAG CREATE_COIN clawback_ph refund_amt (list clawback_ph))
+          )
+        )
+      )
+      (x)
+  )
+)

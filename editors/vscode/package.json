@@ -1,0 +1,52 @@
+{
+  "name": "blue-language",
+  "displayName": "Blue (proven.blue) — Verified Chia CLVM Smart Coins",
+  "description": "Syntax highlighting, context-aware auto-suggestions, live Z3 & linear-capability diagnostics, quick-fixes, formatting, and CLVM mempool cost hovers for Blue (.blue) via blue-lsp.",
+  "version": "0.8.0",
+  "publisher": "proven-blue",
+  "homepage": "https://proven.blue",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dcarrith/blue-lang.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:blue"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "blue",
+        "aliases": ["Blue", "blue"],
+        "extensions": [".blue"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "blue",
+        "scopeName": "source.blue",
+        "path": "./syntaxes/blue.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Blue",
+      "properties": {
+        "blue.lsp.path": {
+          "type": "string",
+          "default": "blue-lsp",
+          "description": "Path to the blue-lsp executable."
+        }
+      }
+    }
+  }
+}

@@ -3,7 +3,11 @@
 use blue_clvm::{execute_puzzle, ClvmExpr, COST_PER_BYTE};
 use blue_codegen::{generate_chip0043_abi, generate_rust_driver, generate_ts_driver};
 use blue_egraph::OptConfig;
-use blue_hir::{compile_module, load_module_with_imports};
+use blue_fmt::format_source;
+use blue_hir::{
+    compile_module, load_module_with_imports, run_module_tests, verify_protocol_directory,
+};
+use blue_lint::{lint_module, LintSeverity};
 use blue_migrate::migrate_rue_to_blue;
 use blue_store::{CachedArtifact, IncrementalStore};
 use blue_types::check_module;
@@ -68,8 +72,36 @@ impl OptMode {
 enum Commands {
     /// Type-check, verify `needs`/`fails` effects, and verify linear capabilities (`<5ms` cached).
     Check { file: PathBuf },
-    /// Run deterministic Z3 formal verification (`verify` blocks + crash-subsumption proofs).
-    Verify { file: PathBuf },
+    /// Format `.blue` file(s) canonically while preserving comments (`--check` fails if unformatted).
+    Fmt {
+        path: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Run Chia consensus security, least-authority capability, and mempool-cliff lints.
+    Lint {
+        path: PathBuf,
+        #[arg(long)]
+        deny_warnings: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute inline `test` blocks directly on `clvmr 0.22.0` (`ChiaDialect`).
+    Test { path: PathBuf },
+    /// Run deterministic Z3 formal verification (`verify` blocks + crash-subsumption + translation proofs).
+    Verify {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a multi-puzzle SpendBundle protocol directory (`SEND_MESSAGE`/`RECEIVE_MESSAGE` pairing + Z3 receipts).
+    #[command(name = "vp", visible_alias = "verify-protocol")]
+    Vp {
+        #[arg(default_value = "examples/chia_dao_v1")]
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Compile `.blue` module to `.clvm.hex`, `.driver.rs`, `.driver.ts`, `.abi.json`, and `mod_hashes.json`.
     Build {
         file: PathBuf,
@@ -99,6 +131,9 @@ enum Commands {
             default_value = "../chia-dao-standard/assets/chip-dcarrith-chia-dao-standard"
         )]
         chia_dao_dir: PathBuf,
+        /// Benchmark the 18-puzzle Chia Ecosystem CHIPs suite (`CHIP-0050`, `CHIP-0051`, `CHIP-0054`) in `examples/chips/`.
+        #[arg(long)]
+        chips: bool,
     },
 }
 
@@ -113,13 +148,252 @@ fn main() {
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Check { file } => cmd_check(&file),
-        Commands::Verify { file } => cmd_verify(&file),
+        Commands::Fmt { path, check } => cmd_fmt(&path, check),
+        Commands::Lint {
+            path,
+            deny_warnings,
+            json,
+        } => cmd_lint(&path, deny_warnings, json),
+        Commands::Test { path } => cmd_test(&path),
+        Commands::Verify { file, json } => cmd_verify(&file, json),
+        Commands::Vp { dir, json } => cmd_vp(&dir, json),
         Commands::Build { file, out_dir, opt } => cmd_build(&file, &out_dir, opt),
         Commands::Inspect { file } => cmd_inspect(&file),
         Commands::Profile { file, opt } => cmd_profile(&file, opt),
         Commands::Migrate { rue_file, out } => cmd_migrate(&rue_file, out.as_deref()),
-        Commands::Bench { chia_dao_dir } => cmd_bench(&chia_dao_dir),
+        Commands::Bench {
+            chia_dao_dir,
+            chips,
+        } => {
+            if chips {
+                cmd_bench_chips()
+            } else {
+                cmd_bench(&chia_dao_dir)
+            }
+        }
     }
+}
+
+fn collect_blue_files(path: &Path) -> Result<Vec<PathBuf>, String> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("blue"))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("no .blue files found in {}", path.display()));
+    }
+    Ok(files)
+}
+
+fn cmd_fmt(path: &Path, check_only: bool) -> Result<(), String> {
+    let files = collect_blue_files(path)?;
+    let mut unformatted = Vec::new();
+    for f in &files {
+        let src = fs::read_to_string(f).map_err(|e| format!("read {}: {e}", f.display()))?;
+        let formatted = format_source(&src).map_err(|e| format!("{}: {e}", f.display()))?;
+        if formatted != src {
+            if check_only {
+                unformatted.push(f.display().to_string());
+            } else {
+                fs::write(f, formatted).map_err(|e| format!("write {}: {e}", f.display()))?;
+            }
+        }
+    }
+    if !unformatted.is_empty() {
+        return Err(format!(
+            "unformatted Blue source files ({}):\n  {}",
+            unformatted.len(),
+            unformatted.join("\n  ")
+        ));
+    }
+    println!(
+        "OK [blue fmt{}] {} file(s) canonical",
+        if check_only { " --check" } else { "" },
+        files.len()
+    );
+    Ok(())
+}
+
+fn cmd_lint(path: &Path, deny_warnings: bool, emit_json: bool) -> Result<(), String> {
+    let files = collect_blue_files(path)?;
+    let mut total_warnings = 0usize;
+    let mut all_json = Vec::new();
+
+    for f in &files {
+        let ast = load_module_with_imports(f)?;
+        // Only lint items originating in `f` itself when `f` imported helpers: parse `f` standalone for AST lints,
+        // and typecheck `ast` with imports resolved!
+        check_module(&ast).map_err(|errs| format!("{}:\n{}", f.display(), errs.join("\n")))?;
+        let raw_src = fs::read_to_string(f).map_err(|e| e.to_string())?;
+        let own_ast = blue_syntax::Parser::parse_source(&raw_src)
+            .map_err(|e| format!("{}: {e}", f.display()))?;
+        // Merge imported function bodies so transitive capability analysis knows what imported helpers emit!
+        let mut combined_for_caps = own_ast.clone();
+        let own_fn_names: std::collections::BTreeSet<String> = own_ast
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                blue_syntax::Item::Fn(fn_d) => Some(fn_d.name.clone()),
+                _ => None,
+            })
+            .collect();
+        for it in &ast.items {
+            if let blue_syntax::Item::Fn(fn_d) = it {
+                if !own_fn_names.contains(&fn_d.name) {
+                    combined_for_caps.items.push(it.clone());
+                }
+            }
+        }
+        let diags: Vec<_> = lint_module(&combined_for_caps)
+            .into_iter()
+            .filter(|d| {
+                // Report diagnostics only on lines belonging to `f` (own items)
+                d.line <= raw_src.lines().count() + 1
+            })
+            .collect();
+
+        for d in &diags {
+            if d.severity == LintSeverity::Warning {
+                total_warnings += 1;
+            }
+            if emit_json {
+                all_json.push(serde_json::json!({
+                    "file": f.display().to_string(),
+                    "diagnostic": d
+                }));
+            } else {
+                let tag = match d.severity {
+                    LintSeverity::Warning => "WARN",
+                    LintSeverity::Info => "INFO",
+                };
+                println!(
+                    "[{tag} {}] {}:{}:{}: {} (help: {})",
+                    d.code,
+                    f.display(),
+                    d.line,
+                    d.col,
+                    d.message,
+                    d.help
+                );
+            }
+        }
+    }
+
+    if emit_json {
+        println!("{}", serde_json::to_string_pretty(&all_json).unwrap());
+    } else {
+        println!(
+            "OK [blue lint] {} file(s) checked ({} warning(s))",
+            files.len(),
+            total_warnings
+        );
+    }
+
+    if deny_warnings && total_warnings > 0 {
+        return Err(format!(
+            "blue lint failed with {total_warnings} warning(s) under --deny-warnings"
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_test(path: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let files = collect_blue_files(path)?;
+    let mut total_run = 0usize;
+    let mut total_failed = 0usize;
+
+    for f in &files {
+        let stem = module_stem(f);
+        let ast = load_module_with_imports(f)?;
+        let has_tests = ast
+            .items
+            .iter()
+            .any(|it| matches!(it, blue_syntax::Item::Test(_)));
+        if !has_tests {
+            continue;
+        }
+        let outcomes = run_module_tests(&stem, &ast, OptConfig::default())?;
+        for o in outcomes {
+            total_run += 1;
+            if o.passed {
+                println!("  [PASS] {stem}::{} — {}", o.name, o.detail);
+            } else {
+                total_failed += 1;
+                println!("  [FAIL] {stem}::{} — {}", o.name, o.detail);
+            }
+        }
+    }
+
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Blue Test Summary: {} passed, {} failed ({:.2} ms on clvmr 0.22.0)",
+        total_run.saturating_sub(total_failed),
+        total_failed,
+        ms
+    );
+    if total_failed > 0 {
+        return Err(format!("{total_failed} inline Blue test(s) failed"));
+    }
+    Ok(())
+}
+
+fn cmd_vp(dir: &Path, emit_json: bool) -> Result<(), String> {
+    let t0 = Instant::now();
+    let report = verify_protocol_directory(dir)?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if emit_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!(
+            "=== Blue SpendBundle Protocol Verifier (`blue vp`) — {} ({:.2} ms) ===",
+            dir.display(),
+            ms
+        );
+        println!(
+            "Modules Verified:            {} puzzles ({} B total CLVM bytecode)",
+            report.modules_verified.len(),
+            report.total_puzzle_bytes
+        );
+        println!(
+            "Z3 Formal Proofs:            {} proven obligations, {} L1 guards crash-subsumed",
+            report.total_z3_proven, report.total_guards_erased
+        );
+        println!(
+            "E-Graph Translation Proofs:  {}",
+            if report.all_translation_receipts_valid {
+                "100% VERIFIED (Z3 ClvmVal)"
+            } else {
+                "FAILED"
+            }
+        );
+        println!(
+            "CHIP-0025 Message Endpoints: {} cross-coin send/receive endpoints analyzed",
+            report.message_endpoints.len()
+        );
+        for note in &report.unmatched_modes {
+            println!("  [NOTE] {note}");
+        }
+        println!(
+            "Protocol Verdict:            {}",
+            if report.protocol_sound {
+                "SOUND"
+            } else {
+                "UNSOUND"
+            }
+        );
+    }
+
+    if !report.protocol_sound {
+        return Err("SpendBundle protocol verification failed".to_string());
+    }
+    Ok(())
 }
 
 fn module_stem(path: &Path) -> String {
@@ -145,12 +419,28 @@ fn cmd_check(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_verify(file: &Path) -> Result<(), String> {
+fn cmd_verify(file: &Path, emit_json: bool) -> Result<(), String> {
     let t0 = Instant::now();
     let name = module_stem(file);
     let ast = load_module_with_imports(file)?;
     let compiled = compile_module(&name, &ast, OptConfig::default())?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if emit_json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "compiler": format!("Blue/{COMPILER_VER}"),
+            "module": name,
+            "modHash": format!("0x{}", compiled.mod_hash),
+            "puzzleBytes": compiled.puzzle_bytes,
+            "elapsedMs": elapsed_ms,
+            "outcomes": compiled.z3_outcomes,
+            "crashSubsumedGuards": compiled.crash_subsumed_guards,
+            "translationValidation": compiled.translation_receipt,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        return Ok(());
+    }
 
     println!(
         "Z3 Formal Verification Report for `{name}` ({:.2} ms):",
@@ -175,6 +465,12 @@ fn cmd_verify(file: &Path) -> Result<(), String> {
     println!(
         "  Crash-subsumed L1 guards safely erased: {}",
         compiled.crash_subsumed_guards.len()
+    );
+    println!(
+        "  E-Graph Translation Validation:         [VERIFIED] ({}, {} rules, sha256 {})",
+        compiled.translation_receipt.solver_backend,
+        compiled.translation_receipt.rules_verified.len(),
+        &compiled.translation_receipt.smt2_query_sha256[..18]
     );
     Ok(())
 }
@@ -547,6 +843,95 @@ fn cmd_bench(chia_dao_dir: &Path) -> Result<(), String> {
     println!(
         "  * Content-Addressed Incremental Store Hit (3 modules):    {:.3} ms (< 0.1 ms/module)",
         inc_ms
+    );
+    Ok(())
+}
+
+fn cmd_bench_chips() -> Result<(), String> {
+    let report_json_path = Path::new("examples/chips/benchmark_chips_3way.json");
+    let blue_dir = Path::new("examples/chips/blue");
+    let ref_data: serde_json::Value = fs::read_to_string(report_json_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    println!("==========================================================================================================");
+    println!(" BLUE v{COMPILER_VER} vs. RUE v0.13.1 vs. CHIALISP 26 — 18-PUZZLE CHIA CHIPS BENCHMARK (CHIP-0050/0051/0054)");
+    println!("==========================================================================================================");
+    println!(
+        "{:<36} | {:>10} | {:>10} | {:>10} | {:>10} | {:>12} | {:>12}",
+        "Puzzle Module",
+        "CHIP",
+        "CL26",
+        "Rue 0.13.1",
+        format!("Blue {COMPILER_VER}"),
+        "vs. Rue",
+        "vs. CL26"
+    );
+    println!("{}", "-".repeat(116));
+
+    let mut ref_by_id: BTreeMap<String, (String, usize, usize)> = BTreeMap::new();
+    if let Some(arr) = ref_data.get("puzzles").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let (Some(id), Some(chip), Some(cb), Some(rb)) = (
+                item.get("puzzle")
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_str()),
+                item.get("chip").and_then(|v| v.as_str()),
+                item.get("clsp_bytes")
+                    .or_else(|| item.get("chialisp26Bytes"))
+                    .and_then(|v| v.as_u64()),
+                item.get("rue_bytes")
+                    .or_else(|| item.get("rue0131Bytes"))
+                    .and_then(|v| v.as_u64()),
+            ) {
+                ref_by_id.insert(id.to_string(), (chip.to_string(), cb as usize, rb as usize));
+            }
+        }
+    }
+
+    let files = collect_blue_files(blue_dir)?;
+    let mut tot_cl = 0usize;
+    let mut tot_rue = 0usize;
+    let mut tot_blue = 0usize;
+    let mut count = 0usize;
+
+    for f in files {
+        let stem = module_stem(&f);
+        if stem == "chips_lib" {
+            continue;
+        }
+        let ast = load_module_with_imports(&f)?;
+        let cm = compile_module(&stem, &ast, OptConfig::default())?;
+        let (chip_tag, cl_b, rue_b) =
+            ref_by_id
+                .get(&stem)
+                .cloned()
+                .unwrap_or_else(|| ("CHIP".to_string(), cm.puzzle_bytes, cm.puzzle_bytes));
+        tot_cl += cl_b;
+        tot_rue += rue_b;
+        tot_blue += cm.puzzle_bytes;
+        count += 1;
+        let d_rue = ((cm.puzzle_bytes as f64 - rue_b as f64) / rue_b as f64) * 100.0;
+        let d_cl = ((cm.puzzle_bytes as f64 - cl_b as f64) / cl_b as f64) * 100.0;
+        println!(
+            "{:<36} | {:>10} | {:>8} B | {:>8} B | {:>8} B | {:>+11.2}% | {:>+11.2}%",
+            stem, chip_tag, cl_b, rue_b, cm.puzzle_bytes, d_rue, d_cl
+        );
+    }
+
+    println!("{}", "-".repeat(116));
+    let tot_d_rue = ((tot_blue as f64 - tot_rue as f64) / tot_rue.max(1) as f64) * 100.0;
+    let tot_d_cl = ((tot_blue as f64 - tot_cl as f64) / tot_cl.max(1) as f64) * 100.0;
+    println!(
+        "{:<36} | {:>10} | {:>8} B | {:>8} B | {:>8} B | {:>+11.2}% | {:>+11.2}%",
+        format!("TOTAL ({count} CHIP Puzzles)"),
+        "ALL 3",
+        tot_cl,
+        tot_rue,
+        tot_blue,
+        tot_d_rue,
+        tot_d_cl
     );
     Ok(())
 }

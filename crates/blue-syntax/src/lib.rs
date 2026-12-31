@@ -3,6 +3,7 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::*;
+pub use lexer::{tokenize, tokenize_with_comments, Comment, Token, TokenKind};
 pub use parser::Parser;
 
 #[cfg(test)]

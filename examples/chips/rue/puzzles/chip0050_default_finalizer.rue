@@ -1,0 +1,26 @@
+// CHIP-0050: Default Action Layer Finalizer (Rue 0.13.1)
+
+export fn main(
+    action_layer_mod_hash: Bytes32,
+    hint: Bytes32,
+    finalizer_self_hash: Bytes32,
+    merkle_root: Bytes32,
+    _initial_state: Any,
+    new_state: Any,
+    conditions: List<Condition>,
+    finalizer_solution: Any,
+) -> List<Condition> {
+    assert finalizer_solution is nil;
+    let next_inner_ph = curry_tree_hash(
+        action_layer_mod_hash,
+        [finalizer_self_hash, tree_hash_atom(merkle_root), tree_hash(new_state)],
+    );
+    [
+        CreateCoin {
+            puzzle_hash: next_inner_ph,
+            amount: 1,
+            memos: Memos { value: [hint] },
+        },
+        ...conditions,
+    ]
+}

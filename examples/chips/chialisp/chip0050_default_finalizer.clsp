@@ -1,0 +1,33 @@
+(mod (
+    ACTION_LAYER_MOD_HASH
+    HINT
+    FINALIZER_SELF_HASH
+    merkle_root
+    initial_state
+    new_state
+    conditions
+    finalizer_solution
+  )
+  (include *standard-cl-26*)
+  (include chips_common.clib)
+
+  (if finalizer_solution
+      (x)
+      (c
+        (list
+          CREATE_COIN
+          (curry_hashes_inline
+            ACTION_LAYER_MOD_HASH
+            (list
+              FINALIZER_SELF_HASH
+              (sha256tree_atom merkle_root)
+              (sha256tree new_state)
+            )
+          )
+          1
+          (list HINT)
+        )
+        conditions
+      )
+  )
+)

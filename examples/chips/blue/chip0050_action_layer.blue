@@ -1,0 +1,108 @@
+// CHIP-0050: Action Layer Singleton Inner Puzzle (Blue 0.8.0)
+export struct SelectorProof {
+    selector: Any,
+    ...proof: (Int, List<Bytes32>) | nil,
+}
+
+verify merkle_non_empty_actions(action_count: Int) {
+    assume action_count >= 1;
+    assert action_count > 0;
+}
+
+fn merkle_root_from_proof(leaf_hash: Bytes32, path_bits: Int, siblings: List<Bytes32>) -> Bytes32 {
+    if siblings is nil {
+        return leaf_hash;
+    }
+    let next_hash = if (path_bits & 1) != 0 {
+        tree_hash_pair(siblings.first, leaf_hash)
+    } else {
+        tree_hash_pair(leaf_hash, siblings.first)
+    };
+    return merkle_root_from_proof(next_hash, path_bits >> 1, siblings.rest);
+}
+
+fn contains_selector(sel: Any, seen: List<Any>) -> Bool {
+    if seen is nil {
+        return false;
+    }
+    if sel == seen.first {
+        return true;
+    }
+    return contains_selector(sel, seen.rest);
+}
+
+fn append_conds(xs: List<Any>, ys: List<Any>) -> List<Any> {
+    if xs is nil {
+        return ys;
+    }
+    return [xs.first, ...append_conds(xs.rest, ys)];
+}
+
+fn run_actions(
+    merkle_root: Bytes32,
+    puzzles: Any,
+    sel_proofs: List<SelectorProof>,
+    sols: List<Any>,
+    seen: List<Any>,
+    eph: Any,
+    st: Any,
+    acc_conds: List<Any>,
+) -> (Any, List<Any>)
+  fails { InvalidMerkleProof, UnverifiedSelector } {
+    if sel_proofs is nil {
+        return (st, acc_conds);
+    }
+    let entry: SelectorProof = sel_proofs.first;
+    let sel = entry.selector;
+    let action_puz = sel(...puzzles);
+    let proof = entry.proof;
+    if !(proof is nil) {
+        assert merkle_root_from_proof(tree_hash(action_puz), proof.first, proof.rest) == merkle_root, InvalidMerkleProof;
+    } else {
+        assert contains_selector(sel, seen), UnverifiedSelector;
+    }
+    let action_out = action_puz((eph, st), ...sols.first);
+    let next_pair = action_out.first;
+    return run_actions(
+        merkle_root,
+        puzzles,
+        sel_proofs.rest,
+        sols.rest,
+        [sel, ...seen],
+        next_pair.first,
+        next_pair.rest,
+        append_conds(action_out.rest, acc_conds),
+    );
+}
+
+#[puzzle]
+#[max_cost(18000000)]
+export fn chip0050_action_layer(
+    #[curried] finalizer: Any,
+    #[curried] merkle_root: Bytes32,
+    #[curried] state: Any,
+    puzzles: Any,
+    selectors_and_proofs: List<SelectorProof>,
+    solutions: List<Any>,
+    finalizer_solution: Any,
+) -> List<Condition>
+  fails { EmptyActionBatch, InvalidMerkleProof, UnverifiedSelector } {
+    assert !(selectors_and_proofs is nil), EmptyActionBatch;
+    let res = run_actions(
+        merkle_root,
+        puzzles,
+        selectors_and_proofs,
+        solutions,
+        nil,
+        nil,
+        state,
+        nil,
+    );
+    return finalizer(
+        merkle_root,
+        state,
+        res.first,
+        res.rest,
+        finalizer_solution,
+    );
+}

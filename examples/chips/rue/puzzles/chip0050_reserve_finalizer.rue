@@ -1,0 +1,57 @@
+// CHIP-0050: Reserve-Managing Action Layer Finalizer (Rue 0.13.1)
+import chips_lib::*;
+
+fn split_reserve_conds(conds: List<Any>, reserve_recreate: Condition) -> (List<Condition>, List<Any>) {
+    if conds is nil {
+        return (nil, [reserve_recreate]);
+    }
+    let cur = unchecked_cast::<(Int, Any)>(conds.first);
+    let rest_split = split_reserve_conds(conds.rest, reserve_recreate);
+    if cur.first == RESERVE_COND_TAG {
+        (rest_split.first, [cur.rest, ...rest_split.rest])
+    } else {
+        ([unchecked_cast::<Condition>(conds.first), ...rest_split.first], rest_split.rest)
+    }
+}
+
+export fn main(
+    action_layer_mod_hash: Bytes32,
+    reserve_full_ph: Bytes32,
+    reserve_inner_ph: Bytes32,
+    hint: Bytes32,
+    finalizer_self_hash: Bytes32,
+    merkle_root: Bytes32,
+    initial_state: (Int, Any),
+    new_state: (Int, Any),
+    conditions: List<Any>,
+    reserve_parent_id: Bytes32,
+) -> List<Condition> {
+    let old_reserve_amt = initial_state.first;
+    let new_reserve_amt = new_state.first;
+    assert new_reserve_amt > -1;
+    let reserve_recreate = CreateCoin {
+        puzzle_hash: reserve_inner_ph,
+        amount: new_reserve_amt,
+        memos: Memos { value: [reserve_inner_ph] },
+    };
+    let split = split_reserve_conds(conditions, reserve_recreate);
+    let delegated_ph = tree_hash_pair(H_ONE, tree_hash(split.rest));
+    let reserve_coin_id = coinid(reserve_parent_id, reserve_full_ph, old_reserve_amt);
+    let next_inner_ph = curry_tree_hash(
+        action_layer_mod_hash,
+        [finalizer_self_hash, tree_hash_atom(merkle_root), tree_hash(new_state)],
+    );
+    [
+        CreateCoin {
+            puzzle_hash: next_inner_ph,
+            amount: 1,
+            memos: Memos { value: [hint] },
+        },
+        SendMessage {
+            mode: MSG_PUZZLE_TO_COIN,
+            message: delegated_ph,
+            receiver: [reserve_coin_id],
+        },
+        ...split.first,
+    ]
+}

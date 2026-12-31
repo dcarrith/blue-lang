@@ -1,0 +1,49 @@
+// CHIP-0054: XCHandles Length/Digit Factor Pricing & 28-Day Dutch Auction Puzzle (Rue 0.13.1)
+
+fn scan_handle(s: Bytes, idx: Int, len: Int, has_digit: Int) -> Int {
+    if idx == len {
+        return has_digit;
+    }
+    let ch = s[idx..idx + 1];
+    let is_digit = ch > "/" && ":" > ch;
+    let is_lower = ch > "`" && "{" > ch;
+    assert is_digit || is_lower;
+    let next_digit = if is_digit { 1 } else { has_digit };
+    scan_handle(s, idx + 1, len, next_digit)
+}
+
+export fn main(
+    base_price: Int,
+    registration_period: Int,
+    halving_period: Int,
+    start_premium: Int,
+    end_value: Int,
+    buy_time: Int,
+    current_expiration: Int,
+    handle: Bytes,
+    num_periods: Int,
+) -> (Int, Int) {
+    let len = handle.length;
+    assert len > 2 && !(len > 63) && num_periods > 0;
+    let has_digit = scan_handle(handle, 0, len, 0);
+    let len_factor = if len == 3 {
+        128
+    } else if len == 4 {
+        64
+    } else if len == 5 {
+        16
+    } else {
+        2
+    };
+    let divisor = if has_digit == 1 { 2 } else { 1 };
+    let unit_price = (base_price * len_factor) / divisor;
+    let base_total = unit_price * num_periods;
+    let premium = if current_expiration > 0 && buy_time > current_expiration {
+        let halvings = (buy_time - current_expiration) / halving_period;
+        let decayed = if halvings > 28 { 0 } else { start_premium >> halvings };
+        if decayed > end_value { decayed - end_value } else { 0 }
+    } else {
+        0
+    };
+    (base_total + premium, num_periods * registration_period)
+}

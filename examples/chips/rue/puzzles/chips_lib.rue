@@ -1,0 +1,61 @@
+// ============================================================================
+// chips_lib.rue — Clean-Room MIT/Apache-2.0 Shared Rue 0.13.1 Helpers
+// Specifications: CHIP-0050, CHIP-0051, CHIP-0054 (CC0-1.0)
+// ============================================================================
+
+export inline const MSG_PUZZLE_TO_PUZZLE: Int = 18; // 0x12
+export inline const MSG_PUZZLE_TO_COIN: Int = 23; // 0x17
+export inline const RESERVE_COND_TAG: Int = -42;
+export inline const BPS_DENOM: Int = 10000;
+export inline const H_ONE: Bytes32 = tree_hash_atom(1 as Bytes);
+
+export struct ReserveCreateCoin {
+    tag = -42,
+    opcode = CREATE_COIN,
+    puzzle_hash: Bytes32,
+    amount: Int,
+    memos: List<Bytes32>,
+}
+
+export type ActionCondition = Condition | ReserveCreateCoin;
+
+export struct DistributorState {
+    reserve_amount: Int,
+    cumulative_payout: Int,
+    remaining_rewards: Int,
+    active_shares: Int,
+    last_update: Int,
+    epoch_end: Int,
+}
+
+export struct HandleNeighbors {
+    left_value: Bytes32,
+    ...right_value: Bytes32,
+}
+
+export struct HandleData {
+    owner_launcher_id: Bytes32,
+    ...resolved_launcher_id: Bytes32,
+}
+
+export struct HandleSlotValue {
+    counter: Int,
+    key_and_neighbors: (Bytes32, HandleNeighbors),
+    exp_and_data: (Int, HandleData),
+}
+
+export fn slot_puzzle_hash(slot_1st_curry_hash: Bytes32, value_hash: Bytes32) -> Bytes32 {
+    curry_tree_hash(slot_1st_curry_hash, [tree_hash_atom(value_hash)])
+}
+
+export inline fn hash_int(x: Int) -> Bytes32 {
+    tree_hash_atom(x as Bytes)
+}
+
+export fn singleton_full_ph(
+    singleton_mod_hash: Bytes32,
+    singleton_struct_hash: Bytes32,
+    inner_ph: Bytes32,
+) -> Bytes32 {
+    curry_tree_hash(singleton_mod_hash, [singleton_struct_hash, tree_hash_atom(inner_ph)])
+}

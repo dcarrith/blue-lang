@@ -1,0 +1,56 @@
+(mod (
+    BASE_PRICE
+    REGISTRATION_PERIOD
+    HALVING_PERIOD
+    START_PREMIUM
+    END_VALUE
+    buy_time
+    current_expiration
+    handle
+    num_periods
+  )
+  (include *standard-cl-26*)
+
+  (defun scan_handle (s idx len has_digit)
+    (if (= idx len)
+        has_digit
+        (assign
+          ch (substr s idx (+ idx 1))
+          is_digit (all (>s ch "/") (>s ":" ch))
+          is_lower (all (>s ch "`") (>s "{" ch))
+          (if (any is_digit is_lower)
+              (scan_handle s (+ idx 1) len (if is_digit 1 has_digit))
+              (x)
+          )
+        )
+    )
+  )
+
+  (assign
+    len (strlen handle)
+    (if (all (> len 2) (not (> len 63)) (> num_periods 0))
+        (assign
+          has_digit (scan_handle handle 0 len 0)
+          len_factor (if (= len 3)
+                         128
+                         (if (= len 4)
+                             64
+                             (if (= len 5) 16 2)
+                         )
+                     )
+          unit_price (/ (* BASE_PRICE len_factor) (if (= has_digit 1) 2 1))
+          base_total (* unit_price num_periods)
+          premium (if (all (> current_expiration 0) (> buy_time current_expiration))
+                      (assign
+                        halvings (/ (- buy_time current_expiration) HALVING_PERIOD)
+                        decayed (if (> halvings 28) 0 (ash START_PREMIUM (- 0 halvings)))
+                        (if (> decayed END_VALUE) (- decayed END_VALUE) 0)
+                      )
+                      0
+                  )
+          (c (+ base_total premium) (* num_periods REGISTRATION_PERIOD))
+        )
+        (x)
+    )
+  )
+)
