@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bidirectional Static Type-Checker & Airtight Transitive Linearity (`blue-types`):**
   - Full bidirectional type inference and checking across primitives, unions (`T | nil`), structs, tuples, lists, closures, struct destructuring (`let Struct { f1, f2 } = val;`), and flow-sensitive `is` type narrowing across `if`, `assert`, and `matches!` guards.
   - Recursive linear containment enforcement (`type_contains_linear`): embedding a `linear struct` inside a non-linear `struct`, tuple, list, union, closure capture, or `as` cast is rejected at compile time (`LinearFieldContainmentError`, `LinearContainerError`, `LinearCastError`).
-- **Rattle-Grade Inline Function Contracts, `emitted.*` Observers, `spec fn`, Zero-Byte `ghost` Invariants & `prove!` Cut Lemmas (`blue-syntax`, `blue-fmt`, `blue-lsp`, `blue-hir`, `blue-verify`, `blue-codegen`):**
+- **Inline Function Contracts, `emitted.*` Observers, `spec fn`, Zero-Byte `ghost` Invariants & `prove!` Cut Lemmas (`blue-syntax`, `blue-fmt`, `blue-lsp`, `blue-hir`, `blue-verify`, `blue-codegen`; inspired by [Rattle & AnTT](https://github.com/anthropics/rattle), Apache-2.0, Anthropic, PBC):**
   - Functions and `#[puzzle]` entrypoints accept `requires { ... }`, `ensures(ret) { ... }` / `ensures { ... }`, and `decreases <expr>` clauses.
   - `ensures` clauses can inspect emitted consensus conditions via `emitted.created_mojos`, `emitted.count`, and `emitted.has(Condition { ... })`.
   - `spec fn` declarations provide zero-runtime-byte mathematical specification helpers usable inside `verify`, `requires`, `ensures`, `invariant`, `decreases`, and `prove!(...)`.

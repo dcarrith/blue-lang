@@ -1,6 +1,8 @@
 # Blue Soundness Ledger (`v0.14.0`)
 
-This document states the exact machine-verified guarantees of the Blue compiler (`blue verify`), its Trusted Computing Base (TCB), and the AnTT-inspired trust-tier accounting recorded in every generated `<puzzle>.abi.json` (`blue-chip0043-abi/v2`).
+This document states the exact machine-verified guarantees of the Blue compiler (`blue verify`), its Trusted Computing Base (TCB), and the trust-tier accounting recorded in every generated `<puzzle>.abi.json` (`blue-chip0043-abi/v2`).
+
+> **Conceptual Attribution:** Blue `v0.14.0`'s function-attached `requires` / `ensures` contracts with zero-byte caller-proven preconditions, zero-byte `ghost` struct refinement invariants, inline `prove! { ... };` cut lemmas, `#![total]` / `#[partial]` / `decreases` trap-freedom, `blue verify --no-cache`, Soundness Ledger framing, and `verified_clean` vs. `verified_with_axioms` (`axioms[]`) trust-tier accounting are inspired by **Rattle and AnTT** ([`anthropics/rattle`](https://github.com/anthropics/rattle), Apache License 2.0, Copyright &copy; 2026 Anthropic, PBC). No source code is derived from Rattle or AnTT: Blue implements these concepts clean-room in Rust over Z3 SMT-LIB2 (`QF_UFLIA + DT` and `QF_NIA`) and Chia `clvmr 0.22.0` Layer-1 CLVM semantics (including Chia-specific `#[curried]` vs. `solution` trust boundaries and `emitted.*` ledger condition observers).
 
 ---
 
@@ -52,7 +54,7 @@ Blue does not depend on an interactive proof kernel (such as Lean or Coq); the T
 
 ## 3. Trust Tiers & Explicit Axiom Accounting (`<puzzle>.abi.json`)
 
-Inspired by AnTT's `verified_clean` / `verified_with_axioms` trust separation, every compiled Blue module records `verdict_tier` and `axioms: [...]` in `<puzzle>.abi.json`:
+Inspired by **AnTT** (`anthropics/rattle`, Apache-2.0, Anthropic, PBC) and its `verified_clean` / axiom-bearing trust separation, every compiled Blue module records `verdict_tier` and `axioms: [...]` in `<puzzle>.abi.json`:
 
 - **`"verified_clean"` (`axioms: []`):**
   Every contract VC, crash-subsumption erasure, and per-puzzle relational translation obligation was discharged with `unsat` by native Z3 (`z3-smtlib2`), with zero opt-outs or solver timeouts.

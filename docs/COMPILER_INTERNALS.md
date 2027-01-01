@@ -140,6 +140,8 @@ All map/set structures use `BTreeMap` and `BTreeSet` (zero randomized `HashMap` 
 
 ## 8. Soundness Foundation, Function Contracts & Per-Puzzle Relational Translation Validation (`0.14.0`)
 
+> **Conceptual Lineage:** Inline `requires` / `ensures` contracts with zero-byte caller-proven preconditions, zero-byte `ghost` struct refinement invariants, `prove!` cut lemmas, `#![total]` / `decreases` trap-freedom, `--no-cache` cold verification, and `verified_clean` vs. `verified_with_axioms` (`axioms[]`) trust-tier accounting draw conceptual inspiration from **Rattle and AnTT** ([`anthropics/rattle`](https://github.com/anthropics/rattle), Apache-2.0, Copyright &copy; 2026 Anthropic, PBC), implemented clean-room in Rust over Z3 SMT-LIB2 and Chia CLVM semantics.
+
 ### Bidirectional Static Typing & Airtight Linear Containment (`blue-types`)
 - `blue-types` executes a two-phase bidirectional type pass across all `const`, `struct` (including `ghost` fields and `invariant` clauses), `spec fn`, `fn`, `verify`, and `test` items. Flow-sensitive `x is Variant` narrowing refines `T | nil` and structural unions inside `if` branches, after `assert x is T, Tag;`, and inside `matches!(...)` guards.
 - `type_contains_linear` transitively inspects structs, tuples, lists, unions, closure captures, and `as` casts so `linear struct` capabilities (`SingletonLineage`, `MojoBalance`, `TailMeltAuth`, or user-defined linear tokens) can never be laundered into non-linear containers or duplicated via field projection.

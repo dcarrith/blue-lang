@@ -47,10 +47,10 @@ Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `
 
 ## New in `0.14.0`
 
-- **Rattle-Grade Function Contracts & Ghost State:** `requires { ... }`, `ensures { ... }` (`result` return binding), `emitted.{created_mojos,count,has}`, zero-runtime-byte `spec fn` helpers, zero-byte `ghost <name>: { <expr> },` struct refinement fields, and `prove! { <lemma> };` localized Z3 cut assertions. On `#[puzzle]` entrypoints, `#[curried]` preconditions cost `0` on-chain bytes (exported as ABI caller contracts) while untrusted `solution` preconditions automatically lower to fail-closed L1 `(x)` guards.
+- **Inline Function Contracts & Ghost State (inspired by [Rattle](https://github.com/anthropics/rattle)):** `requires { ... }`, `ensures { ... }` (`result` return binding), `emitted.{created_mojos,count,has}`, zero-runtime-byte `spec fn` helpers, zero-byte `ghost <name>: { <expr> },` struct refinement fields, and `prove! { <lemma> };` localized Z3 cut assertions. On `#[puzzle]` entrypoints, `#[curried]` preconditions cost `0` on-chain bytes (exported as ABI caller contracts) while untrusted `solution` preconditions automatically lower to fail-closed L1 `(x)` guards.
 - **Bidirectional Static Type-Checker & Transitive Linearity:** Full static expression type-checking with flow-sensitive `is` union narrowing and recursive linear containment checks blocking `linear struct` capability laundering through structs, tuples, lists, closures, or casts.
 - **Totality (`#![total]` / `#[total]`), Termination (`decreases`) & Symbolic Worst-Case `#[max_cost(N)]`:** Z3 proves absence of runtime arithmetic/slice/projection traps and verifies well-founded `decreases` measures on recursive helpers, paired with `BLUE-V001` lint enforcement and target-aware (`mainnet` vs. `hf2`) symbolic worst-case mempool cost ceilings.
-- **Per-Puzzle Z3 Relational Translation Validation & AnTT Trust Tiers:** Every compiled puzzle runs a real per-puzzle SMT proof that `(eval raw_clvm env) == (eval opt_clvm env)` (including exact trap equivalence) across all `55 / 55` benchmark puzzles, classifying proofs into `verified_clean` vs. `verified_with_axioms` (`axioms[]`) and documented in the [Soundness Ledger (`v0.14.0`)](docs/SOUNDNESS_LEDGER.md).
+- **Per-Puzzle Z3 Relational Translation Validation & Trust Tiers (inspired by [Rattle & AnTT](https://github.com/anthropics/rattle)):** Every compiled puzzle runs a real per-puzzle SMT proof that `(eval raw_clvm env) == (eval opt_clvm env)` (including exact trap equivalence) across all `55 / 55` benchmark puzzles, classifying proofs into `verified_clean` vs. `verified_with_axioms` (`axioms[]`) and documented in the [Soundness Ledger (`v0.14.0`)](docs/SOUNDNESS_LEDGER.md).
 
 ## New in `0.13.0`
 
@@ -156,6 +156,18 @@ cargo run --release -p blue-cli -- trace --puzzle-hex <PUZZLE_HEX> --solution-he
 - [Security & Responsible Disclosure Policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
+
+---
+
+## Intellectual Lineage & Open-Source Attribution
+
+Blue is a clean-room Rust implementation that builds upon ideas, specifications, and open-source research from:
+
+- **Blood** ([blood-lang.org](https://blood-lang.org), [`anomalyco/blood`](https://github.com/anomalyco/blood), MIT License, **Kit Langton** and **Anomaly**) — inspired Blue's explicit `needs` and `fails` capability signatures, lifetime-free linear resource handles, content-addressed incremental compilation, and first-class `verify` blocks.
+- **Rue** ([rue-lang.com](https://rue-lang.com), [`xch-dev/rue`](https://github.com/xch-dev/rue), Apache-2.0, **Brandon Haggstrom / Rigidity** and `xch-dev`) — pioneered statically typed Rust-like smart-coin ergonomics, curried puzzle parameters, and structured CLVM tree lowering.
+- **Rattle & AnTT** ([`anthropics/rattle`](https://github.com/anthropics/rattle), Apache-2.0, Copyright &copy; 2026 **Anthropic, PBC**) — inspired Blue `0.14.0`'s function-attached `requires` / `ensures` contracts with zero-byte caller-discharged preconditions, zero-byte `ghost` struct refinement invariants, inline `prove!` cut lemmas, `#![total]` / `#[partial]` / `decreases` trap-freedom, `--no-cache` cold verification, Soundness Ledger discipline, and `verified_clean` vs. `verified_with_axioms` (`axioms[]`) trust-tier accounting (adapted clean-room in Blue over Z3 SMT-LIB2 and Chia CLVM semantics).
+- **Chia, Chialisp & `clvmr`** ([chialisp.com](https://chialisp.com), [`Chia-Network/clvm_rs`](https://github.com/Chia-Network/clvm_rs), [`Chia-Network/chips`](https://github.com/Chia-Network/chips), Apache-2.0, **Bram Cohen**, **Chia Network, Inc.**, and CHIP authors) — Coin-Set model, `ChiaDialect` virtual machine, and Ecosystem CHIP specifications.
+- **Z3 Theorem Prover** ([`Z3Prover/z3`](https://github.com/Z3Prover/z3), MIT License, **Leonardo de Moura** and **Nikolaj Bjørner** at **Microsoft Research**), **Equality Saturation / `egg`** ([egraphs-good.github.io](https://egraphs-good.github.io), MIT License, **Max Willsey**, **Chandrakana Nandi**, **Yisu Remy Wang**, **Oliver Flatt**, **Zachary Tatlock**, and **Pavel Panchekha**), Length-Limited Prefix Trees (**David A. Huffman** and **Lawrence G. Kraft**), and **Pot Potato** ([`cameroncooper/pot-potato`](https://github.com/cameroncooper/pot-potato), `0BSD`, **Cameron Cooper**).
 
 ---
 
