@@ -49,7 +49,7 @@ export fn singleton_controller(
    #![total]
 
    spec fn valid_split(total: Int, payout: Int, change: Int) -> Bool {
-       payout > 0 && change >= 0 && payout + change == total
+       return payout > 0 && change >= 0 && payout + change == total;
    }
 
    #[puzzle]
@@ -59,12 +59,16 @@ export fn singleton_controller(
        total: Int,
        recipient_ph: Bytes32,
        payout: Int,
-   ) needs { Coin.AssertAmount, Ledger.CreateCoin }
-     requires { min_payout > 0 && payout >= min_payout && total >= payout }
+   ) -> List<Condition>
+     needs { Coin.AssertAmount, Ledger.CreateCoin }
+     requires {
+       min_payout > 0;
+       payout >= min_payout && total >= payout;
+     }
      ensures {
-         valid_split(total, payout, total - payout)
-             && emitted.created_mojos == total
-             && emitted.has(AssertMyAmount { amount: total })
+       valid_split(total, payout, total - payout)
+           && emitted.created_mojos == total
+           && emitted.has(AssertMyAmount { amount: total });
      } {
        emit AssertMyAmount { amount: total };
        emit CreateCoin { puzzle_hash: recipient_ph, amount: payout, memos: nil };
@@ -74,12 +78,12 @@ export fn singleton_controller(
        }
    }
    ```
-   - **Trust-Boundary Lowering:** Preconditions referencing only `#[curried]` parameters (`min_payout > 0`) emit `0` runtime bytes and export into `<name>.abi.json` (`curriedPreconditions`); preconditions referencing untrusted `solution` inputs (`payout >= min_payout && total >= payout`) emit fail-closed on-chain L1 `(x)` guards.
+   - **Trust-Boundary Lowering:** Preconditions referencing only `#[curried]` parameters (`min_payout > 0;`) emit `0` runtime bytes and export into `<name>.abi.json` (`curriedPreconditions`); preconditions referencing untrusted `solution` inputs (`payout >= min_payout && total >= payout;`) emit fail-closed on-chain L1 `(x)` guards.
 2. **Zero-Byte `ghost` Struct Invariants & `prove!` Cut Lemmas:**
-   - Declare `ghost` fields and `invariant { ... }` on structs to track accounting witnesses verified at every construction and spread update, then stripped before CLVM tuple layout and `tree_hash` (`0` runtime bytes).
-   - Use `prove!(lemma);` to check intermediate facts and guide Z3 without runtime cost.
+   - Declare `ghost <name>: { <invariant_expr> },` refinement fields on structs to enforce invariants verified by Z3 at every struct construction and spread update, then stripped before CLVM tuple layout and `tree_hash` (`0` runtime bytes).
+   - Use `prove! { <lemma> };` to check intermediate facts and inject cut lemmas for Z3 without runtime cost, and `result` inside `ensures { ... }` to bind the return value.
 3. **Trap-Freedom (`#![total]` / `#[total]`), Termination (`decreases`) & `BLUE-V001`:**
-   - Total functions prove zero division/modulo by zero, valid `substr` bounds, and narrowed union projections; recursive total functions require `decreases <expr>` proven non-negative and strictly decreasing. Use `#[partial]` only for explicit opt-out (recorded in `axioms`).
+   - Total functions prove zero division/modulo by zero, valid `substr` / byte-slice bounds, and narrowed union projections; recursive total functions require `decreases { <expr> }` proven non-negative and strictly decreasing. Use `#[partial]` only for explicit opt-out (recorded in `axioms`).
 4. **Z3 Fault-Equivalence Guard Elision (`0` manual `unchecked_cast`s):** Narrow unions explicitly with `assert x is MyStruct, MalformedInput;` or `if x is nil { ... }`. When downstream field projections already fault `(x)` on any non-pair atom in CLVM, Z3 automatically elides redundant guards (`-7 B` per guard) and logs them in `crashSubsumedGuards`.
 5. **Per-Puzzle Relational CLVM Translation Validation & AnTT Trust Tiers:** Every compiled puzzle runs a per-puzzle Z3 proof in `QF_UFLIA + DT` that `(eval raw_clvm env) == (eval opt_clvm env)` (value + fault equivalence) and reports `trustTier: "verified_clean"` (zero axioms) or `"verified_with_axioms"` (`axioms[]` inventory). Run `blue verify --no-cache <path>` for cold re-verification bypassing `.blue-cache/`.
 

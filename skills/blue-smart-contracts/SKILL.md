@@ -11,8 +11,8 @@ version: 0.14.0
 ## 1. Canonical `.blue` Module Anatomy
 
 Every deployable smart coin declares:
-1. Optional `#![total]` module-level totality header, `import <lib>::*;`, `export const`, `export struct` (with optional zero-byte `ghost` fields and `invariant { ... }`), `spec fn`, and `linear struct` definitions.
-2. Compile-time `verify <theorem>(...) { assume ...; assert ...; }` invariants and inline function contracts (`requires { ... }`, `ensures(ret) { ... }`, `decreases <expr>`, and `prove!(...)` cut lemmas) proven by Z3 (`:rlimit 500000`).
+1. Optional `#![total]` module-level totality header, `import <lib>::*;`, `export const`, `export struct` (with optional zero-byte `ghost <name>: { <invariant_expr> },` refinement fields), `spec fn`, and `linear struct` definitions.
+2. Compile-time `verify <theorem>(...) { assume ...; assert ...; }` invariants and inline function contracts (`requires { ... }`, `ensures { ... }` referencing `result`, `decreases { <expr> }`, and `prove! { <expr> };` cut lemmas) proven by Z3 (`:rlimit 500000`).
 3. Exactly one `#[puzzle]` entrypoint (`export fn <name>(#[curried] ..., ...)`) annotated with:
    - `#[total]` (or module `#![total]`) so `blue lint` (`BLUE-V001`) and Z3 verify zero unguarded arithmetic/slice/projection traps.
    - `#[curried]` on parameters bound into the coin's `Q_CURRY` puzzle hash (`mod_hash`). Preconditions in `requires { ... }` referencing only `#[curried]` parameters cost `0` on-chain bytes (exported in `<name>.abi.json`), while preconditions on untrusted `solution` inputs automatically emit fail-closed L1 `(x)` guards.
