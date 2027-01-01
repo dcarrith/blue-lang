@@ -119,3 +119,19 @@ All map/set structures use `BTreeMap` and `BTreeSet` (zero randomized `HashMap` 
 - **Typed Condition Capabilities (`needs`):** Every Chia condition maps to an explicit capability (`Ledger.CreateCoin`, `Cat.RunTail`, `Coin.AssertAmount`, `Coin.AssertPuzzleHash`, `Coin.AssertParentId`, `Msg.Receive`, `Msg.Send`, `Sig.AggSigMe`, `Time.Assert`). `blue-types` enforces transitive capability declarations across the call graph, and `blue-hir` lowers `emit` statements into zero-copy destination-passed cons chains while deduplicating idempotent self-assertions (`AssertMyAmount`, `AssertMyPuzzleHash`).
 - **Linear UTXO Handles (`linear struct`):** Built-in and user-defined `linear struct` tokens (`SingletonLineage`, `MojoBalance`, `TailMeltAuth`) enforce affine/linear single-spend discipline without Rust lifetime annotations (`'a`): every non-reverting control-flow branch must consume each linear handle exactly once (supporting both odd-1 `advance` and `-113` `SINGLETON_MELT_AMOUNT` / CAT2 `run_tail` sinks).
 - **Dual-Target Off-Chain Drivers & `CHIP-0043` Clear-Signing (`blue-codegen`):** Every `blue build` emits `<name>.clvm.hex`, `<name>.driver.rs`, `<name>.driver.ts`, and `<name>.abi.json` (`SEP-2640` + `CHIP-0043` enclave clear-signing manifest with Z3 proof receipts).
+
+
+## 7. Closures, Consensus Targets & BLS Values (`0.13.0`)
+
+### Closures
+- A `let`-bound closure whose every later use is a direct call (`let f = fn(a: Int) => a + k; f(x)`) is inlined by `blue-hir::closures::inline_direct_lambda_calls`. Each call becomes `{ let __lamN_a0 = x; let a = __lamN_a0; a + k }`: arguments are evaluated before parameters shadow anything, and inlining is skipped if any captured variable is re-bound later in the scope.
+- Any other closure is lifted into a standalone `ChiaStandard` program whose parameters are `captures ++ params`. Captures are the closure's free variables that are bound in the enclosing scope (`blue_syntax::walk::free_vars_expr`). At runtime the value is `runtime_curry_expr((q . BODY), captures)`, which evaluates to `(a (q . BODY) (c (q . cap0) ... 1))`, so the closure is invoked like any delegated puzzle: `(a f (c arg0 (c arg1 ())))`. A closure with no captures is just `(q . BODY)`.
+- Capturing a `linear` value is a type error (`LinearCaptureError`), since the closure could run zero or many times.
+
+### Consensus targets
+- `ClvmTarget::Mainnet` runs with `MEMPOOL_MODE | LIMITS`; `ClvmTarget::Hf2` adds `ENABLE_SHA256_TREE`, `ENABLE_KECCAK_OPS_OUTSIDE_GUARD`, `ENABLE_SECP_OPS`, `NEW_COST_MODEL` and `RELAXED_BLS` (and `clvmr` drops `LIMITS`). The CLI's `--target` sets a thread-local that `execute_puzzle`, the tracer and `OptConfig::default()` read.
+- On `hf2`, `tree_hash(x)` lowers to `(sha256tree x)` (op 63, for example 87 B to 5 B for a bare `tree_hash` puzzle), `keccak256_verify` checks directly instead of inside `softfork`, and secp verification uses the 1-byte opcodes 64/65. `modpow` and `keccak256(x)` as a value are rejected on `mainnet`.
+
+### BLS values and integers
+- `PublicKey` / `Signature` literals are validated by running `(point_add (q . LIT))` / `(g2_add (q . LIT))` on `clvmr` at compile time.
+- Integer literals that overflow `i128` are encoded straight to minimal two's-complement atoms (`blue_syntax::bigint`). Constant folding never pushes them (or any operand wider than 15 bytes) through `i128`; only byte-exact `==` / `!=` fold, and arithmetic is left to the unbounded CLVM runtime.

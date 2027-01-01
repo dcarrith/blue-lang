@@ -1,8 +1,8 @@
 //! `blue` CLI — Agent-Native, Z3-Verified, E-Graph Superoptimizing CLVM & Driver Toolchain.
 
 use blue_clvm::{
-    execute_puzzle, trace_puzzle_execution, trace_puzzle_execution_resilient, ClvmExpr,
-    COST_PER_BYTE,
+    active_target, execute_puzzle, set_active_target, trace_puzzle_execution,
+    trace_puzzle_execution_resilient, ClvmExpr, ClvmTarget, COST_PER_BYTE,
 };
 use blue_codegen::{generate_chip0043_abi, generate_rust_driver, generate_ts_driver};
 use blue_egraph::OptConfig;
@@ -33,6 +33,10 @@ const COMPILER_VER: &str = env!("CARGO_PKG_VERSION");
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Consensus target: `mainnet` (rules in force today) or `hf2` (hard fork 2: native
+    /// sha256tree, unguarded keccak256, 1-byte secp opcodes, modpow, revised cost model).
+    #[arg(long, global = true, default_value = "mainnet")]
+    target: String,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -168,6 +172,7 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    set_active_target(ClvmTarget::parse(&cli.target)?);
     match cli.command {
         Commands::Check { file } => cmd_check(&file),
         Commands::Fmt { path, check } => cmd_fmt(&path, check),
@@ -513,8 +518,12 @@ fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode) -> Result<(), String> {
     let canonical_ir = serde_json::to_vec(&ast).map_err(|e| e.to_string())?;
 
     let mut store = IncrementalStore::open_resilient(".blue-cache");
-    let key =
-        IncrementalStore::compute_key(&format!("blue-{COMPILER_VER}"), opt.tag(), &canonical_ir);
+    let target = active_target();
+    let key = IncrementalStore::compute_key(
+        &format!("blue-{COMPILER_VER}"),
+        &format!("{}-{}", opt.tag(), target.tag()),
+        &canonical_ir,
+    );
     let cache_hit = store.get(&key).is_some();
 
     let compiled = compile_module(&name, &ast, opt.to_config())?;
@@ -565,12 +574,29 @@ fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode) -> Result<(), String> {
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "BUILT `{name}` [{}] -> {} B | mod_hash 0x{} | {:.2} ms",
+        "BUILT `{name}` [{}] [target {}] -> {} B | mod_hash 0x{} | {:.2} ms",
         if cache_hit { "cache-hit" } else { "cold" },
+        target.tag(),
         compiled.puzzle_bytes,
         &compiled.mod_hash[..16],
         elapsed_ms
     );
+    if target == ClvmTarget::Mainnet {
+        // Savings lint: what the same source compiles to once hard fork 2 activates.
+        set_active_target(ClvmTarget::Hf2);
+        let hf2 = compile_module(&name, &ast, opt.to_config());
+        set_active_target(ClvmTarget::Mainnet);
+        if let Ok(hf2) = hf2 {
+            let saved = compiled.puzzle_bytes as i64 - hf2.puzzle_bytes as i64;
+            if saved > 0 {
+                println!(
+                    "  hint: --target hf2 would compile this to {} B (-{saved} B, -{} mempool cost per spend)",
+                    hf2.puzzle_bytes,
+                    saved * COST_PER_BYTE as i64
+                );
+            }
+        }
+    }
     println!("  -> {}", hex_path.display());
     println!("  -> {}", rs_path.display());
     println!("  -> {}", ts_path.display());

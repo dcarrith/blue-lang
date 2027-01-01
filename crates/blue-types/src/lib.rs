@@ -492,6 +492,27 @@ fn check_expr(expr: &Expr, line: usize, ctx: &mut FnCheckCtx<'_>) {
             let _ = check_block(body_stmts, ctx);
             check_expr(result_expr, line, ctx);
         }
+        Expr::Lambda { params, body, .. } => {
+            let bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            let mut free = BTreeSet::new();
+            blue_syntax::walk::free_vars_expr(body, &bound, &mut free);
+            for name in &free {
+                if let Some((lty, _)) = ctx.linear_env.get(name) {
+                    ctx.errors.push(format!(
+                        "LinearCaptureError at line {line}: closure captures linear capability '{name}' ({lty}); pass it as a parameter and consume it exactly once instead"
+                    ));
+                }
+            }
+            let saved_types = ctx.var_types.clone();
+            let saved_linear = ctx.linear_env.clone();
+            for p in params {
+                ctx.var_types.insert(p.name.clone(), p.ty.clone());
+                ctx.linear_env.remove(&p.name);
+            }
+            check_expr(body, line, ctx);
+            ctx.var_types = saved_types;
+            ctx.linear_env = saved_linear;
+        }
         _ => {}
     }
 }

@@ -556,6 +556,15 @@ fn upgrade_expr(
                 eliminated_casts,
             )),
         },
+        Expr::Lambda {
+            params,
+            ret_ty,
+            body,
+        } => Expr::Lambda {
+            params: params.clone(),
+            ret_ty: ret_ty.clone(),
+            body: Box::new(upgrade_expr(body, needs, fails, callees, eliminated_casts)),
+        },
         other => other.clone(),
     }
 }
@@ -789,6 +798,22 @@ fn render_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
 fn render_expr(expr: &Expr) -> String {
     match expr {
         Expr::Int(v) => format!("{v}"),
+        Expr::BigInt { text, .. } => text.clone(),
+        Expr::Lambda {
+            params,
+            ret_ty,
+            body,
+        } => {
+            let ps: Vec<String> = params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.ty.display_name()))
+                .collect();
+            let ret = ret_ty
+                .as_ref()
+                .map(|t| format!(" -> {}", t.display_name()))
+                .unwrap_or_default();
+            format!("fn({}){ret} => {}", ps.join(", "), render_expr(body))
+        }
         Expr::Bytes(b) => format!("0x{}", hex::encode(b)),
         Expr::Str(s) => format!("\"{s}\""),
         Expr::Bool(b) => format!("{b}"),

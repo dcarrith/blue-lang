@@ -255,6 +255,12 @@ pub enum ListItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Expr {
     Int(i128),
+    /// Integer literal too large for `i128`, stored as its minimal CLVM atom bytes
+    /// together with the source text (kept for `blue fmt`).
+    BigInt {
+        bytes: Vec<u8>,
+        text: String,
+    },
     Bytes(Vec<u8>),
     Str(String),
     Bool(bool),
@@ -316,6 +322,13 @@ pub enum Expr {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
+    },
+    /// Closure literal `fn(x: Int) => x + 1` or `fn(x: Int) -> Int { ... }`. Captured outer
+    /// variables are curried into the closure program; direct calls are inlined.
+    Lambda {
+        params: Vec<Param>,
+        ret_ty: Option<TypeExpr>,
+        body: Box<Expr>,
     },
     /// Functional list fold: `for item in list fold acc = init { stmts... final_expr }`
     ForFold {

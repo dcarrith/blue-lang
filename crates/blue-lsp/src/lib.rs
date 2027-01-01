@@ -47,89 +47,9 @@ const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
     "modification", // bit 3 (8) - consume / emit
 ];
 
-struct BuiltinSpec {
-    name: &'static str,
-    signature: &'static str,
-    params: &'static [&'static str],
-    summary: &'static str,
-}
-
-const BUILTIN_INTRINSICS: &[BuiltinSpec] = &[
-    BuiltinSpec {
-        name: "sha256",
-        signature: "fn sha256(data: Bytes, ...more: Bytes) -> Bytes32",
-        params: &["data: Bytes", "...more: Bytes"],
-        summary: "Variadic CLVM `sha256` opcode (`11`). Adjacent constant prefixes coalesce at compile time.",
-    },
-    BuiltinSpec {
-        name: "sha256tree",
-        signature: "fn sha256tree(value: Any) -> Bytes32",
-        params: &["value: Any"],
-        summary: "Computes Chia `sha256tree` Merkle puzzle/value digest; unrolled inline for statically typed structs.",
-    },
-    BuiltinSpec {
-        name: "coinid",
-        signature: "fn coinid(parent_id: Bytes32, puzzle_hash: Bytes32, amount: Int) -> Bytes32",
-        params: &[
-            "parent_id: Bytes32",
-            "puzzle_hash: Bytes32",
-            "amount: Int",
-        ],
-        summary: "Computes canonical Chia `coin_id = sha256(parent_id + puzzle_hash + clvm_int(amount))` (`CLVM opcode 62`).",
-    },
-    BuiltinSpec {
-        name: "curry_tree_hash",
-        signature: "fn curry_tree_hash(mod_hash: Bytes32, ...curried_hashes: Bytes32) -> Bytes32",
-        params: &["mod_hash: Bytes32", "...curried_hashes: Bytes32"],
-        summary: "Computes curried Chia puzzle hash using Blue's unified 76-byte `CURRY_STEP` combinator.",
-    },
-    BuiltinSpec {
-        name: "divmod",
-        signature: "fn divmod(numerator: Int, denominator: Int) -> (Int, Int)",
-        params: &["numerator: Int", "denominator: Int"],
-        summary: "Consensus CLVM `divmod` opcode (`20`) returning `(quotient, remainder)`; faults on zero divisor.",
-    },
-    BuiltinSpec {
-        name: "gt_bytes",
-        signature: "fn gt_bytes(lhs: Bytes, rhs: Bytes) -> Bool",
-        params: &["lhs: Bytes", "rhs: Bytes"],
-        summary: "Unsigned lexicographical byte comparison (`>s`, CLVM opcode `22`).",
-    },
-    BuiltinSpec {
-        name: "strlen",
-        signature: "fn strlen(atom: Bytes) -> Int",
-        params: &["atom: Bytes"],
-        summary: "Byte length of an atom (`strlen`, CLVM opcode `13`); faults on cons pairs.",
-    },
-    BuiltinSpec {
-        name: "concat",
-        signature: "fn concat(a: Bytes, ...more: Bytes) -> Bytes",
-        params: &["a: Bytes", "...more: Bytes"],
-        summary: "Variadic byte concatenation (`concat`, CLVM opcode `14`).",
-    },
-    BuiltinSpec {
-        name: "pubkey_for_exp",
-        signature: "fn pubkey_for_exp(secret_exponent: Int) -> PublicKey",
-        params: &["secret_exponent: Int"],
-        summary: "BLS12-381 G1 generator multiplication (`pubkey_for_exp`, CLVM opcode `30`).",
-    },
-    BuiltinSpec {
-        name: "point_add",
-        signature: "fn point_add(p1: PublicKey, ...more: PublicKey) -> PublicKey",
-        params: &["p1: PublicKey", "...more: PublicKey"],
-        summary: "BLS12-381 G1 affine/projective point addition (`point_add`, CLVM opcode `29`).",
-    },
-    BuiltinSpec {
-        name: "consume",
-        signature: "fn consume(handle: LinearStruct, transition: advance | melt, ...args: Any)",
-        params: &[
-            "handle: LinearStruct",
-            "transition: advance | melt",
-            "...args: Any",
-        ],
-        summary: "Consumes a lifetime-free `linear struct` UTXO handle (`SingletonLineage`, `MojoBalance`, `TailMeltAuth`) exactly once across all control-flow paths.",
-    },
-];
+/// Builtins come from the shared registry in `blue-syntax`, so completions and hovers can
+/// never offer an intrinsic that `blue build` rejects.
+use blue_syntax::BUILTINS as BUILTIN_INTRINSICS;
 
 struct ConditionSpec {
     name: &'static str,

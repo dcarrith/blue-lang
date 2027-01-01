@@ -1,7 +1,7 @@
 ---
 name: blue-smart-contracts
 description: Author, format, lint, test, and compile Chia Blockchain smart coins in Blue (Blood and Rue) with static types, #[curried] puzzle reveals, capability effects, and dual-target Rust/TypeScript drivers.
-version: 0.8.0
+version: 0.13.0
 ---
 
 # Writing Chia Smart Contracts in Blue (`blue-smart-contracts`)
@@ -64,7 +64,11 @@ export fn treasury_payout(
   - `CreatePuzzleAnnouncement { message }` (`62`) -> `Announce.Puzzle` | `AssertPuzzleAnnouncement { id }` (`63`) -> `Announce.AssertPuzzle`
   - `AssertMyAmount` (`73`) -> `Coin.AssertAmount`, `AssertMyPuzzleHash` (`72`) -> `Coin.AssertPuzzleHash`, `AssertMyCoinId` (`70`) -> `Coin.AssertCoinId`, `AssertMyParentId` (`71`) -> `Coin.AssertParentId`
   - `AssertSecondsRelative` (`80`), `AssertSecondsAbsolute` (`81`), `AssertHeightRelative` (`82`), `AssertHeightAbsolute` (`83`), `AssertBeforeSecondsRelative` (`84`), `AssertBeforeSecondsAbsolute` (`85`), `AssertBeforeHeightRelative` (`86`), `AssertBeforeHeightAbsolute` (`87`) -> `Time.Assert`
-- **Built-In Intrinsics:** `sha256(a, b, ...)`, `tree_hash(val)` (type-unrolled at compile time on known structs/tuples/atoms!), `tree_hash_atom(x)`, `tree_hash_pair(l, r)`, `curry_tree_hash(mod_hash, [h1, h2, ...])`, `coinid(parent_id, puzzle_hash, amount)`, `divmod(a, b)` -> `(Int, Int)`, `gt_bytes(a, b)` -> `Bool` (CLVM `>s`), `bytes.length`, `bytes[i..j]`, and list `.first` / `.rest`.
+- **Built-In Intrinsics:** `sha256(a, b, ...)`, `tree_hash(val)` (type-unrolled at compile time on known structs/tuples/atoms; native `sha256tree` opcode on `--target hf2`), `tree_hash_atom(x)`, `tree_hash_pair(l, r)`, `curry_tree_hash(mod_hash, [h1, h2, ...])`, runtime `curry(module, args...)`, `coinid(parent_id, puzzle_hash, amount)`, `divmod(a, b)` -> `(Int, Int)`, `gt_bytes(a, b)` -> `Bool` (CLVM `>s`), `strlen`, `concat`, `substr`, `keccak256_verify(data, hash)`, `secp256k1_verify` / `secp256r1_verify`, `bytes.length`, `bytes[i..j]`, and list `.first` / `.rest`. `blue-syntax::BUILTINS` is the single registry the compiler and the language server share.
+- **BLS12-381 (live on mainnet):** `point_add` / `g1_add`, `pubkey_for_exp`, `g1_subtract`, `g1_multiply`, `g1_negate`, `g2_add`, `g2_subtract`, `g2_multiply`, `g2_negate`, `g1_map`, `g2_map`, `bls_pairing_identity`, `bls_verify`. `PublicKey` (G1, 48 B) and `Signature` (G2, 96 B) literals are length- and subgroup-checked at compile time, and `+`, `-`, unary `-` and `* Int` on points map to the G1/G2 opcodes (Rue-compatible).
+- **Integers:** literals are arbitrary precision (for example the BLS group order), and `%` compiles to the native 1-byte modulus opcode with CLVM floor semantics.
+- **Closures:** `fn(x: Int) => x + k` or `fn(x: Int) -> Int { ... }`. Direct calls of a `let`-bound closure are inlined; escaping closures become programs with only the referenced outer variables curried in. Closures cannot capture `linear` capabilities.
+- **Consensus target:** `blue --target mainnet` (default, today's mempool rules) or `blue --target hf2` (hard fork 2: native `sha256tree`, `keccak256(x)` as a value, 1-byte secp opcodes, `modpow`). `blue build` on mainnet prints how many bytes `hf2` would save.
 
 ## 3. Mandatory Verification & Build Pipeline
 

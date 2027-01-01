@@ -20,7 +20,7 @@ Blue fuses **Blood's** core language innovations—explicit typed effects (`need
 
 ## Verified Benchmark Results (`chia-dao-v1` Golden Corpus, `clvmr 0.22.0`)
 
-Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.12.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%`** and **Chialisp 26 `27,369 B`, `-24.60%`**, all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks** — all interactively executable and inspectable backwards via the **Reverse-Causality Time-Warp** engine at [`https://benchmark.proven.blue`](https://benchmark.proven.blue).
+Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, and live SpendBundles verified on Chia `testnet11`), **Blue `0.12.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,605 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.33%`** and **Chialisp 26 `27,369 B`, `-24.71%`**, all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks** — all interactively executable and inspectable backwards via the **Reverse-Causality Time-Warp** engine at [`https://benchmark.proven.blue`](https://benchmark.proven.blue).
 
 | Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.12.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -42,6 +42,16 @@ Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `
 - **Compiler & Z3 Proof Velocity:**
   - Cold Build + Z3 SMT Verification + E-Graph Saturation (3 modules): **`150.7 ms`** (vs. `1,407.8 ms` in `rue-cli 0.13.1` — **`9.3x` faster** while also proving formal Z3 invariants).
   - Content-Addressed Incremental Store Hit: **`0.16 ms`** across all 3 modules (`< 0.1 ms` per module).
+
+---
+
+## New in `0.13.0`
+
+- **Closures** with real parameters: `let add = fn(a: Int) => a + k; add(x)` is inlined, and escaping closures become CLVM programs with their captured variables curried in.
+- **Every BLS12-381 operator** Chia mainnet supports (`point_add`, `pubkey_for_exp`, G1/G2 arithmetic, `g1_map`/`g2_map`, `bls_pairing_identity`, `bls_verify`), with `+`, `-` and `*` on `PublicKey` / `Signature` values and compile-time checks on point literals.
+- **Arbitrary-precision integer literals** and a native 1-byte `%`.
+- **`--target hf2`** for hard fork 2 (native `sha256tree`, `keccak256(x)`, 1-byte secp opcodes, `modpow`). `blue build` shows what HF2 would save on mainnet builds: 3,804 B across the 55-puzzle corpus, and 211 B to 115 B for the standard wallet puzzle.
+- **The Chia standard wallet puzzle in Blue:** [`examples/standard/`](examples/standard/) holds a port of `p2_delegated_puzzle_or_hidden_puzzle` (211 B vs. 227 B official) with a test proving identical behavior to the official puzzle.
 
 ---
 
@@ -90,6 +100,7 @@ cargo run --release -p blue-cli -- bench --chips
 cargo run --release -p blue-cli -- bench --dapps
 
 # 10. Emit a consensus-exact Reverse-Causality Time-Warp trace JSON for any CLVM puzzle + solution
+# (any command accepts --target hf2 to compile and run under hard fork 2 rules)
 cargo run --release -p blue-cli -- trace --puzzle-hex <PUZZLE_HEX> --solution-hex <SOLUTION_HEX>
 ```
 

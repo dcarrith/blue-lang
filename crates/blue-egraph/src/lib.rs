@@ -21,6 +21,7 @@ use blue_clvm::{
     decode_clvm_int, op, path_first, path_rest, serialized_atom_len, sha256_atom, ClvmExpr,
     COST_PER_BYTE,
 };
+use blue_clvm::ClvmTarget;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +34,8 @@ pub struct OptConfig {
     pub max_enodes: usize,
     pub byte_weight: u64,
     pub exec_weight: u64,
+    /// Consensus target the extracted program must run on (cost table and legal opcodes).
+    pub target: ClvmTarget,
 }
 
 impl Default for OptConfig {
@@ -42,6 +45,8 @@ impl Default for OptConfig {
             max_enodes: 16_384,
             byte_weight: COST_PER_BYTE,
             exec_weight: 1,
+            // Follows the thread's active consensus target (set by `blue --target`).
+            target: blue_clvm::active_target(),
         }
     }
 }
@@ -349,6 +354,20 @@ fn pair_op_exec_cost(head: &ClvmExpr) -> u64 {
             op::ADD | op::SUB | op::GT => 90,
             op::SHA256 => 450,
             op::COINID => 800,
+            op::MOD => 90,
+            op::SHA256TREE => 700,
+            op::KECCAK256 => 400,
+            op::POINT_ADD | op::G1_SUBTRACT | op::G1_NEGATE => 101_000,
+            op::PUBKEY_FOR_EXP => 1_300_000,
+            op::G1_MULTIPLY => 705_500,
+            op::G2_ADD | op::G2_SUBTRACT | op::G2_NEGATE => 80_000,
+            op::G2_MULTIPLY => 2_100_000,
+            op::G1_MAP => 195_000,
+            op::G2_MAP => 815_000,
+            op::BLS_PAIRING_IDENTITY => 3_000_000,
+            op::BLS_VERIFY => 3_000_000,
+            op::SECP256K1_VERIFY_HF2 => 1_300_000,
+            op::SECP256R1_VERIFY_HF2 => 1_850_000,
             _ => 50,
         },
         _ => 10,

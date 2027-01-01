@@ -52,11 +52,189 @@ pub mod op {
     pub const ANY: u8 = 33; // any
     pub const ALL: u8 = 34; // all
     pub const SOFTFORK: u8 = 36; // softfork
+    pub const POINT_ADD: u8 = 29; // point_add / g1_add (BLS12-381 G1)
+    pub const PUBKEY_FOR_EXP: u8 = 30; // pubkey_for_exp (G1 generator * scalar)
     pub const COINID: u8 = 48; // coinid (CHIP-0011 softfork / standard-cl-26)
+    pub const G1_SUBTRACT: u8 = 49; // bls_g1_subtract
+    pub const G1_MULTIPLY: u8 = 50; // bls_g1_multiply
+    pub const G1_NEGATE: u8 = 51; // bls_g1_negate
+    pub const G2_ADD: u8 = 52; // bls_g2_add
+    pub const G2_SUBTRACT: u8 = 53; // bls_g2_subtract
+    pub const G2_MULTIPLY: u8 = 54; // bls_g2_multiply
+    pub const G2_NEGATE: u8 = 55; // bls_g2_negate
+    pub const G1_MAP: u8 = 56; // bls_map_to_g1
+    pub const G2_MAP: u8 = 57; // bls_map_to_g2
+    pub const BLS_PAIRING_IDENTITY: u8 = 58; // bls_pairing_identity
+    pub const BLS_VERIFY: u8 = 59; // bls_verify
+    pub const MODPOW: u8 = 60; // modpow (mempool: hard fork 2 only)
+    pub const MOD: u8 = 61; // % (native modulus)
     pub const KECCAK256: u8 = 62; // keccak256 (CHIP-0036 softfork ext 1 / hardfork 2)
+    pub const SHA256TREE: u8 = 63; // sha256tree (hard fork 2)
+    pub const SECP256K1_VERIFY_HF2: u8 = 64; // secp256k1_verify short opcode (hard fork 2)
+    pub const SECP256R1_VERIFY_HF2: u8 = 65; // secp256r1_verify short opcode (hard fork 2)
     pub const SECP256K1_VERIFY: [u8; 4] = [0x13, 0xd6, 0x1f, 0x00];
     pub const SECP256R1_VERIFY: [u8; 4] = [0x1c, 0x3a, 0x8f, 0x00];
 }
+
+/// Consensus rule set a Blue program is compiled and executed against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ClvmTarget {
+    /// Chia mainnet rules in force today (mempool mode with operand `LIMITS`).
+    #[default]
+    Mainnet,
+    /// Hard fork 2 rules: native `sha256tree`, unguarded `keccak256`, 1-byte secp opcodes,
+    /// `modpow`, the revised cost model, and no operand `LIMITS`.
+    Hf2,
+}
+
+impl ClvmTarget {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Hf2 => "hf2",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mainnet" | "default" => Ok(Self::Mainnet),
+            "hf2" | "hard_fork_2" | "hard-fork-2" => Ok(Self::Hf2),
+            other => Err(format!("unknown target '{other}' (expected 'mainnet' or 'hf2')")),
+        }
+    }
+
+    /// `clvmr` dialect flags matching this target's mempool rules.
+    pub fn flags(self) -> ClvmFlags {
+        let base = clvmr::chia_dialect::MEMPOOL_MODE;
+        match self {
+            Self::Mainnet => base | ClvmFlags::LIMITS,
+            Self::Hf2 => {
+                base | ClvmFlags::ENABLE_SHA256_TREE
+                    | ClvmFlags::ENABLE_KECCAK_OPS_OUTSIDE_GUARD
+                    | ClvmFlags::ENABLE_SECP_OPS
+                    | ClvmFlags::NEW_COST_MODEL
+                    | ClvmFlags::RELAXED_BLS
+            }
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_TARGET: std::cell::Cell<ClvmTarget> = const { std::cell::Cell::new(ClvmTarget::Mainnet) };
+}
+
+/// Select the consensus target used by [`execute_puzzle`] and the Time-Warp tracer on this thread.
+pub fn set_active_target(target: ClvmTarget) {
+    ACTIVE_TARGET.with(|t| t.set(target));
+}
+
+/// Consensus target currently used for execution on this thread.
+pub fn active_target() -> ClvmTarget {
+    ACTIVE_TARGET.with(|t| t.get())
+}
+
+/// Human-readable name of a 1-byte CLVM operator (or `None` for non-operator atoms).
+pub fn opcode_name(opcode: u8) -> Option<&'static str> {
+    Some(match opcode {
+        op::QUOTE => "q",
+        op::APPLY => "a",
+        op::IF => "i",
+        op::CONS => "c",
+        op::FIRST => "f",
+        op::REST => "r",
+        op::LISTP => "l",
+        op::RAISE => "x",
+        op::EQ => "=",
+        op::GT_BYTES => ">s",
+        op::SHA256 => "sha256",
+        op::SUBSTR => "substr",
+        op::STRLEN => "strlen",
+        op::CONCAT => "concat",
+        op::ADD => "+",
+        op::SUB => "-",
+        op::MUL => "*",
+        op::DIV => "/",
+        op::DIVMOD => "divmod",
+        op::GT => ">",
+        op::ASH => "ash",
+        op::LSH => "lsh",
+        op::LOGAND => "logand",
+        op::LOGIOR => "logior",
+        op::LOGXOR => "logxor",
+        op::LOGNOT => "lognot",
+        op::POINT_ADD => "point_add",
+        op::PUBKEY_FOR_EXP => "pubkey_for_exp",
+        op::NOT => "not",
+        op::ANY => "any",
+        op::ALL => "all",
+        op::SOFTFORK => "softfork",
+        op::COINID => "coinid",
+        op::G1_SUBTRACT => "g1_subtract",
+        op::G1_MULTIPLY => "g1_multiply",
+        op::G1_NEGATE => "g1_negate",
+        op::G2_ADD => "g2_add",
+        op::G2_SUBTRACT => "g2_subtract",
+        op::G2_MULTIPLY => "g2_multiply",
+        op::G2_NEGATE => "g2_negate",
+        op::G1_MAP => "g1_map",
+        op::G2_MAP => "g2_map",
+        op::BLS_PAIRING_IDENTITY => "bls_pairing_identity",
+        op::BLS_VERIFY => "bls_verify",
+        op::MODPOW => "modpow",
+        op::MOD => "%",
+        op::KECCAK256 => "keccak256",
+        op::SHA256TREE => "sha256tree",
+        op::SECP256K1_VERIFY_HF2 => "secp256k1_verify",
+        op::SECP256R1_VERIFY_HF2 => "secp256r1_verify",
+        _ => return None,
+    })
+}
+
+/// Runtime curry: builds the CLVM expression that, when evaluated, produces the curried
+/// puzzle `(a (q . MOD) (c (q . ARG1) (c (q . ARG2) ... 1)))` from runtime `arg_exprs`.
+/// `mod_expr` must evaluate to the module program.
+pub fn runtime_curry_expr(mod_expr: ClvmExpr, arg_exprs: Vec<ClvmExpr>) -> ClvmExpr {
+    // Environment program: (c (q . a1) (c (q . a2) ... 1)) built from runtime values.
+    let env_prog = arg_exprs.into_iter().rev().fold(
+        ClvmExpr::quote(ClvmExpr::int(1)),
+        |rest, arg| {
+            ClvmExpr::call_op(
+                op::CONS,
+                [
+                    ClvmExpr::quote(ClvmExpr::op(op::CONS)),
+                    ClvmExpr::call_op(
+                        op::CONS,
+                        [
+                            ClvmExpr::call_op(
+                                op::CONS,
+                                [ClvmExpr::quote(ClvmExpr::op(op::QUOTE)), arg],
+                            ),
+                            ClvmExpr::call_op(op::CONS, [rest, ClvmExpr::nil()]),
+                        ],
+                    ),
+                ],
+            )
+        },
+    );
+    // (a (q . MOD) ENV) = (c (q . 2) (c (c (q . 1) MOD) (c ENV ())))
+    ClvmExpr::call_op(
+        op::CONS,
+        [
+            ClvmExpr::quote(ClvmExpr::op(op::APPLY)),
+            ClvmExpr::call_op(
+                op::CONS,
+                [
+                    ClvmExpr::call_op(
+                        op::CONS,
+                        [ClvmExpr::quote(ClvmExpr::op(op::QUOTE)), mod_expr],
+                    ),
+                    ClvmExpr::call_op(op::CONS, [env_prog, ClvmExpr::nil()]),
+                ],
+            ),
+        ],
+    )
+}
+
 
 /// Canonical, deterministic CLVM S-Expression AST.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -219,48 +397,21 @@ impl ClvmExpr {
     }
 
     fn disassemble_pos(&self, is_op_head: bool) -> String {
+        self.disassemble_ctx(is_op_head, false)
+    }
+
+    /// Inside quoted data, opcodes above 36 collide with Chia condition codes
+    /// (`CREATE_COIN` 51, announcements 60 to 63), so only core operators get names there.
+    fn disassemble_ctx(&self, is_op_head: bool, in_quote: bool) -> String {
         match self {
             Self::Atom(b) if b.is_empty() => "()".to_string(),
             Self::Atom(b)
                 if is_op_head
                     && b.len() == 1
-                    && (b[0] <= 36 || b[0] == op::COINID || b[0] == op::KECCAK256) =>
+                    && opcode_name(b[0]).is_some()
+                    && (!in_quote || b[0] <= op::SOFTFORK) =>
             {
-                match b[0] {
-                    op::QUOTE => "q".to_string(),
-                    op::APPLY => "a".to_string(),
-                    op::IF => "i".to_string(),
-                    op::CONS => "c".to_string(),
-                    op::FIRST => "f".to_string(),
-                    op::REST => "r".to_string(),
-                    op::LISTP => "l".to_string(),
-                    op::RAISE => "x".to_string(),
-                    op::EQ => "=".to_string(),
-                    op::GT_BYTES => ">s".to_string(),
-                    op::SHA256 => "sha256".to_string(),
-                    op::SUBSTR => "substr".to_string(),
-                    op::STRLEN => "strlen".to_string(),
-                    op::CONCAT => "concat".to_string(),
-                    op::ADD => "+".to_string(),
-                    op::SUB => "-".to_string(),
-                    op::MUL => "*".to_string(),
-                    op::DIV => "/".to_string(),
-                    op::DIVMOD => "divmod".to_string(),
-                    op::GT => ">".to_string(),
-                    op::ASH => "ash".to_string(),
-                    op::LSH => "lsh".to_string(),
-                    op::LOGAND => "logand".to_string(),
-                    op::LOGIOR => "logior".to_string(),
-                    op::LOGXOR => "logxor".to_string(),
-                    op::LOGNOT => "lognot".to_string(),
-                    op::NOT => "not".to_string(),
-                    op::ANY => "any".to_string(),
-                    op::ALL => "all".to_string(),
-                    op::SOFTFORK => "softfork".to_string(),
-                    op::COINID => "coinid".to_string(),
-                    op::KECCAK256 => "keccak256".to_string(),
-                    v => format!("{v}"),
-                }
+                opcode_name(b[0]).unwrap_or_default().to_string()
             }
             Self::Atom(b) if is_op_head && b.as_slice() == op::SECP256K1_VERIFY => {
                 "secp256k1_verify".to_string()
@@ -277,18 +428,22 @@ impl ClvmExpr {
             }
             Self::Pair(l, r) => {
                 if matches!(l.as_ref(), Self::Atom(b) if b == &[op::QUOTE]) {
-                    return format!("(q . {})", r.disassemble_pos(false));
+                    return format!("(q . {})", r.disassemble_ctx(false, true));
                 }
-                let mut items = vec![l.disassemble_pos(true)];
+                let mut items = vec![l.disassemble_ctx(true, in_quote)];
                 let mut cursor = r.as_ref();
                 while let Self::Pair(cl, cr) = cursor {
-                    items.push(cl.disassemble_pos(false));
+                    items.push(cl.disassemble_ctx(false, in_quote));
                     cursor = cr.as_ref();
                 }
                 if cursor.is_nil() {
                     format!("({})", items.join(" "))
                 } else {
-                    format!("({} . {})", items.join(" "), cursor.disassemble_pos(false))
+                    format!(
+                        "({} . {})",
+                        items.join(" "),
+                        cursor.disassemble_ctx(false, in_quote)
+                    )
                 }
             }
         }
@@ -599,7 +754,7 @@ pub fn execute_puzzle(
     let puzzle_ptr = puzzle.to_node_ptr(&mut allocator)?;
     let sol_ptr = solution.to_node_ptr(&mut allocator)?;
 
-    let dialect = ChiaDialect::new(ClvmFlags::empty());
+    let dialect = ChiaDialect::new(active_target().flags());
     let reduction = run_program(
         &mut allocator,
         &dialect,
@@ -728,55 +883,10 @@ fn decode_op_label(op_bytes: &[u8]) -> (String, String) {
         format!("0x{}", hex::encode(op_bytes))
     };
     let name = if op_bytes.len() == 1 {
-        match op_bytes[0] {
-            op::QUOTE => "q",
-            op::APPLY => "a",
-            op::IF => "i",
-            op::CONS => "c",
-            op::FIRST => "f",
-            op::REST => "r",
-            op::LISTP => "l",
-            op::RAISE => "x",
-            op::EQ => "=",
-            op::GT_BYTES => ">s",
-            op::SHA256 => "sha256",
-            op::SUBSTR => "substr",
-            op::STRLEN => "strlen",
-            op::CONCAT => "concat",
-            op::ADD => "+",
-            op::SUB => "-",
-            op::MUL => "*",
-            op::DIV => "/",
-            op::DIVMOD => "divmod",
-            op::GT => ">",
-            op::ASH => "ash",
-            op::LSH => "lsh",
-            op::LOGAND => "logand",
-            op::LOGIOR => "logior",
-            op::LOGXOR => "logxor",
-            op::LOGNOT => "lognot",
-            29 => "point_add",
-            30 => "pubkey_for_exp",
-            op::NOT => "not",
-            op::ANY => "any",
-            op::ALL => "all",
-            op::SOFTFORK => "softfork",
-            op::COINID => "coinid",
-            49 => "bls_g1_subtract",
-            50 => "bls_g1_multiply",
-            51 => "bls_g1_negate",
-            52 => "bls_g2_add",
-            53 => "bls_g2_subtract",
-            54 => "bls_g2_multiply",
-            55 => "bls_g2_negate",
-            56 => "bls_g1_map",
-            57 => "bls_g2_map",
-            58 => "bls_pairing_identity",
-            59 => "bls_verify",
-            op::KECCAK256 => "keccak256",
-            other => return (format!("op_{other}"), hex_str),
+        match opcode_name(op_bytes[0]) {
+            Some(n) => n.to_string(),
+            None => return (format!("op_{}", op_bytes[0]), hex_str),
         }
-        .to_string()
     } else if op_bytes == op::SECP256K1_VERIFY {
         "secp256k1_verify".to_string()
     } else if op_bytes == op::SECP256R1_VERIFY {
@@ -1064,7 +1174,7 @@ fn trace_puzzle_execution_internal(
     index_solution_subtrees(&allocator, sol_ptr, 1, 0, &mut solution_paths);
 
     let tracer = TracingChiaDialect {
-        inner: ChiaDialect::new(ClvmFlags::empty()),
+        inner: ChiaDialect::new(active_target().flags()),
         state: RefCell::new(TraceState {
             cumulative_op_cost: 0,
             steps: Vec::new(),

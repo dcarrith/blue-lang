@@ -1,8 +1,12 @@
 pub mod ast;
+pub mod bigint;
+pub mod builtins;
 pub mod lexer;
 pub mod parser;
+pub mod walk;
 
 pub use ast::*;
+pub use builtins::{lookup_builtin, BuiltinAvailability, BuiltinSpec, BUILTINS};
 pub use lexer::{tokenize, tokenize_with_comments, Comment, Token, TokenKind};
 pub use parser::Parser;
 

@@ -3,9 +3,12 @@
 //! Condition Threader, Kraft Depth-6 Huffman Internal Frame Lowering (`D6`), and
 //! Sort-Safe Deterministic E-Graph Superoptimizer Driver (`D7`).
 
+mod closures;
+
 use blue_clvm::{
-    curry_tree_hash, decode_clvm_int, execute_puzzle, op, path_first, path_rest, sha256_atom,
-    sha256_pair, ClvmExpr, EnvTreeLayout, COST_PER_BYTE,
+    curry_tree_hash, decode_clvm_int, execute_puzzle, op, path_first, path_rest,
+    runtime_curry_expr, sha256_atom, sha256_pair, ClvmExpr, ClvmTarget, EnvTreeLayout,
+    COST_PER_BYTE,
 };
 use blue_egraph::{superoptimize_clvm, OptConfig};
 use blue_syntax::*;
@@ -448,6 +451,15 @@ pub fn compile_module(
         format!("module '{module_name}' contains no `#[puzzle]` or `export fn main` entrypoint")
     })?;
 
+    // Closures: validate BLS point literals, then inline `let f = fn(..) => ..; f(x)` call sites.
+    validate_bls_literals_in_module(module)?;
+    let mut puzzle_fn = puzzle_fn;
+    let mut lambda_inline_counter = 0usize;
+    closures::inline_direct_lambda_calls(&mut puzzle_fn.body, &mut lambda_inline_counter);
+    for f in fns.values_mut() {
+        closures::inline_direct_lambda_calls(&mut f.body, &mut lambda_inline_counter);
+    }
+
     prune_unreachable_fns(&puzzle_fn, &mut fns);
     inline_mutual_recursive_helpers(&mut fns);
     prune_unreachable_fns(&puzzle_fn, &mut fns);
@@ -492,6 +504,8 @@ pub fn compile_module(
             solver: &solver,
             crash_subsumed_guards: Vec::new(),
             z3_outcomes: &mut cand_outcomes,
+            target: opt_config.target,
+            lambda_counter: 0,
         };
         let raw_cand = lowerer.lower_puzzle_entrypoint(&puzzle_fn)?;
         let guards_cand = lowerer.crash_subsumed_guards;
@@ -967,6 +981,7 @@ fn is_const_bytes_expr(expr: &Expr) -> bool {
 pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Option<ClvmExpr> {
     match expr {
         Expr::Int(v) => Some(ClvmExpr::int(*v)),
+        Expr::BigInt { bytes, .. } => Some(ClvmExpr::Atom(bytes.clone())),
         Expr::Bytes(b) => Some(ClvmExpr::Atom(b.clone())),
         Expr::Str(s) => Some(ClvmExpr::Atom(s.as_bytes().to_vec())),
         Expr::Bool(b) => Some(if *b {
@@ -1014,7 +1029,9 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
         Expr::Unary { op, expr: inner } => {
             let val = eval_const_expr(inner, consts)?;
             match (op, val) {
-                (UnaryOp::Neg, ClvmExpr::Atom(b)) => Some(ClvmExpr::int(-decode_clvm_int(&b))),
+                (UnaryOp::Neg, ClvmExpr::Atom(b)) => {
+                    Some(ClvmExpr::Atom(blue_syntax::bigint::negate_clvm_int(&b)))
+                }
                 (UnaryOp::Not, ClvmExpr::Atom(b)) => Some(if b.is_empty() {
                     ClvmExpr::int(1)
                 } else {
@@ -1041,6 +1058,16 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
             let l = eval_const_expr(left, consts)?;
             let r = eval_const_expr(right, consts)?;
             if let (ClvmExpr::Atom(lb), ClvmExpr::Atom(rb)) = (l, r) {
+                let has_bigint = expr_has_bigint_literal(left) || expr_has_bigint_literal(right);
+                if has_bigint || ((lb.len() > 15 || rb.len() > 15) && !matches!(op, BinOp::Add)) {
+                    // Arbitrary-precision operands: only byte-exact comparisons fold at compile time;
+                    // arithmetic is left to the CLVM runtime (which is unbounded).
+                    return match op {
+                        BinOp::Eq => Some(bool_clvm(lb == rb)),
+                        BinOp::Ne => Some(bool_clvm(lb != rb)),
+                        _ => None,
+                    };
+                }
                 if matches!(op, BinOp::Add)
                     && (is_const_bytes_expr(left)
                         || is_const_bytes_expr(right)
@@ -1055,11 +1082,12 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
                 let li = decode_clvm_int(&lb);
                 let ri = decode_clvm_int(&rb);
                 let res = match op {
-                    BinOp::Add => ClvmExpr::int(li + ri),
-                    BinOp::Sub => ClvmExpr::int(li - ri),
-                    BinOp::Mul => ClvmExpr::int(li * ri),
-                    BinOp::Div if ri != 0 => ClvmExpr::int(li / ri),
-                    BinOp::Mod if ri != 0 => ClvmExpr::int(li.rem_euclid(ri)),
+                    BinOp::Add => ClvmExpr::int(li.checked_add(ri)?),
+                    BinOp::Sub => ClvmExpr::int(li.checked_sub(ri)?),
+                    BinOp::Mul => ClvmExpr::int(li.checked_mul(ri)?),
+                    // CLVM `/` and `%` are floor division / floor modulus (sign of the divisor).
+                    BinOp::Div if ri != 0 => ClvmExpr::int(floor_div_i128(li, ri)?),
+                    BinOp::Mod if ri != 0 => ClvmExpr::int(li.checked_sub(floor_div_i128(li, ri)?.checked_mul(ri)?)?),
                     BinOp::Shl if (0..120).contains(&ri) => ClvmExpr::int(li << ri),
                     BinOp::Shl if (-120..0).contains(&ri) => ClvmExpr::int(li >> (-ri)),
                     BinOp::Shr if (0..120).contains(&ri) => ClvmExpr::int(li >> ri),
@@ -1208,6 +1236,9 @@ fn expr_to_smt(
 ) -> Result<SmtExpr, String> {
     match expr {
         Expr::Int(v) => Ok(SmtExpr::IntLit(*v)),
+        Expr::BigInt { text, .. } => Err(format!(
+            "integer literal {text} is wider than 128 bits, which `verify` blocks do not support yet"
+        )),
         Expr::Bool(b) => Ok(SmtExpr::BoolLit(*b)),
         Expr::Ident(name) => {
             if let Some(bound) = lets.get(name) {
@@ -1291,6 +1322,8 @@ struct ClvmLowerer<'a> {
     solver: &'a Z3Solver,
     crash_subsumed_guards: Vec<String>,
     z3_outcomes: &'a mut Vec<VerifyOutcome>,
+    target: ClvmTarget,
+    lambda_counter: usize,
 }
 
 impl<'a> ClvmLowerer<'a> {
@@ -2440,6 +2473,12 @@ impl<'a> ClvmLowerer<'a> {
 
         match expr {
             Expr::Int(v) => Ok(ClvmExpr::quote(ClvmExpr::int(*v))),
+            Expr::BigInt { bytes, .. } => Ok(ClvmExpr::quote(ClvmExpr::Atom(bytes.clone()))),
+            Expr::Lambda {
+                params,
+                ret_ty,
+                body,
+            } => self.lower_lambda(fn_name, params, ret_ty.as_ref(), body, env),
             Expr::Bytes(b) => Ok(ClvmExpr::quote(ClvmExpr::Atom(b.clone()))),
             Expr::Str(s) => Ok(ClvmExpr::quote(ClvmExpr::Atom(s.as_bytes().to_vec()))),
             Expr::Bool(b) => Ok(if *b {
@@ -2583,8 +2622,15 @@ impl<'a> ClvmLowerer<'a> {
                         }
                     }
                 }
+                let inner_curve = curve_kind(self.infer_expr_type(inner, env).as_ref());
                 let v = self.lower_expr(fn_name, inner, env, rec_self)?;
                 match op {
+                    UnaryOp::Neg if inner_curve == Some(CurveKind::G1) => {
+                        Ok(ClvmExpr::call_op(op::G1_NEGATE, [v]))
+                    }
+                    UnaryOp::Neg if inner_curve == Some(CurveKind::G2) => {
+                        Ok(ClvmExpr::call_op(op::G2_NEGATE, [v]))
+                    }
                     UnaryOp::Neg => Ok(ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), v])),
                     UnaryOp::Not => Ok(ClvmExpr::call_op(op::NOT, [v])),
                 }
@@ -2607,6 +2653,13 @@ impl<'a> ClvmLowerer<'a> {
 
                 let lhs_ty = self.infer_expr_type(left, env);
                 let rhs_ty = self.infer_expr_type(right, env);
+                if let Some(curve_op) =
+                    curve_binary_opcode(*op, lhs_ty.as_ref(), rhs_ty.as_ref())
+                {
+                    let l = self.lower_expr(fn_name, left, env, rec_self)?;
+                    let r = self.lower_expr(fn_name, right, env, rec_self)?;
+                    return Ok(ClvmExpr::call_op(curve_op, [l, r]));
+                }
                 let is_bytes_ty = |t: &Option<TypeExpr>| {
                     matches!(
                         t,
@@ -2641,8 +2694,8 @@ impl<'a> ClvmLowerer<'a> {
                         {
                             let inner_x_ty = self.infer_expr_type(inner_x, env);
                             if !is_bytes_ty(&inner_x_ty) {
-                                if let Some(ClvmExpr::Atom(c1_b)) =
-                                    eval_const_expr(inner_c1, self.consts)
+                                if let Some(ClvmExpr::Atom(c1_b)) = eval_const_expr(inner_c1, self.consts)
+                                    .filter(|c| matches!(c, ClvmExpr::Atom(b) if b.len() <= 15 && c2_b.len() <= 15))
                                 {
                                     let d1 = if *inner_op == BinOp::Add {
                                         decode_clvm_int(&c1_b)
@@ -2695,10 +2748,9 @@ impl<'a> ClvmLowerer<'a> {
                     BinOp::Sub => Ok(ClvmExpr::call_op(op::SUB, [l, r])),
                     BinOp::Mul => Ok(ClvmExpr::call_op(op::MUL, [l, r])),
                     BinOp::Div => Ok(ClvmExpr::call_op(op::DIV, [l, r])),
-                    BinOp::Mod => Ok(ClvmExpr::call_op(
-                        op::REST,
-                        [ClvmExpr::call_op(op::DIVMOD, [l, r])],
-                    )),
+                    // Native `%` (opcode 61, live since the 2024 hard fork): 4 B smaller than
+                    // `(r (divmod l r))` with identical floor-modulus semantics.
+                    BinOp::Mod => Ok(ClvmExpr::call_op(op::MOD, [l, r])),
                     BinOp::Shl => Ok(ClvmExpr::call_op(op::ASH, [l, r])),
                     BinOp::Shr => {
                         if let Some(ClvmExpr::Atom(rb)) = eval_const_expr(right, self.consts) {
@@ -2985,6 +3037,103 @@ impl<'a> ClvmLowerer<'a> {
             .fold(tail, |acc, item| ClvmExpr::call_op(op::CONS, [item, acc])))
     }
 
+    /// Lower a closure literal to a CLVM program value. Captured outer variables are curried
+    /// into the program at runtime (standard Chia curry layout), so the closure is called
+    /// like any delegated puzzle: `(a closure (c arg0 (c arg1 ())))`.
+    fn lower_lambda(
+        &mut self,
+        fn_name: &str,
+        params: &[Param],
+        ret_ty: Option<&TypeExpr>,
+        body: &Expr,
+        env: &BTreeMap<String, VarBinding>,
+    ) -> Result<ClvmExpr, String> {
+        if params.iter().any(|p| p.is_rest_spread) {
+            return Err(format!(
+                "closure in fn '{fn_name}': rest-spread (`...`) closure parameters are not supported"
+            ));
+        }
+        let locals: BTreeSet<String> = env.keys().cloned().collect();
+        let captures = closures::lambda_captures(params, body, &locals);
+        let mut lifted_params = Vec::with_capacity(captures.len() + params.len());
+        let mut capture_vals = Vec::with_capacity(captures.len());
+        for name in &captures {
+            let ty = self
+                .infer_expr_type(&Expr::Ident(name.clone()), env)
+                .unwrap_or_else(|| TypeExpr::Named("Any".into()));
+            if let Some(sn) = extract_struct_name(Some(&ty)) {
+                let is_linear = self.structs.get(&sn).is_some_and(|sd| sd.is_linear)
+                    || matches!(sn.as_str(), "SingletonLineage" | "MojoBalance" | "TailMeltAuth");
+                if is_linear {
+                    return Err(format!(
+                        "closure in fn '{fn_name}' cannot capture linear capability '{name}' ({sn}); pass it as a parameter and consume it exactly once instead"
+                    ));
+                }
+            }
+            capture_vals.push(self.lower_expr(fn_name, &Expr::Ident(name.clone()), env, None)?);
+            lifted_params.push(Param {
+                is_curried: true,
+                is_rest_spread: false,
+                name: name.clone(),
+                ty,
+            });
+        }
+        for p in params {
+            let mut q = p.clone();
+            q.is_curried = false;
+            lifted_params.push(q);
+        }
+        self.lambda_counter += 1;
+        let lifted = FnDecl {
+            exported: false,
+            is_inline: false,
+            is_puzzle: true,
+            abi: PuzzleAbi::ChiaStandard,
+            name: format!("__closure_{fn_name}_{}", self.lambda_counter),
+            params: lifted_params,
+            ret_ty: ret_ty.cloned(),
+            needs: Vec::new(),
+            fails: Vec::new(),
+            max_cost: None,
+            body: vec![Stmt::Return {
+                value: Some(body.clone()),
+                span: Span::default(),
+            }],
+            span: Span::default(),
+        };
+        let raw_body = {
+            let mut sub = ClvmLowerer {
+                consts: self.consts,
+                structs: self.structs,
+                fns: self.fns,
+                use_q_curry_combinator: self.use_q_curry_combinator,
+                unroll_structural_tree_hash: self.unroll_structural_tree_hash,
+                solver: self.solver,
+                crash_subsumed_guards: Vec::new(),
+                z3_outcomes: &mut *self.z3_outcomes,
+                target: self.target,
+                lambda_counter: self.lambda_counter * 1000,
+            };
+            let lowered = sub.lower_puzzle_entrypoint(&lifted)?;
+            let guards = std::mem::take(&mut sub.crash_subsumed_guards);
+            drop(sub);
+            self.crash_subsumed_guards.extend(guards);
+            lowered
+        };
+        let (body_clvm, _) = superoptimize_clvm(
+            &raw_body,
+            OptConfig {
+                target: self.target,
+                ..OptConfig::default()
+            },
+        );
+        if capture_vals.is_empty() {
+            Ok(ClvmExpr::quote(body_clvm))
+        } else {
+            Ok(runtime_curry_expr(ClvmExpr::quote(body_clvm), capture_vals))
+        }
+    }
+
     fn lower_call(
         &mut self,
         fn_name: &str,
@@ -2997,6 +3146,96 @@ impl<'a> ClvmLowerer<'a> {
         if let Some(rec) = rec_self {
             if callee == rec.fn_name {
                 return self.lower_recursive_self_call(fn_name, args, env, rec);
+            }
+        }
+
+        // 2a. Registry-driven checks shared with the language server.
+        let user_shadowed = self.fns.contains_key(callee) || env.contains_key(callee);
+        if let (false, Some(spec)) = (user_shadowed, blue_syntax::lookup_builtin(callee)) {
+            let n = args.len();
+            if n < spec.min_args || spec.max_args.is_some_and(|m| n > m) {
+                return Err(format!(
+                    "builtin '{callee}' called with {n} argument(s) in fn '{fn_name}'; signature: {}",
+                    spec.signature
+                ));
+            }
+            let hf2_only = spec.availability == blue_syntax::BuiltinAvailability::Hf2Only;
+            if hf2_only && self.target != ClvmTarget::Hf2 {
+                return Err(format!(
+                    "builtin '{callee}' in fn '{fn_name}' requires `--target hf2`: it is not available in the Chia mainnet mempool until hard fork 2"
+                ));
+            }
+            if let Some((opcode, _)) = direct_opcode_builtin(callee) {
+                let mut lowered = Vec::with_capacity(n);
+                for a in args {
+                    lowered.push(self.lower_expr(fn_name, a, env, rec_self)?);
+                }
+                return Ok(ClvmExpr::call_op(opcode, lowered));
+            }
+            match callee {
+                "curry" => {
+                    let module_c = self.lower_expr(fn_name, &args[0], env, rec_self)?;
+                    let mut arg_cs = Vec::with_capacity(n - 1);
+                    for a in &args[1..] {
+                        arg_cs.push(self.lower_expr(fn_name, a, env, rec_self)?);
+                    }
+                    return Ok(runtime_curry_expr(module_c, arg_cs));
+                }
+                "keccak256" => {
+                    let mut lowered = Vec::with_capacity(n);
+                    for a in args {
+                        lowered.push(self.lower_expr(fn_name, a, env, rec_self)?);
+                    }
+                    return Ok(ClvmExpr::call_op(op::KECCAK256, lowered));
+                }
+                "sha256tree" => {
+                    return self.lower_call(
+                        fn_name,
+                        "tree_hash",
+                        args,
+                        env,
+                        rec_self,
+                    );
+                }
+                "tree_hash" if self.target == ClvmTarget::Hf2 => {
+                    let x = self.lower_expr(fn_name, &args[0], env, rec_self)?;
+                    return Ok(ClvmExpr::call_op(op::SHA256TREE, [x]));
+                }
+                "keccak256_verify" if self.target == ClvmTarget::Hf2 => {
+                    let data_c = self.lower_expr(fn_name, &args[0], env, rec_self)?;
+                    let hash_c = self.lower_expr(fn_name, &args[1], env, rec_self)?;
+                    let check = ClvmExpr::call_op(
+                        op::EQ,
+                        [ClvmExpr::call_op(op::KECCAK256, [data_c]), hash_c],
+                    );
+                    return Ok(ClvmExpr::call_op(
+                        op::APPLY,
+                        [
+                            ClvmExpr::call_op(
+                                op::IF,
+                                [
+                                    check,
+                                    ClvmExpr::nil(),
+                                    ClvmExpr::quote(ClvmExpr::call_op(op::RAISE, [])),
+                                ],
+                            ),
+                            ClvmExpr::nil(),
+                        ],
+                    ));
+                }
+                "secp256k1_verify" | "secp256r1_verify" if self.target == ClvmTarget::Hf2 => {
+                    let opcode = if callee == "secp256k1_verify" {
+                        op::SECP256K1_VERIFY_HF2
+                    } else {
+                        op::SECP256R1_VERIFY_HF2
+                    };
+                    let mut lowered = Vec::with_capacity(3);
+                    for a in args {
+                        lowered.push(self.lower_expr(fn_name, a, env, rec_self)?);
+                    }
+                    return Ok(ClvmExpr::call_op(opcode, lowered));
+                }
+                _ => {}
             }
         }
 
@@ -4241,7 +4480,11 @@ impl<'a> ClvmLowerer<'a> {
 
     fn infer_expr_type(&self, expr: &Expr, env: &BTreeMap<String, VarBinding>) -> Option<TypeExpr> {
         match expr {
-            Expr::Int(_) => Some(TypeExpr::Named("Int".into())),
+            Expr::Int(_) | Expr::BigInt { .. } => Some(TypeExpr::Named("Int".into())),
+            Expr::Lambda { params, ret_ty, .. } => Some(TypeExpr::Fn {
+                params: params.clone(),
+                ret: Box::new(ret_ty.clone().unwrap_or_else(|| TypeExpr::Named("Any".into()))),
+            }),
             Expr::Bytes(b) if b.len() == 32 => Some(TypeExpr::Named("Bytes32".into())),
             Expr::Bytes(_) | Expr::Str(_) => Some(TypeExpr::Named("Bytes".into())),
             Expr::Bool(_) => Some(TypeExpr::Named("Bool".into())),
@@ -4277,10 +4520,23 @@ impl<'a> ClvmLowerer<'a> {
                 }
                 Some(TypeExpr::Tuple(ts))
             }
-            Expr::Unary { op, .. } => match op {
+            Expr::Unary { op, expr: inner } => match op {
+                UnaryOp::Neg if curve_kind(self.infer_expr_type(inner, env).as_ref()).is_some() => {
+                    self.infer_expr_type(inner, env)
+                }
                 UnaryOp::Neg => Some(TypeExpr::Named("Int".into())),
                 UnaryOp::Not => Some(TypeExpr::Named("Bool".into())),
             },
+            Expr::Binary { op, left, right }
+                if curve_binary_opcode(
+                    *op,
+                    self.infer_expr_type(left, env).as_ref(),
+                    self.infer_expr_type(right, env).as_ref(),
+                )
+                .is_some() =>
+            {
+                self.infer_expr_type(left, env)
+            }
             Expr::Binary { op, left, right } => {
                 let lt = self.infer_expr_type(left, env);
                 let rt = self.infer_expr_type(right, env);
@@ -4342,9 +4598,13 @@ impl<'a> ClvmLowerer<'a> {
                 Some(TypeExpr::Fn { ret, .. }) => Some(*ret),
                 _ => None,
             },
+            Expr::Call { callee, .. } if !self.fns.contains_key(callee) && direct_opcode_builtin(callee).is_some() => {
+                direct_opcode_builtin(callee).map(|(_, t)| t)
+            }
             Expr::Call { callee, .. } => match callee.as_str() {
-                "sha256" | "tree_hash" | "tree_hash_atom" | "tree_hash_pair"
-                | "curry_tree_hash" | "coinid" => Some(TypeExpr::Named("Bytes32".into())),
+                "sha256" | "tree_hash" | "sha256tree" | "tree_hash_atom" | "tree_hash_pair"
+                | "curry_tree_hash" | "coinid" | "keccak256" => Some(TypeExpr::Named("Bytes32".into())),
+                "curry" if !self.fns.contains_key(callee) => Some(TypeExpr::Named("Any".into())),
                 "gt_bytes" | "deep_equal" => Some(TypeExpr::Named("Bool".into())),
                 "divmod" => Some(TypeExpr::Tuple(vec![
                     TypeExpr::Named("Int".into()),
@@ -4847,6 +5107,7 @@ fn expr_preserves_param(fn_name: &str, param_idx: usize, param_name: &str, expr:
                 && expr_preserves_param(fn_name, param_idx, param_name, then_expr)
                 && expr_preserves_param(fn_name, param_idx, param_name, else_expr)
         }
+        Expr::Lambda { body, .. } => count_fn_calls_in_expr(fn_name, body) == 0,
         _ => true,
     }
 }
@@ -5280,6 +5541,9 @@ fn expr_derefs_field(var_name: &str, expr: &Expr) -> bool {
                 || (expr_derefs_field(var_name, then_expr)
                     && expr_derefs_field(var_name, else_expr))
         }
+        Expr::Lambda { params, body, .. } => {
+            !params.iter().any(|p| p.name == var_name) && expr_derefs_field(var_name, body)
+        }
         _ => false,
     }
 }
@@ -5301,6 +5565,206 @@ fn is_known_condition_type(ty: &TypeExpr) -> bool {
 
 fn fn_calls_self(fn_name: &str, stmts: &[Stmt]) -> bool {
     count_fn_calls_in_stmts(fn_name, stmts) > 0
+}
+
+/// Floor division matching CLVM's `/` and `divmod` (rounds toward negative infinity).
+fn floor_div_i128(a: i128, b: i128) -> Option<i128> {
+    let q = a.checked_div(b)?;
+    if a % b != 0 && ((a < 0) != (b < 0)) {
+        q.checked_sub(1)
+    } else {
+        Some(q)
+    }
+}
+
+/// True when `expr` syntactically contains an integer literal wider than `i128`.
+fn expr_has_bigint_literal(expr: &Expr) -> bool {
+    let mut found = false;
+    blue_syntax::walk::visit_expr(expr, &mut |e| {
+        if matches!(e, Expr::BigInt { .. }) {
+            found = true;
+        }
+    });
+    found
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurveKind {
+    /// BLS12-381 G1 (`PublicKey`, 48 bytes).
+    G1,
+    /// BLS12-381 G2 (`Signature`, 96 bytes).
+    G2,
+}
+
+fn curve_kind(ty: Option<&TypeExpr>) -> Option<CurveKind> {
+    match ty {
+        Some(TypeExpr::Named(n)) if n == "PublicKey" || n == "G1Element" => Some(CurveKind::G1),
+        Some(TypeExpr::Named(n)) if n == "Signature" || n == "G2Element" => Some(CurveKind::G2),
+        // `PublicKey | nil`: arithmetic on it only type-checks on the non-nil member.
+        Some(TypeExpr::Union(parts)) => {
+            let mut kinds = parts
+                .iter()
+                .filter(|p| !matches!(p, TypeExpr::Nil | TypeExpr::Unit))
+                .map(|p| curve_kind(Some(p)));
+            let first = kinds.next()??;
+            kinds.all(|k| k == Some(first)).then_some(first)
+        }
+        _ => None,
+    }
+}
+
+/// Rue-compatible operator overloading on BLS points: `+`/`-` between points of the same
+/// group and `*` by an integer scalar map to the G1/G2 opcodes instead of byte `concat`.
+fn curve_binary_opcode(op: BinOp, lt: Option<&TypeExpr>, rt: Option<&TypeExpr>) -> Option<u8> {
+    let is_int = |t: Option<&TypeExpr>| matches!(t, Some(TypeExpr::Named(n)) if n == "Int");
+    match (curve_kind(lt), curve_kind(rt), op) {
+        (Some(CurveKind::G1), Some(CurveKind::G1), BinOp::Add) => Some(op::POINT_ADD),
+        (Some(CurveKind::G1), Some(CurveKind::G1), BinOp::Sub) => Some(op::G1_SUBTRACT),
+        (Some(CurveKind::G2), Some(CurveKind::G2), BinOp::Add) => Some(op::G2_ADD),
+        (Some(CurveKind::G2), Some(CurveKind::G2), BinOp::Sub) => Some(op::G2_SUBTRACT),
+        (Some(CurveKind::G1), None, BinOp::Mul) if is_int(rt) => Some(op::G1_MULTIPLY),
+        (Some(CurveKind::G2), None, BinOp::Mul) if is_int(rt) => Some(op::G2_MULTIPLY),
+        _ => None,
+    }
+}
+
+/// Builtins whose lowering is a single CLVM operator applied to all arguments.
+fn direct_opcode_builtin(name: &str) -> Option<(u8, TypeExpr)> {
+    let t = |n: &str| TypeExpr::Named(n.into());
+    Some(match name {
+        "point_add" | "g1_add" => (op::POINT_ADD, t("PublicKey")),
+        "pubkey_for_exp" => (op::PUBKEY_FOR_EXP, t("PublicKey")),
+        "g1_subtract" => (op::G1_SUBTRACT, t("PublicKey")),
+        "g1_multiply" => (op::G1_MULTIPLY, t("PublicKey")),
+        "g1_negate" => (op::G1_NEGATE, t("PublicKey")),
+        "g2_add" => (op::G2_ADD, t("Signature")),
+        "g2_subtract" => (op::G2_SUBTRACT, t("Signature")),
+        "g2_multiply" => (op::G2_MULTIPLY, t("Signature")),
+        "g2_negate" => (op::G2_NEGATE, t("Signature")),
+        "g1_map" => (op::G1_MAP, t("PublicKey")),
+        "g2_map" => (op::G2_MAP, t("Signature")),
+        "bls_pairing_identity" => (op::BLS_PAIRING_IDENTITY, TypeExpr::Unit),
+        "bls_verify" => (op::BLS_VERIFY, TypeExpr::Unit),
+        "modpow" => (op::MODPOW, t("Int")),
+        "strlen" => (op::STRLEN, t("Int")),
+        "concat" => (op::CONCAT, t("Bytes")),
+        "substr" => (op::SUBSTR, t("Bytes")),
+        _ => return None,
+    })
+}
+
+/// Validate a `PublicKey` / `Signature` literal: exact length plus on-curve and subgroup checks
+/// performed by running the consensus `point_add` / `g2_add` operator on it.
+fn validate_bls_literal(bytes: &[u8], kind: CurveKind, what: &str) -> Result<(), String> {
+    let (len, opcode, label) = match kind {
+        CurveKind::G1 => (48, op::POINT_ADD, "PublicKey (G1)"),
+        CurveKind::G2 => (96, op::G2_ADD, "Signature (G2)"),
+    };
+    if bytes.len() != len {
+        return Err(format!(
+            "{what}: {label} literal must be exactly {len} bytes, found {}",
+            bytes.len()
+        ));
+    }
+    let prog = ClvmExpr::call_op(opcode, [ClvmExpr::quote(ClvmExpr::Atom(bytes.to_vec()))]);
+    execute_puzzle(&prog, &ClvmExpr::nil(), None).map(|_| ()).map_err(|_| {
+        format!("{what}: literal is not a valid {label} point (fails the on-curve/subgroup check)")
+    })
+}
+
+/// Check every literal bound to a `PublicKey`/`Signature` type in the module.
+fn validate_bls_literals_in_module(module: &Module) -> Result<(), String> {
+    fn lit_bytes(e: &Expr) -> Option<&[u8]> {
+        match e {
+            Expr::Bytes(b) => Some(b),
+            Expr::BigInt { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+    fn check_stmts(stmts: &[Stmt], fn_name: &str, errs: &mut Vec<String>) {
+        for st in stmts {
+            match st {
+                Stmt::Let {
+                    name,
+                    ty: Some(ty),
+                    value,
+                    ..
+                } => {
+                    if let (Some(b), Some(k)) = (lit_bytes(value), curve_kind(Some(ty))) {
+                        if let Err(msg) =
+                            validate_bls_literal(b, k, &format!("let '{name}' in fn '{fn_name}'"))
+                        {
+                            errs.push(msg);
+                        }
+                    }
+                }
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    check_stmts(then_branch, fn_name, errs);
+                    if let Some(eb) = else_branch {
+                        check_stmts(eb, fn_name, errs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Casts anywhere, and `let` statements inside block expressions.
+        blue_syntax::walk::visit_stmts(stmts, &mut |e| match e {
+            Expr::Cast { expr, ty } => {
+                if let (Some(b), Some(k)) = (lit_bytes(expr), curve_kind(Some(ty))) {
+                    if let Err(msg) = validate_bls_literal(b, k, &format!("in fn '{fn_name}'")) {
+                        errs.push(msg);
+                    }
+                }
+            }
+            Expr::Block { stmts: inner, .. } => {
+                for st in inner {
+                    if let Stmt::Let {
+                        name,
+                        ty: Some(ty),
+                        value,
+                        ..
+                    } = st
+                    {
+                        if let (Some(b), Some(k)) = (lit_bytes(value), curve_kind(Some(ty))) {
+                            if let Err(msg) = validate_bls_literal(
+                                b,
+                                k,
+                                &format!("let '{name}' in fn '{fn_name}'"),
+                            ) {
+                                errs.push(msg);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
+    }
+    let mut errs = Vec::new();
+    for item in &module.items {
+        match item {
+            Item::Const(c) => {
+                if let (Some(b), Some(k)) = (lit_bytes(&c.value), curve_kind(Some(&c.ty))) {
+                    if let Err(msg) = validate_bls_literal(b, k, &format!("const '{}'", c.name)) {
+                        errs.push(msg);
+                    }
+                }
+            }
+            Item::Fn(f) => check_stmts(&f.body, &f.name, &mut errs),
+            _ => {}
+        }
+    }
+    errs.sort();
+    errs.dedup();
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
 }
 
 fn encode_unsigned_big_endian_bytes(mut v: u128) -> ClvmExpr {
@@ -5608,6 +6072,15 @@ fn substitute_helper_in_expr(expr: &Expr, helper: &FnDecl) -> Expr {
             then_expr: Box::new(substitute_helper_in_expr(then_expr, helper)),
             else_expr: Box::new(substitute_helper_in_expr(else_expr, helper)),
         },
+        Expr::Lambda {
+            params,
+            ret_ty,
+            body,
+        } => Expr::Lambda {
+            params: params.clone(),
+            ret_ty: ret_ty.clone(),
+            body: Box::new(substitute_helper_in_expr(body, helper)),
+        },
         other => other.clone(),
     }
 }
@@ -5767,6 +6240,21 @@ fn rename_vars_in_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
             then_expr: Box::new(rename_vars_in_expr(then_expr, map)),
             else_expr: Box::new(rename_vars_in_expr(else_expr, map)),
         },
+        Expr::Lambda {
+            params,
+            ret_ty,
+            body,
+        } => {
+            let mut inner = map.clone();
+            for p in params {
+                inner.remove(&p.name);
+            }
+            Expr::Lambda {
+                params: params.clone(),
+                ret_ty: ret_ty.clone(),
+                body: Box::new(rename_vars_in_expr(body, &inner)),
+            }
+        }
         other => other.clone(),
     }
 }
@@ -5948,6 +6436,7 @@ fn count_fn_calls_in_expr(target: &str, expr: &Expr) -> usize {
                 + count_fn_calls_in_stmts(target, body_stmts)
                 + count_fn_calls_in_expr(target, result_expr)
         }
+        Expr::Lambda { body, .. } => count_fn_calls_in_expr(target, body),
         _ => 0,
     }
 }
@@ -6106,6 +6595,14 @@ fn count_var_uses_in_expr(var: &str, expr: &Expr, weight: u64) -> u64 {
             };
             count_var_uses_in_expr(var, list_expr, weight) + body_v
         }
+        Expr::Lambda { params, body, .. } => {
+            if params.iter().any(|p| p.name == var) {
+                0
+            } else {
+                // A captured variable is read when the closure is built (and may be curried).
+                count_var_uses_in_expr(var, body, weight.saturating_mul(2))
+            }
+        }
         _ => 0,
     }
 }
@@ -6252,6 +6749,7 @@ fn count_curry_args_in_expr(expr: &Expr) -> usize {
                 + count_curry_args_in_stmts(body_stmts)
                 + count_curry_args_in_expr(result_expr)
         }
+        Expr::Lambda { body, .. } => count_curry_args_in_expr(body),
         _ => 0,
     }
 }

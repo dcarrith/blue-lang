@@ -1,0 +1,30 @@
+// Blue port of the Chia standard wallet puzzle `p2_delegated_puzzle_or_hidden_puzzle.clsp`
+// (chia_puzzles commit c8a5d63, Apache-2.0). It keeps the original parameter layout, so the
+// port and `p2_delegated_puzzle_or_hidden_puzzle.clsp.hex` run against the same solutions.
+//
+// This port has its own mod hash. Wallets that recognize the standard puzzle by its mod hash
+// need the original bytes, which Blue can link directly once `extern fn` lands (v0.14.0).
+#[puzzle]
+export fn p2_delegated_puzzle_or_hidden_puzzle(
+    #[curried] synthetic_public_key: PublicKey,
+    original_public_key: PublicKey | nil,
+    delegated_puzzle: fn(...solution: Any) -> List<Condition>,
+    solution: Any,
+) -> List<Condition>
+  needs { Sig.AggSigMe }
+  fails { BadHiddenPuzzleReveal } {
+    let conditions = delegated_puzzle(...solution);
+
+    // Delegated spend: the synthetic key signs the delegated puzzle's tree hash.
+    if original_public_key is nil {
+        return [
+            AggSigMe { public_key: synthetic_public_key, message: tree_hash(delegated_puzzle) },
+            ...conditions,
+        ];
+    }
+
+    // Hidden-puzzle spend: synthetic_public_key must equal original + g1(sha256(original, hash)).
+    let offset = sha256(original_public_key, tree_hash(delegated_puzzle)) as Int;
+    assert synthetic_public_key == original_public_key + pubkey_for_exp(offset), BadHiddenPuzzleReveal;
+    return conditions;
+}

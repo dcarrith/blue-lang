@@ -879,6 +879,7 @@ impl Parser {
         let tok = self.advance();
         match tok.kind {
             TokenKind::IntLit(v) => Ok(Expr::Int(v)),
+            TokenKind::BigIntLit { bytes, text } => Ok(Expr::BigInt { bytes, text }),
             TokenKind::HexBytes(b) => Ok(Expr::Bytes(b)),
             TokenKind::StrLit(s) => Ok(Expr::Str(s)),
             TokenKind::True => Ok(Expr::Bool(true)),
@@ -888,6 +889,11 @@ impl Parser {
                 let inner = self.parse_expr_inner(13, allow_struct_lit)?;
                 if let Expr::Int(v) = inner {
                     Ok(Expr::Int(-v))
+                } else if let Expr::BigInt { bytes, text } = inner {
+                    Ok(Expr::BigInt {
+                        bytes: crate::bigint::negate_clvm_int(&bytes),
+                        text: format!("-{text}"),
+                    })
                 } else {
                     Ok(Expr::Unary {
                         op: UnaryOp::Neg,
@@ -1011,15 +1017,30 @@ impl Parser {
                 }
             }
             TokenKind::Fn => {
-                let _ = self.parse_params_with_destructuring()?;
-                if self.eat(&TokenKind::Arrow) {
-                    let _ = self.parse_type()?;
-                }
-                if self.eat(&TokenKind::FatArrow) {
-                    self.parse_expr(0)
+                let (params, prefix_stmts) = self.parse_params_with_destructuring()?;
+                let ret_ty = if self.eat(&TokenKind::Arrow) {
+                    Some(self.parse_type()?)
                 } else {
-                    self.parse_block_expr()
-                }
+                    None
+                };
+                let body = if self.eat(&TokenKind::FatArrow) {
+                    self.parse_expr(0)?
+                } else {
+                    self.parse_block_expr()?
+                };
+                let body = if prefix_stmts.is_empty() {
+                    body
+                } else {
+                    Expr::Block {
+                        stmts: prefix_stmts,
+                        expr: Box::new(body),
+                    }
+                };
+                Ok(Expr::Lambda {
+                    params,
+                    ret_ty,
+                    body: Box::new(body),
+                })
             }
             TokenKind::Ident(mut name) => {
                 // Turbofish or module qualification `A::B` or `unchecked_cast::<T>(x)`

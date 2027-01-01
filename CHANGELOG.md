@@ -5,6 +5,38 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-31
+
+### Added
+- **Closures:** `fn(x: Int) => expr` and `fn(x: Int) -> T { ... }` are real closures. Direct calls of a `let`-bound closure are inlined; escaping closures compile to CLVM programs with only the referenced outer variables curried in at runtime, so they run like any delegated puzzle. Capturing a `linear` capability is rejected (`LinearCaptureError`).
+- **BLS12-381 operators (live on mainnet since the 2024 hard fork):** `point_add` / `g1_add`, `pubkey_for_exp`, `g1_subtract`, `g1_multiply`, `g1_negate`, `g2_add`, `g2_subtract`, `g2_multiply`, `g2_negate`, `g1_map`, `g2_map`, `bls_pairing_identity`, `bls_verify`. `+`, `-`, unary `-` and `* Int` on `PublicKey` / `Signature` values map to these opcodes, matching Rue.
+- **Typed BLS literals:** `PublicKey` (G1, 48 B) and `Signature` (G2, 96 B) literals in `const`, typed `let` and `as` casts are length-checked and run through the consensus `point_add` / `g2_add` operator at compile time, so off-curve and wrong-subgroup points fail the build.
+- **Arbitrary-precision integer literals:** decimal, hex and binary literals wider than 128 bits (for example the BLS group order) compile to their exact CLVM atoms.
+- **`--target hf2`:** opt-in hard fork 2 code generation (native `sha256tree` opcode 63, `keccak256(x)` as a value via opcode 62, 1-byte secp opcodes 64/65, `modpow` opcode 60) with the HF2 `clvmr` flags for `blue test` and `blue trace`. The default `--target mainnet` now runs programs under Chia's mempool flags (`MEMPOOL_MODE` plus operand `LIMITS`). `blue build` on mainnet prints the bytes HF2 would save. Across the 55-puzzle corpus HF2 saves 3,804 B (51,388 B to 47,584 B).
+- **Runtime `curry(module, args...)`** builds curried puzzle reveals on-chain.
+- **Shared builtin registry (`blue_syntax::BUILTINS`):** the compiler and the language server read one table, with argument-count checks and HF2-only gating; a test compiles a call to every entry.
+- **Standard wallet puzzle port:** `examples/standard/p2_delegated_puzzle_or_hidden_puzzle.blue` (211 B vs. 227 B for the official Chialisp puzzle) with an acceptance test proving identical outputs and failures across 9 vectors (delegated spends, hidden-puzzle reveals, wrong keys, invalid points), plus `testnet11_standard_wallet_live.py` for a live spend next to the official puzzle.
+- `blue_syntax::walk`: shared scope-aware AST visitors and free-variable analysis.
+
+### Changed
+- `a % b` compiles to the native modulus opcode 61 (`ff3d...`, 7 B) instead of `(r (divmod a b))` (11 B): 4 B and 48,000 mempool cost saved per use. The CHIP corpus drops to 20,605 B (-7.33% vs. Rue 0.13.1).
+- The disassembler names every operator, but keeps condition codes inside quoted data as numbers.
+
+### Fixed
+- Lambda literals no longer discard their parameters (previously a same-named outer variable was silently read instead).
+- The language server no longer offers builtins the compiler rejected (`point_add`, `pubkey_for_exp`, `strlen`, `concat`, `sha256tree`).
+- Compile-time folding of `/` and `%` now uses CLVM floor semantics (`-7 / 2 == -4`, `7 % -2 == -1`), `+`, `-` and `*` no longer overflow `i128`, and operands wider than 15 bytes are never folded through `i128`.
+
+## [0.12.2] - 2026-12-31
+
+### Added
+- `blue trace --file` auto-curries `#[curried]` parameters and synthesizes typed solutions, and traces that hit an `(x)` guard keep every executed step (`haltedError`).
+
+## [0.12.1] - 2026-12-31
+
+### Fixed
+- The incremental store falls back to a temporary directory on read-only filesystems.
+
 ## [0.12.0] - 2026-12-31
 
 ### Added

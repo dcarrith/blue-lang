@@ -46,6 +46,8 @@ pub enum TokenKind {
     // Identifiers & Literals
     Ident(String),
     IntLit(i128),
+    /// Integer literal that overflows `i128`: minimal CLVM bytes plus the source text.
+    BigIntLit { bytes: Vec<u8>, text: String },
     HexBytes(Vec<u8>),
     StrLit(String),
 
@@ -253,10 +255,16 @@ pub fn tokenize_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Comment>), S
                         span: make_span(i),
                     });
                 } else {
-                    let val = i128::from_str_radix(&raw, 16)
-                        .map_err(|e| format!("invalid hex int at {line}:{start_col}: {e}"))?;
+                    let kind = match i128::from_str_radix(&raw, 16) {
+                        Ok(val) => TokenKind::IntLit(val),
+                        Err(_) => TokenKind::BigIntLit {
+                            bytes: crate::bigint::encode_int_literal(&raw, 16, false)
+                                .map_err(|e| format!("invalid hex int at {line}:{start_col}: {e}"))?,
+                            text: format!("0x{raw}"),
+                        },
+                    };
                     tokens.push(Token {
-                        kind: TokenKind::IntLit(val),
+                        kind,
                         span: make_span(i),
                     });
                 }
@@ -276,10 +284,16 @@ pub fn tokenize_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Comment>), S
                 if raw.is_empty() {
                     return Err(format!("empty binary literal at {line}:{start_col}"));
                 }
-                let val = i128::from_str_radix(&raw, 2)
-                    .map_err(|e| format!("invalid binary int at {line}:{start_col}: {e}"))?;
+                let kind = match i128::from_str_radix(&raw, 2) {
+                    Ok(val) => TokenKind::IntLit(val),
+                    Err(_) => TokenKind::BigIntLit {
+                        bytes: crate::bigint::encode_int_literal(&raw, 2, false)
+                            .map_err(|e| format!("invalid binary int at {line}:{start_col}: {e}"))?,
+                        text: format!("0b{raw}"),
+                    },
+                };
                 tokens.push(Token {
-                    kind: TokenKind::IntLit(val),
+                    kind,
                     span: make_span(i),
                 });
                 continue;
@@ -290,11 +304,16 @@ pub fn tokenize_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Comment>), S
                 col += 1;
             }
             let raw: String = src[start..i].chars().filter(|&c| c != '_').collect();
-            let val: i128 = raw
-                .parse()
-                .map_err(|e| format!("invalid integer '{raw}' at {line}:{start_col}: {e}"))?;
+            let kind = match raw.parse::<i128>() {
+                Ok(val) => TokenKind::IntLit(val),
+                Err(_) => TokenKind::BigIntLit {
+                    bytes: crate::bigint::encode_int_literal(&raw, 10, false)
+                        .map_err(|e| format!("invalid integer '{raw}' at {line}:{start_col}: {e}"))?,
+                    text: raw.clone(),
+                },
+            };
             tokens.push(Token {
-                kind: TokenKind::IntLit(val),
+                kind,
                 span: make_span(i),
             });
             continue;

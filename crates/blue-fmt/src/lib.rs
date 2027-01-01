@@ -461,6 +461,28 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8, indent: usize) -> String {
     let pad = " ".repeat(indent);
     match expr {
         Expr::Int(v) => format!("{v}"),
+        Expr::BigInt { text, .. } => text.clone(),
+        Expr::Lambda {
+            params,
+            ret_ty,
+            body,
+        } => {
+            let ps: Vec<String> = params.iter().map(format_param).collect();
+            let ret = ret_ty
+                .as_ref()
+                .map(|t| format!(" -> {}", t.display_name()))
+                .unwrap_or_default();
+            let out = if matches!(body.as_ref(), Expr::Block { .. }) {
+                format!("fn({}){ret} {}", ps.join(", "), format_expr(body, indent))
+            } else {
+                format!("fn({}){ret} => {}", ps.join(", "), format_expr(body, indent))
+            };
+            if parent_prec > 0 {
+                format!("({out})")
+            } else {
+                out
+            }
+        }
         Expr::Bytes(b) => {
             if b.is_empty() {
                 "0x00".to_string() // note: empty bytes in Blue is `""` string literal!
@@ -1041,6 +1063,15 @@ fn strip_spans_expr(e: &Expr) -> Expr {
                 .map(|f| Box::new(strip_spans_expr(f))),
             body_stmts: strip_spans_stmts(body_stmts),
             result_expr: Box::new(strip_spans_expr(result_expr)),
+        },
+        Expr::Lambda {
+            params,
+            ret_ty,
+            body,
+        } => Expr::Lambda {
+            params: params.clone(),
+            ret_ty: ret_ty.clone(),
+            body: Box::new(strip_spans_expr(body)),
         },
         other => other.clone(),
     }
