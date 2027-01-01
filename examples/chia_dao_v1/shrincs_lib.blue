@@ -9,6 +9,9 @@
 //   * Stateless fallback (`height == 255`): SLH-DSA (`k = 10` FORS trees of
 //     depth 13 + 5-layer hypertree of depth 9 with 35-chain WOTS+ checksum).
 // ===========================================================================
+
+#![total]
+
 inline const SHRINCS_Z48: Bytes = 0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 as Bytes;
 inline const SHRINCS_Z12: Bytes = 0x000000000000000000000000;
 
@@ -16,16 +19,21 @@ inline fn shrincs_uint(bytes: Bytes) -> Int {
     return (0x00 + bytes) as Int + 0;
 }
 
-fn shrincs_be(n: Int, size: Int) -> Bytes {
+fn shrincs_be(n: Int, size: Int) -> Bytes
+  requires { size >= 0 && size <= 12 }
+  ensures { result.length == size } {
     let pad = SHRINCS_Z12 + n as Bytes;
     return pad[pad.length - size..];
 }
 
-inline fn shrincs_byte_at(s: Bytes, i: Int) -> Int {
+inline fn shrincs_byte_at(s: Bytes, i: Int) -> Int
+  requires { i >= 0 && i < s.length }
+  ensures { result >= 0 && result <= 255 } {
     return shrincs_uint(s[i]);
 }
 
-fn shrincs_prefix(height: Int, index: Int, addr_type: Int) -> Bytes {
+fn shrincs_prefix(height: Int, index: Int, addr_type: Int) -> Bytes
+  ensures { result.length == 10 } {
     return shrincs_be(height, 1) + shrincs_be(index, 8) + shrincs_be(addr_type, 1);
 }
 
@@ -34,19 +42,26 @@ fn shrincs_address(
     w1: Int,
     w2: Int,
     w3: Int,
-) -> Bytes {
+) -> Bytes
+  requires { prefix.length == 10 }
+  ensures { result.length == 22 } {
     return prefix + shrincs_be(w1, 4) + shrincs_be(w2, 4) + shrincs_be(w3, 4);
 }
 
-inline fn shrincs_thash(seed: Bytes, address: Bytes, data: Bytes) -> Bytes {
+inline fn shrincs_thash(seed: Bytes, address: Bytes, data: Bytes) -> Bytes
+  ensures { result.length == 16 } {
     return sha256(seed + SHRINCS_Z48 + address + data)[..16];
 }
 
-inline fn shrincs_nibble(data: Bytes, i: Int) -> Int {
+inline fn shrincs_nibble(data: Bytes, i: Int) -> Int
+  requires { i >= 0 && i >> 1 < data.length }
+  ensures { result >= 0 && result <= 15 } {
     return shrincs_byte_at(data, i >> 1) << (if (i & 1) != 0 { 0 } else { -4 }) & 15;
 }
 
-fn shrincs_nibble_sum(data: Bytes, i: Int, acc: Int) -> Int {
+fn shrincs_nibble_sum(data: Bytes, i: Int, acc: Int) -> Int
+  requires { data.length >= 16 && i >= 0 && i <= 32 }
+  decreases { 32 - i } {
     if i == 32 {
         return acc;
     }
@@ -60,7 +75,10 @@ fn shrincs_chain(
     chain_idx: Int,
     step: Int,
     node: Bytes,
-) -> Bytes {
+) -> Bytes
+  requires { prefix.length == 10 && node.length == 16 && step >= 0 && step <= 15 }
+  ensures { result.length == 16 }
+  decreases { 15 - step } {
     if step == 15 {
         return node;
     }
@@ -83,7 +101,11 @@ fn shrincs_wots(
     count: Int,
     i: Int,
     tips: Bytes,
-) -> Bytes {
+) -> Bytes
+  requires {
+    prefix.length == 10 && count >= 0 && i >= 0 && i <= count && digits.length * 2 >= count && sig.length >= count * 16;
+  }
+  decreases { count - i } {
     if i == count {
         return tips;
     }
@@ -116,7 +138,12 @@ fn shrincs_merkle(
     index: Int,
     auth: Bytes,
     node: Bytes,
-) -> Bytes {
+) -> Bytes
+  requires {
+    prefix.length == 10 && node.length == 16 && height >= 0 && height <= limit && auth.length >= limit * 16;
+  }
+  ensures { result.length == 16 }
+  decreases { limit - height } {
     if height == limit {
         return node;
     }
@@ -143,7 +170,12 @@ fn shrincs_fxmss_path(
     auth: Bytes,
     offset: Int,
     node: Bytes,
-) -> Bytes {
+) -> Bytes
+  requires {
+    height >= 0 && height <= 255 && offset >= 0 && auth.length == offset + (255 - height) * 16 && node.length == 16;
+  }
+  ensures { result.length == 16 }
+  decreases { 255 - height } {
     if height == 255 {
         return node;
     }
@@ -169,7 +201,9 @@ fn shrincs_stateful(
     sig: Bytes,
     height: Int,
 ) -> Bytes
-  fails { BadStatefulSigLength, BadWotsChecksum } {
+  fails { BadStatefulSigLength, BadWotsChecksum }
+  requires { sig.length > 25 && height >= 0 && height < 255 }
+  ensures { result.length == 16 } {
     let depth = 255 - height;
     let index_size = if depth > 64 { 8 } else { depth + 7 >> 3 };
     let start = 17 + index_size;
@@ -213,7 +247,10 @@ fn shrincs_fors(
     digest: Int,
     i: Int,
     roots: Bytes,
-) -> Bytes {
+) -> Bytes
+  requires { sig.length == 2240 && i >= 0 && i <= 10 }
+  ensures { result.length == 16 }
+  decreases { 10 - i } {
     if i == 10 {
         return shrincs_thash(seed, shrincs_address(shrincs_prefix(0, tree, 4), leaf, 0, 0), roots);
     }
@@ -252,7 +289,10 @@ fn shrincs_hypertree(
     tree: Int,
     leaf: Int,
     msg: Bytes,
-) -> Bytes {
+) -> Bytes
+  requires { msg.length == 16 && sig.length >= 3520 && layer >= 0 && layer <= 5 }
+  ensures { result.length == 16 }
+  decreases { 5 - layer } {
     if layer == 5 {
         return msg;
     }
@@ -297,7 +337,8 @@ fn shrincs_stateless(
     msg: Bytes32,
     sig: Bytes,
 ) -> Bytes
-  fails { BadStatelessSigLength } {
+  fails { BadStatelessSigLength }
+  ensures { result.length == 16 } {
     assert sig.length == 5777, BadStatelessSigLength;
     let r = sig[1..17];
     let inner = sha256(r + seed + sl_root + 0x0000 + sf_root + msg);
@@ -331,9 +372,10 @@ export fn shrincs_verify(public_key: PublicKey, message_hash: Bytes32, signature
     BadWotsChecksum,
     BadStatelessSigLength,
     RootMismatch
-  } {
+  }
+  requires { (message_hash as Bytes).length == 32 } {
     let pk = public_key as Bytes;
-    assert pk.length == 48 & (message_hash as Bytes).length == 32 & signature.length > 0, BadShrincsInputs;
+    assert pk.length == 48 & signature.length > 25, BadShrincsInputs;
     let seed = pk[..16];
     let sl_root = pk[16..32];
     let sf_root = pk[32..48];

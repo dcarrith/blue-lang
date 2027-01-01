@@ -1,4 +1,6 @@
-// CHIP-0054: XCHandles Sorted Doubly-Linked Slot Uniqueness Register Action (Blue 0.8.0)
+// CHIP-0054: XCHandles Sorted Doubly-Linked Slot Uniqueness Register Action (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -46,7 +48,8 @@ export fn chip0054_xchandles_register(
     Ledger.CreateCoin,
     Announce.Puzzle
   }
-  fails { UnorderedHandleNeighbors } {
+  fails { UnorderedHandleNeighbors }
+  ensures { result.first.rest.pricing_ph == truths.rest.pricing_ph } {
     let st: RegistryState = truths.rest;
     let handle_hash = tree_hash_atom(handle);
     assert gt_bytes(handle_hash, left_key) && gt_bytes(right_key, handle_hash) && tree_hash(pricing_puzzle) == st.pricing_ph, UnorderedHandleNeighbors;

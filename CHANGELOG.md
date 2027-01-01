@@ -5,6 +5,22 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.1] - 2027-01-01
+
+### Added
+- **Full 59-File Reference Corpus Upgrade (`#![total]` + `v0.14.0` Contracts Across All `55` Puzzles & `4` Libraries):**
+  - Upgraded all `59` `.blue` files (`19` in `examples/chia_dao_v1/`, `37` in `examples/chips/blue/`, `2` in `examples/dapps/blue/`, and `1` in `examples/standard/`) to `#![total]` trap-freedom with `decreases { ... }` termination proofs, `requires` / `ensures` / `emitted.*` contracts, zero-byte `ghost` struct refinement invariants (`struct Bag` in `pot_potato` & `pot_potato_v2`), `spec fn` specifications, and caller-proven zero-byte helper preconditions.
+  - Expanded proven Z3 proof obligations across the 55-puzzle corpus **`4.2x` (`107` -> `449` proven obligations, `54` L1 runtime guards crash-subsumed, `0` `BLUE-V001` lint warnings across `--deny-warnings`)** while **shrinking total compiled CLVM bytecode by `-184 B` (`51,382 B` -> `51,198 B`, `47,394 B` on `--target hf2`, zero regressions on any puzzle)**:
+    - `chip0037_cat_v2.blue`: **`1,227 B` -> `1,147 B` (`-80 B`, `-10.11%` vs. Rue `1,276 B`, `-26.43%` vs. Chialisp 26 `1,559 B`)**, nesting `RunTail` inside `CreateCoin` and replacing eager `&` with short-circuit `&&` on 33-byte `0xcb` ring announcements (preventing a `substr` trap on 0-byte `CreateCoinAnnouncement`s).
+    - `aether_mirror_slot.blue`: **`1,022 B` -> `962 B` (`-60 B`)**, moving 4 curried 32-byte invariants into zero-byte `#[curried]` `requires` contracts exported in `aether_mirror_slot.abi.json`.
+    - `dao_registry.blue`: **`3,061 B` -> `3,029 B` (`-32 B`, `20` Z3 proofs)**, discharging `config.issuer_pk` 48-byte BLS public-key checks at call sites via a zero-byte `requires` contract on `attest`.
+    - `dao_shrincs_member.blue` + `shrincs_lib.blue`: **`3,569 B` -> `3,557 B` (`-12 B`, `97` Z3 proofs)**, proving every WOTS+C, FXMSS, FORS, and SLH-DSA hypertree byte-slice bound and loop termination measure under `#![total]`.
+  - **Updated 3-Way Corpus Totals (`clvmr 0.22.0` `MEMPOOL_MODE`):**
+    - **36-Puzzle / 15-CHIP Corpus (`examples/chips/`):** **`20,531 B`** (`-7.67%` vs. Rue `0.13.1` `22,236 B`, `-24.98%` vs. Chialisp 26 `27,369 B`; `-7.48%` mempool cost vs. Rue, `-24.61%` vs. Chialisp 26; `18,179 B` on `--target hf2`; `36/36` `verified_clean`).
+    - **13-Puzzle `chia-dao-v1` Standard (`examples/chia_dao_v1/`):** **`23,518 B`** (`-7.97%` vs. Rue `0.13.1` `25,554 B`, `-25.96%` vs. Chialisp 26 `31,764 B`; `22,596 B` on `--target hf2`).
+- **VCGen, Type-Checker, HIR Crash-Subsumption, Linter & Migrator Enhancements (`blue-types`, `blue-hir`, `blue-lint`, `blue-migrate`):**
+  - Added zero-byte specification measure `tree_size(expr) -> Int` for binary S-expression tree induction (`dao_council::walk`, `chip0043_mips_m_of_n::hash_and_run`), typed `SymVal::List` `.first` (with automatic `ghost` struct invariant injection) and `.rest` length tracking, flow-sensitive `is` union narrowing with `cast_memo` stability across chained `&&` guards, 1-byte CLVM two's-complement `[-128, 127]` cast bounds, `D4` Z3 crash-subsumption for non-zero divisor and slice-bound assertions, `(i (not X) T E) ==> (i X E T)` branch inversion, import-aware `lint_module_scoped`, and automatic `decreases { xs.length }` synthesis in `blue migrate`.
+
 ## [0.14.0] - 2027-01-01
 
 ### Added

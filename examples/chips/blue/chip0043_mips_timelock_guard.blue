@@ -1,4 +1,7 @@
 // CHIP-0043: MIPS Relative Timelock & Opcode Firewall Wrapper (Blue)
+
+#![total]
+
 export struct RawCond {
     opcode: Int,
     ...args: Any,
@@ -15,7 +18,8 @@ fn enforce_guards(
     conds: List<Condition>,
     saw_timelock: Bool,
 ) -> nil
-  fails { ForbiddenConditionOpcode, MissingRequiredTimelock } {
+  fails { ForbiddenConditionOpcode, MissingRequiredTimelock }
+  decreases { conds.length } {
     if conds is nil {
         assert saw_timelock, MissingRequiredTimelock;
         return nil;
@@ -34,7 +38,8 @@ export fn chip0043_mips_timelock_guard(
     #[curried] forbidden_opcode: Int,
     conditions: List<Condition>,
 ) -> List<Condition>
-  fails { ForbiddenConditionOpcode, MissingRequiredTimelock } {
+  fails { ForbiddenConditionOpcode, MissingRequiredTimelock }
+  requires { required_timelock > 0 } {
     let _ok = enforce_guards(required_timelock, forbidden_opcode, conditions, false);
     return conditions;
 }

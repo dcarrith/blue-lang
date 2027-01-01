@@ -1,4 +1,7 @@
 // CHIP-0005: Singleton Top Layer v1.1 (Blue)
+
+#![total]
+
 export struct Singleton {
     mod_hash: Bytes32,
     launcher_id: Bytes32,
@@ -30,7 +33,8 @@ inline fn singleton_puzzle_hash(singleton: Singleton, inner_puzzle_hash: Bytes32
 
 fn morph_conditions(singleton: Singleton, conditions: List<Condition>, has_odd_output: Bool) -> List<Condition>
   needs { Ledger.CreateCoin }
-  fails { MissingOddOutput, DuplicateOddOutput } {
+  fails { MissingOddOutput, DuplicateOddOutput }
+  decreases { conditions.length } {
     if conditions is nil {
         assert has_odd_output, MissingOddOutput;
         return nil;
@@ -68,7 +72,8 @@ export fn chip0005_singleton_top_layer(
     MalformedEveProof,
     MissingOddOutput,
     DuplicateOddOutput
-  } {
+  }
+  ensures { emitted.has(AssertMyAmount { amount: my_amount }) } {
     let __tup_70_5 = if !((proof as (Any, (Any, Any))).rest.rest is nil) {
         assert proof is LineageProof, MalformedLineageProof;
         let lp: LineageProof = proof;

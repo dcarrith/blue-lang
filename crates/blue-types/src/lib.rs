@@ -2649,6 +2649,20 @@ fn check_call_expr(
     line: usize,
     ctx: &mut FnCheckCtx<'_>,
 ) -> TypeExpr {
+    // 0. Pure specification measure `tree_size(expr) -> Int` (valid inside `decreases` / `requires` / `ensures` / `spec fn`)
+    if ctx.in_spec_context && callee == "tree_size" {
+        if args.len() != 1 {
+            ctx.errors.push(format!(
+                "ArityError at line {line}: `tree_size(expr)` expects 1 argument, found {}",
+                args.len()
+            ));
+        }
+        for a in args {
+            let _ = infer_and_check_expr(a, None, line, ctx);
+        }
+        return TypeExpr::Named("Int".into());
+    }
+
     // 1. Local variable / parameter holding a closure (`TypeExpr::Fn`) or first-class CLVM program (`Any` / `Program`)
     if let Some(local_ty) = ctx.var_types.get(callee).cloned() {
         let resolved_local = ctx.env.resolve_type(&local_ty);

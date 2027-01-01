@@ -4,6 +4,9 @@
 // Supports all CHIP-0043 (MIPS) member puzzles (BLS, secp256r1/passkey,
 // secp256k1, singleton, and post-quantum `dao_shrincs_member`).
 // ===========================================================================
+
+#![total]
+
 export struct RevealedLeaf {
     tag: nil = nil,
     member_puzzle: fn(delegated_ph: Bytes32, ...member_solution: Any) -> List<Condition>,
@@ -24,7 +27,9 @@ verify threshold_m_of_n_bounds(m: Int, signers: Int) {
 }
 
 fn walk(dph: Bytes32, node: Any, acc_conds: List<Condition>) -> WalkResult
-  fails { BadPrunedNode } {
+  fails { BadPrunedNode }
+  ensures { result.signer_count >= 0 }
+  decreases { tree_size(node) } {
     if node is Bytes {
         let node_b = node as Bytes;
         if node_b.length == 32 {

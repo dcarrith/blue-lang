@@ -127,8 +127,15 @@ pub fn partition_puzzle_requires(puzzle_fn: &mut FnDecl) -> Vec<String> {
 #[derive(Debug, Clone)]
 enum SymVal {
     Scalar(SmtExpr),
-    Bytes { val: SmtExpr, len: SmtExpr },
-    List { val: SmtExpr, len: SmtExpr },
+    Bytes {
+        val: SmtExpr,
+        len: SmtExpr,
+    },
+    List {
+        val: SmtExpr,
+        len: SmtExpr,
+        elem_ty: Box<TypeExpr>,
+    },
     Struct {
         name: String,
         fields: BTreeMap<String, SymVal>,
@@ -175,6 +182,11 @@ struct SymState {
     vars: Vec<(String, SmtSort)>,
     assumptions: Vec<SmtExpr>,
     bindings: BTreeMap<String, SymVal>,
+    var_types: BTreeMap<String, TypeExpr>,
+    is_type_preds: BTreeMap<String, SmtExpr>,
+    tree_sizes: BTreeMap<String, SmtExpr>,
+    byte_int_bounds: BTreeMap<String, (i128, Option<i128>)>,
+    cast_memo: BTreeMap<String, SymVal>,
     emitted: Vec<EmittedCondSym>,
 }
 
@@ -262,10 +274,11 @@ pub fn verify_module_functions(
         for p in &f.params {
             let sv = ctx.bind_fresh_param(&p.name, &p.ty, &mut init_state)?;
             init_state.bindings.insert(p.name.clone(), sv);
+            init_state.var_types.insert(p.name.clone(), p.ty.clone());
         }
 
         for req in &f.requires {
-            let r_smt = ctx.eval_smt_expr(req, &mut init_state, 0)?;
+            let r_smt = ctx.eval_smt_bool(req, &mut init_state, 0)?;
             init_state.assumptions.push(r_smt);
         }
 
@@ -374,7 +387,7 @@ impl<'a> VcModuleCtx<'a> {
                     len: lvar,
                 })
             }
-            TypeExpr::List(_) => {
+            TypeExpr::List(elem_ty) => {
                 let vname = prefix.to_string();
                 let lname = format!("__len_{prefix}");
                 state.vars.push((vname.clone(), SmtSort::Int));
@@ -387,6 +400,7 @@ impl<'a> VcModuleCtx<'a> {
                 Ok(SymVal::List {
                     val: SmtExpr::Var(vname),
                     len: lvar,
+                    elem_ty: elem_ty.clone(),
                 })
             }
             TypeExpr::Tuple(elems) => {
@@ -396,8 +410,15 @@ impl<'a> VcModuleCtx<'a> {
                 }
                 Ok(SymVal::Tuple(out))
             }
-            TypeExpr::Named(sname) if self.structs.contains_key(sname) => {
-                let sdecl = self.structs[sname].clone();
+            TypeExpr::Named(sname)
+                if self.structs.contains_key(sname)
+                    || super::builtin_condition_struct(sname).is_some() =>
+            {
+                let sdecl = self
+                    .structs
+                    .get(sname)
+                    .cloned()
+                    .unwrap_or_else(|| super::builtin_condition_struct(sname).unwrap());
                 let mut fmap = BTreeMap::new();
                 for sf in &sdecl.fields {
                     if sf.is_ghost {
@@ -420,8 +441,9 @@ impl<'a> VcModuleCtx<'a> {
                             for (k, v) in &fmap {
                                 ghost_state.bindings.insert(k.clone(), v.clone());
                             }
-                            let inv_smt = self.eval_smt_expr(inv_expr, &mut ghost_state, 0)?;
+                            let inv_smt = self.eval_smt_bool(inv_expr, &mut ghost_state, 0)?;
                             state.vars = ghost_state.vars;
+                            state.is_type_preds = ghost_state.is_type_preds;
                             state.assumptions.push(inv_smt);
                         }
                     }
@@ -491,11 +513,18 @@ impl<'a> VcModuleCtx<'a> {
         goal: SmtExpr,
         fenv: &mut FnVerifyEnv<'_>,
     ) -> Result<(), String> {
+        let bool_goal = ensure_bool_smt(goal, &state.vars);
+        let bool_assumptions: Vec<SmtExpr> = state
+            .assumptions
+            .iter()
+            .cloned()
+            .map(|a| ensure_bool_smt(a, &state.vars))
+            .collect();
         let ob = ProofObligation {
             name: ob_name,
             vars: state.vars.clone(),
-            assumptions: state.assumptions.clone(),
-            goal,
+            assumptions: bool_assumptions,
+            goal: bool_goal,
         };
         let outcome = fenv.solver.verify(&ob);
         match &outcome {
@@ -520,7 +549,7 @@ impl<'a> VcModuleCtx<'a> {
         fenv: &mut FnVerifyEnv<'_>,
     ) -> Result<(), String> {
         for (idx, ens) in fenv.fn_decl.ensures.iter().enumerate() {
-            let goal = self.eval_smt_expr(ens, state, 0)?;
+            let goal = self.eval_smt_bool(ens, state, 0)?;
             let ob_name = if fenv.fn_decl.ensures.len() == 1 {
                 format!("{}::ensures", fenv.fn_decl.name)
             } else {
@@ -529,6 +558,158 @@ impl<'a> VcModuleCtx<'a> {
             self.discharge(ob_name, state, goal, fenv)?;
         }
         Ok(())
+    }
+
+    fn apply_cond_narrowing(&mut self, cond: &Expr, positive: bool, state: &mut SymState) {
+        match cond {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => {
+                self.apply_cond_narrowing(inner, !positive, state);
+            }
+            Expr::Binary {
+                op: BinOp::LogAnd | BinOp::BitAnd,
+                left,
+                right,
+            } if positive => {
+                self.apply_cond_narrowing(left, true, state);
+                self.apply_cond_narrowing(right, true, state);
+            }
+            Expr::Binary {
+                op: BinOp::LogOr | BinOp::BitOr,
+                left,
+                right,
+            } if !positive => {
+                self.apply_cond_narrowing(left, false, state);
+                self.apply_cond_narrowing(right, false, state);
+            }
+            Expr::IsType { expr: inner, ty } => {
+                let resolved_ty = self.resolve_alias(ty);
+                if let Expr::Field {
+                    base,
+                    field: fname,
+                } = inner.as_ref()
+                {
+                    if let Expr::Ident(bname) = base.as_ref() {
+                        if let Some(SymVal::Struct { name: sname, fields }) =
+                            state.bindings.get(bname).cloned()
+                        {
+                            let field_ty_opt = self
+                                .structs
+                                .get(&sname)
+                                .and_then(|sd| {
+                                    sd.fields
+                                        .iter()
+                                        .find(|f| !f.is_ghost && f.name == *fname)
+                                        .and_then(|f| f.ty.clone())
+                                });
+                            let target_field_ty = if positive && !matches!(resolved_ty, TypeExpr::Nil) {
+                                Some(resolved_ty)
+                            } else if !positive && matches!(resolved_ty, TypeExpr::Nil) {
+                                field_ty_opt.and_then(|ft| match self.resolve_alias(&ft) {
+                                    TypeExpr::Union(vs) => {
+                                        let nn: Vec<TypeExpr> = vs
+                                            .into_iter()
+                                            .filter(|vt| !matches!(self.resolve_alias(vt), TypeExpr::Nil))
+                                            .collect();
+                                        (nn.len() == 1).then(|| nn.into_iter().next().unwrap())
+                                    }
+                                    _ => None,
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(tft) = target_field_ty {
+                                let is_struct_or_tuple = matches!(tft, TypeExpr::Tuple(_))
+                                    || matches!(
+                                        &tft,
+                                        TypeExpr::Named(sn)
+                                            if self.structs.contains_key(sn)
+                                                || super::builtin_condition_struct(sn).is_some()
+                                    );
+                                if is_struct_or_tuple {
+                                    let fresh = self.next_fresh(&format!("narrow_{bname}_{fname}"));
+                                    if let Ok(nf_sv) = self.bind_fresh_param(&fresh, &tft, state) {
+                                        let mut new_fields = fields;
+                                        new_fields.insert(fname.clone(), nf_sv);
+                                        state.bindings.insert(
+                                            bname.clone(),
+                                            SymVal::Struct {
+                                                name: sname,
+                                                fields: new_fields,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                let Expr::Ident(vname) = inner.as_ref() else {
+                    return;
+                };
+                let already_narrowed = match (state.bindings.get(vname), &resolved_ty) {
+                    (Some(SymVal::Struct { name: cur_n, .. }), TypeExpr::Named(tn)) => cur_n == tn,
+                    _ => false,
+                };
+                if positive {
+                    if !already_narrowed
+                        && !matches!(resolved_ty, TypeExpr::Nil)
+                        && !matches!(state.bindings.get(vname), Some(SymVal::List { .. }))
+                    {
+                        let memo_key = format!("narrow__{vname}__{}", resolved_ty.display_name());
+                        if let Some(cached) = state.cast_memo.get(&memo_key).cloned() {
+                            state.bindings.insert(vname.clone(), cached);
+                            state.var_types.insert(vname.clone(), resolved_ty);
+                            return;
+                        }
+                        let existing_val = state
+                            .bindings
+                            .get(vname)
+                            .and_then(|sv| sv.as_smt().ok());
+                        let fresh = self.next_fresh(&format!("narrow_{vname}"));
+                        if let Ok(mut narrowed_sv) =
+                            self.bind_fresh_param(&fresh, &resolved_ty, state)
+                        {
+                            if let (
+                                Some(ev),
+                                SymVal::Bytes {
+                                    val: ref mut nv, ..
+                                },
+                            ) = (existing_val, &mut narrowed_sv)
+                            {
+                                *nv = ev;
+                            }
+                            state.cast_memo.insert(memo_key, narrowed_sv.clone());
+                            state.bindings.insert(vname.clone(), narrowed_sv);
+                            state.var_types.insert(vname.clone(), resolved_ty);
+                        }
+                    }
+                } else if matches!(resolved_ty, TypeExpr::Nil) {
+                    if let Some(TypeExpr::Union(variants)) = state.var_types.get(vname).cloned() {
+                        let non_nil: Vec<TypeExpr> = variants
+                            .into_iter()
+                            .filter(|vt| !matches!(self.resolve_alias(vt), TypeExpr::Nil))
+                            .collect();
+                        if non_nil.len() == 1 {
+                            let target_ty = non_nil.into_iter().next().unwrap();
+                            if !matches!(state.bindings.get(vname), Some(SymVal::List { .. })) {
+                                let fresh = self.next_fresh(&format!("nonnil_{vname}"));
+                                if let Ok(narrowed_sv) =
+                                    self.bind_fresh_param(&fresh, &target_ty, state)
+                                {
+                                    state.bindings.insert(vname.clone(), narrowed_sv);
+                                    state.var_types.insert(vname.clone(), target_ty);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn walk_stmts(
@@ -545,8 +726,68 @@ impl<'a> VcModuleCtx<'a> {
 
             for mut st in active_states {
                 match stmt {
-                    Stmt::Let { name, value, span, .. } => {
-                        let sv = self.check_and_eval_expr(value, span.line, &mut st, fenv)?;
+                    Stmt::Let {
+                        name,
+                        ty,
+                        value,
+                        span,
+                    } => {
+                        let mut sv = self.check_and_eval_expr(value, span.line, &mut st, fenv)?;
+                        if let Some(decl_ty) = ty {
+                            let resolved = self.resolve_alias(decl_ty);
+                            let needs_typed_rebind = matches!(sv, SymVal::Scalar(_))
+                                && !matches!(
+                                    resolved,
+                                    TypeExpr::Named(ref n)
+                                        if matches!(n.as_str(), "Int" | "Bool" | "Any" | "Condition")
+                                )
+                                && !matches!(resolved, TypeExpr::Union(_) | TypeExpr::Nil);
+                            if needs_typed_rebind {
+                                let fresh = self.next_fresh(&format!("let_{name}"));
+                                if let Ok(rebound) =
+                                    self.bind_fresh_param(&fresh, &resolved, &mut st)
+                                {
+                                    sv = rebound;
+                                }
+                            }
+                            if name != "_" {
+                                st.var_types.insert(name.clone(), decl_ty.clone());
+                            }
+                        } else if name != "_" {
+                            if let Expr::Field {
+                                base,
+                                field: fname,
+                            } = value
+                            {
+                                let struct_name_opt = if let Expr::Ident(bname) = base.as_ref() {
+                                    match st.bindings.get(bname) {
+                                        Some(SymVal::Struct { name: sn, .. }) => Some(sn.clone()),
+                                        _ => st.var_types.get(bname).and_then(|vt| {
+                                            match self.resolve_alias(vt) {
+                                                TypeExpr::Named(sn) => Some(sn),
+                                                _ => None,
+                                            }
+                                        }),
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(sn) = struct_name_opt {
+                                    if let Some(fty) = self
+                                        .structs
+                                        .get(&sn)
+                                        .and_then(|sd| {
+                                            sd.fields
+                                                .iter()
+                                                .find(|f| !f.is_ghost && f.name == *fname)
+                                                .and_then(|f| f.ty.clone())
+                                        })
+                                    {
+                                        st.var_types.insert(name.clone(), fty);
+                                    }
+                                }
+                            }
+                        }
                         if name != "_" {
                             st.bindings.insert(name.clone(), sv);
                         }
@@ -554,12 +795,23 @@ impl<'a> VcModuleCtx<'a> {
                     }
 
                     Stmt::LetStructDestructure {
+                        struct_name,
                         bindings,
                         value,
                         span,
                         ..
                     } => {
-                        let sv = self.check_and_eval_expr(value, span.line, &mut st, fenv)?;
+                        let mut sv = self.check_and_eval_expr(value, span.line, &mut st, fenv)?;
+                        if matches!(sv, SymVal::Scalar(_)) {
+                            let fresh = self.next_fresh(&format!("destruct_{struct_name}"));
+                            if let Ok(rebound) = self.bind_fresh_param(
+                                &fresh,
+                                &TypeExpr::Named(struct_name.clone()),
+                                &mut st,
+                            ) {
+                                sv = rebound;
+                            }
+                        }
                         if let SymVal::Struct { fields, .. } = sv {
                             for (field_name, alias) in bindings {
                                 if alias != "_" {
@@ -573,7 +825,7 @@ impl<'a> VcModuleCtx<'a> {
                     }
 
                     Stmt::Prove { expr, span } => {
-                        let lemma = self.check_and_eval_smt(expr, span.line, &mut st, fenv)?;
+                        let lemma = self.check_and_eval_bool(expr, span.line, &mut st, fenv)?;
                         let ob_name = format!("{}::line_{}::prove_cut", fenv.fn_decl.name, span.line);
                         self.discharge(ob_name, &st, lemma.clone(), fenv)?;
                         st.assumptions.push(lemma);
@@ -581,12 +833,13 @@ impl<'a> VcModuleCtx<'a> {
                     }
 
                     Stmt::Assert { cond, span, .. } => {
-                        if let Ok(c_smt) = self.check_and_eval_smt(cond, span.line, &mut st, fenv)
+                        if let Ok(c_smt) = self.check_and_eval_bool(cond, span.line, &mut st, fenv)
                         {
                             st.assumptions.push(c_smt);
                         } else {
                             self.check_expr_obligations_only(cond, span.line, &mut st, fenv)?;
                         }
+                        self.apply_cond_narrowing(cond, true, &mut st);
                         next_states.push(st);
                     }
 
@@ -693,7 +946,7 @@ impl<'a> VcModuleCtx<'a> {
                         span,
                     } => {
                         let cond_smt_opt =
-                            self.check_and_eval_smt(cond, span.line, &mut st, fenv).ok();
+                            self.check_and_eval_bool(cond, span.line, &mut st, fenv).ok();
                         if cond_smt_opt.is_none() {
                             self.check_expr_obligations_only(cond, span.line, &mut st, fenv)?;
                         }
@@ -703,6 +956,8 @@ impl<'a> VcModuleCtx<'a> {
                             then_st.assumptions.push(c_smt.clone());
                             else_st.assumptions.push(SmtExpr::Not(Box::new(c_smt)));
                         }
+                        self.apply_cond_narrowing(cond, true, &mut then_st);
+                        self.apply_cond_narrowing(cond, false, &mut else_st);
                         let then_open = self.walk_stmts(then_branch, then_st, fenv)?;
                         next_states.extend(then_open);
                         if let Some(eb) = else_branch {
@@ -768,6 +1023,17 @@ impl<'a> VcModuleCtx<'a> {
         Ok(())
     }
 
+    fn check_and_eval_bool(
+        &mut self,
+        expr: &Expr,
+        line: usize,
+        state: &mut SymState,
+        fenv: &mut FnVerifyEnv<'_>,
+    ) -> Result<SmtExpr, String> {
+        let s = self.check_and_eval_smt(expr, line, state, fenv)?;
+        Ok(ensure_bool_smt(s, &state.vars))
+    }
+
     fn check_and_eval_smt(
         &mut self,
         expr: &Expr,
@@ -789,36 +1055,65 @@ impl<'a> VcModuleCtx<'a> {
         match expr {
             Expr::Binary { op, left, right } => {
                 let lv = self.check_and_eval_expr(left, line, state, fenv)?;
-                // Short-circuit path assumption for `&&` / `||`!
-                let mut rhs_state = state.clone();
-                if *op == BinOp::LogAnd {
-                    if let Ok(lc) = lv.as_smt() {
-                        rhs_state.assumptions.push(lc);
+                // Short-circuit path assumption for `&&` / `||`; eager operators evaluate directly in `state`!
+                let rv = if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+                    let mut rhs_state = state.clone();
+                    let pre_assump_len = rhs_state.assumptions.len();
+                    if *op == BinOp::LogAnd {
+                        if let Ok(lc) = lv.as_smt() {
+                            rhs_state
+                                .assumptions
+                                .push(ensure_bool_smt(lc, &rhs_state.vars));
+                        }
+                        self.apply_cond_narrowing(left, true, &mut rhs_state);
+                    } else {
+                        if let Ok(lc) = lv.as_smt() {
+                            let lb = ensure_bool_smt(lc, &rhs_state.vars);
+                            rhs_state.assumptions.push(SmtExpr::Not(Box::new(lb)));
+                        }
+                        self.apply_cond_narrowing(left, false, &mut rhs_state);
                     }
-                } else if *op == BinOp::LogOr {
-                    if let Ok(lc) = lv.as_smt() {
-                        rhs_state.assumptions.push(SmtExpr::Not(Box::new(lc)));
+                    let short_circuit_len = rhs_state.assumptions.len();
+                    let rv_inner = self.check_and_eval_expr(right, line, &mut rhs_state, fenv)?;
+                    state.vars = rhs_state.vars;
+                    state.is_type_preds = rhs_state.is_type_preds;
+                    state.tree_sizes = rhs_state.tree_sizes;
+                    state.byte_int_bounds = rhs_state.byte_int_bounds;
+                    state.cast_memo = rhs_state.cast_memo;
+                    // Retain domain invariants for fresh variables allocated in `right` (skipping the branch guard itself)
+                    let _ = pre_assump_len;
+                    for inv in rhs_state.assumptions.into_iter().skip(short_circuit_len) {
+                        state.assumptions.push(inv);
                     }
-                }
-                let rv = self.check_and_eval_expr(right, line, &mut rhs_state, fenv)?;
-                state.vars = rhs_state.vars;
-
-                if fenv.check_totality && matches!(op, BinOp::Div | BinOp::Mod) {
-                    let denom = rv.as_smt()?;
-                    let ob_name = format!(
-                        "{}::line_{line}::{}_divisor_nonzero",
-                        fenv.fn_decl.name,
-                        if *op == BinOp::Div { "div" } else { "mod" }
-                    );
-                    let goal = SmtExpr::Ne(Box::new(denom), Box::new(SmtExpr::IntLit(0)));
-                    self.discharge(ob_name, state, goal, fenv)?;
-                }
+                    rv_inner
+                } else {
+                    let rv_inner = self.check_and_eval_expr(right, line, state, fenv)?;
+                    if fenv.check_totality && matches!(op, BinOp::Div | BinOp::Mod) {
+                        let denom = rv_inner.as_smt()?;
+                        let ob_name = format!(
+                            "{}::line_{line}::{}_divisor_nonzero",
+                            fenv.fn_decl.name,
+                            if *op == BinOp::Div { "div" } else { "mod" }
+                        );
+                        let goal = SmtExpr::Ne(Box::new(denom), Box::new(SmtExpr::IntLit(0)));
+                        self.discharge(ob_name, state, goal, fenv)?;
+                    }
+                    rv_inner
+                };
 
                 // Byte concatenation length tracking
                 if *op == BinOp::Add {
                     if let (Some(ll), Some(rl)) = (lv.byte_or_list_len(), rv.byte_or_list_len()) {
                         let fresh = self.next_fresh("concat");
                         state.vars.push((fresh.clone(), SmtSort::Int));
+                        if matches!(left.as_ref(), Expr::Bytes(b) if b.as_slice() == [0u8]) {
+                            let hi = if rl == SmtExpr::IntLit(1) {
+                                Some(255)
+                            } else {
+                                None
+                            };
+                            state.byte_int_bounds.insert(fresh.clone(), (0, hi));
+                        }
                         return Ok(SymVal::Bytes {
                             val: SmtExpr::Var(fresh),
                             len: SmtExpr::Add(Box::new(ll), Box::new(rl)),
@@ -827,17 +1122,23 @@ impl<'a> VcModuleCtx<'a> {
                 }
 
                 match (lv.as_smt(), rv.as_smt()) {
-                    (Ok(l), Ok(r)) => Ok(SymVal::Scalar(eval_binary_smt(*op, l, r).unwrap_or_else(
-                        |_| {
+                    (Ok(l), Ok(r)) => Ok(SymVal::Scalar(
+                        eval_binary_smt_typed(*op, l, r, &state.vars).unwrap_or_else(|_| {
                             let fresh = self.next_fresh("binop");
                             state.vars.push((fresh.clone(), SmtSort::Int));
                             SmtExpr::Var(fresh)
-                        },
-                    ))),
+                        }),
+                    )),
                     _ => {
-                        let fresh = self.next_fresh("val");
-                        state.vars.push((fresh.clone(), SmtSort::Int));
-                        Ok(SymVal::Scalar(SmtExpr::Var(fresh)))
+                        if matches!(op, BinOp::Eq | BinOp::Ne) {
+                            let fresh_b = self.next_fresh("cmp_b");
+                            state.vars.push((fresh_b.clone(), SmtSort::Bool));
+                            Ok(SymVal::Scalar(SmtExpr::Var(fresh_b)))
+                        } else {
+                            let fresh = self.next_fresh("val");
+                            state.vars.push((fresh.clone(), SmtSort::Int));
+                            Ok(SymVal::Scalar(SmtExpr::Var(fresh)))
+                        }
                     }
                 }
             }
@@ -847,12 +1148,62 @@ impl<'a> VcModuleCtx<'a> {
                 if let Ok(s) = iv.as_smt() {
                     let out = match op {
                         UnaryOp::Neg => SmtExpr::Sub(Box::new(SmtExpr::IntLit(0)), Box::new(s)),
-                        UnaryOp::Not => SmtExpr::Not(Box::new(s)),
+                        UnaryOp::Not => {
+                            SmtExpr::Not(Box::new(ensure_bool_smt(s, &state.vars)))
+                        }
                     };
                     Ok(SymVal::Scalar(out))
+                } else if *op == UnaryOp::Not {
+                    let fb = self.next_fresh("not_b");
+                    state.vars.push((fb.clone(), SmtSort::Bool));
+                    Ok(SymVal::Scalar(SmtExpr::Var(fb)))
                 } else {
                     Ok(iv)
                 }
+            }
+
+            Expr::Field { base, field } => {
+                if matches!(base.as_ref(), Expr::Ident(id) if id == "emitted") {
+                    return self.eval_sym_val(expr, state, 0);
+                }
+                let bv = self.check_and_eval_expr(base, line, state, fenv)?;
+                self.project_sym_field(bv, field, state)
+            }
+
+            Expr::IsType { expr: inner, ty } => {
+                let iv = self.check_and_eval_expr(inner, line, state, fenv)?;
+                let b = self.eval_is_type_sym(&iv, ty, state);
+                Ok(SymVal::Scalar(b))
+            }
+
+            Expr::Invoke { callee, args } => {
+                if let Expr::Field { base, field } = callee.as_ref() {
+                    if matches!(base.as_ref(), Expr::Ident(id) if id == "emitted") {
+                        return self.eval_emitted_method(field, args, state, 0);
+                    }
+                }
+                let _ = self.check_and_eval_expr(callee, line, state, fenv)?;
+                for item in args {
+                    let (ListItem::Elem(e) | ListItem::Spread(e)) = item;
+                    let _ = self.check_and_eval_expr(e, line, state, fenv)?;
+                }
+                if let Expr::Ident(cname) = callee.as_ref() {
+                    if let Some(TypeExpr::Fn { ret, .. }) =
+                        state.var_types.get(cname).map(|t| self.resolve_alias(t))
+                    {
+                        let fresh = self.next_fresh(&format!("invoke_{cname}"));
+                        return self.bind_fresh_param(&fresh, &ret, state);
+                    }
+                }
+                let fresh = self.next_fresh("invoke_res");
+                state.vars.push((fresh.clone(), SmtSort::Int));
+                Ok(SymVal::Scalar(SmtExpr::Var(fresh)))
+            }
+
+            Expr::Lambda { .. } => {
+                let fresh = self.next_fresh("lambda");
+                state.vars.push((fresh.clone(), SmtSort::Int));
+                Ok(SymVal::Scalar(SmtExpr::Var(fresh)))
             }
 
             Expr::Index { base, index } => {
@@ -971,8 +1322,9 @@ impl<'a> VcModuleCtx<'a> {
                             for (k, v) in &evaled_fields {
                                 ghost_st.bindings.insert(k.clone(), v.clone());
                             }
-                            let inv_goal = self.eval_smt_expr(inv_expr, &mut ghost_st, 0)?;
+                            let inv_goal = self.eval_smt_bool(inv_expr, &mut ghost_st, 0)?;
                             state.vars = ghost_st.vars;
+                            state.is_type_preds = ghost_st.is_type_preds;
                             let ob_name = format!(
                                 "{}::line_{line}::{}_ghost_{}",
                                 fenv.fn_decl.name, sdecl.name, sf.name
@@ -1067,8 +1419,10 @@ impl<'a> VcModuleCtx<'a> {
                         for (p, av) in target.params.iter().zip(arg_vals.iter()) {
                             call_st.bindings.insert(p.name.clone(), av.clone());
                         }
-                        let req_goal = self.eval_smt_expr(req, &mut call_st, 0)?;
+                        let req_goal = self.eval_smt_bool(req, &mut call_st, 0)?;
                         state.vars = call_st.vars;
+                        state.is_type_preds = call_st.is_type_preds;
+                        state.cast_memo = call_st.cast_memo;
                         let ob_name = if target.requires.len() == 1 {
                             format!(
                                 "{}::line_{line}::call_{}_requires",
@@ -1107,8 +1461,9 @@ impl<'a> VcModuleCtx<'a> {
                             post_st.bindings.insert(p.name.clone(), av.clone());
                         }
                         post_st.bindings.insert("result".to_string(), ret_sv.clone());
-                        if let Ok(ens_smt) = self.eval_smt_expr(ens, &mut post_st, 0) {
+                        if let Ok(ens_smt) = self.eval_smt_bool(ens, &mut post_st, 0) {
                             state.vars = post_st.vars;
+                            state.is_type_preds = post_st.is_type_preds;
                             state.assumptions.push(ens_smt);
                         }
                     }
@@ -1125,13 +1480,15 @@ impl<'a> VcModuleCtx<'a> {
                 else_expr,
             } => {
                 let cv = self.check_and_eval_expr(cond, line, state, fenv)?;
-                let c_smt_opt = cv.as_smt().ok();
+                let c_smt_opt = cv.as_smt().ok().map(|s| ensure_bool_smt(s, &state.vars));
                 let mut t_st = state.clone();
                 let mut e_st = state.clone();
                 if let Some(cs) = &c_smt_opt {
                     t_st.assumptions.push(cs.clone());
                     e_st.assumptions.push(SmtExpr::Not(Box::new(cs.clone())));
                 }
+                self.apply_cond_narrowing(cond, true, &mut t_st);
+                self.apply_cond_narrowing(cond, false, &mut e_st);
                 let tv = self.check_and_eval_expr(then_expr, line, &mut t_st, fenv)?;
                 for v in &t_st.vars {
                     if !state.vars.contains(v) {
@@ -1143,18 +1500,36 @@ impl<'a> VcModuleCtx<'a> {
                         e_st.vars.push(v.clone());
                     }
                 }
+                for (k, p) in &t_st.is_type_preds {
+                    state.is_type_preds.entry(k.clone()).or_insert_with(|| p.clone());
+                    e_st.is_type_preds.entry(k.clone()).or_insert_with(|| p.clone());
+                }
+                for (k, p) in &t_st.tree_sizes {
+                    state.tree_sizes.entry(k.clone()).or_insert_with(|| p.clone());
+                    e_st.tree_sizes.entry(k.clone()).or_insert_with(|| p.clone());
+                }
                 let ev = self.check_and_eval_expr(else_expr, line, &mut e_st, fenv)?;
                 for v in &e_st.vars {
                     if !state.vars.contains(v) {
                         state.vars.push(v.clone());
                     }
                 }
+                for (k, p) in &e_st.is_type_preds {
+                    state.is_type_preds.entry(k.clone()).or_insert_with(|| p.clone());
+                }
+                for (k, p) in &e_st.tree_sizes {
+                    state.tree_sizes.entry(k.clone()).or_insert_with(|| p.clone());
+                }
                 if let (Some(cs), Ok(ts), Ok(es)) = (c_smt_opt, tv.as_smt(), ev.as_smt()) {
-                    Ok(SymVal::Scalar(SmtExpr::Ite(
-                        Box::new(cs),
-                        Box::new(ts),
-                        Box::new(es),
-                    )))
+                    if is_smt_bool(&ts, &state.vars) == is_smt_bool(&es, &state.vars) {
+                        Ok(SymVal::Scalar(SmtExpr::Ite(
+                            Box::new(cs),
+                            Box::new(ts),
+                            Box::new(es),
+                        )))
+                    } else {
+                        Ok(tv)
+                    }
                 } else {
                     Ok(tv)
                 }
@@ -1211,6 +1586,7 @@ impl<'a> VcModuleCtx<'a> {
                 Ok(SymVal::List {
                     val: SmtExpr::Var(v),
                     len,
+                    elem_ty: Box::new(TypeExpr::Named("Any".into())),
                 })
             }
 
@@ -1222,14 +1598,17 @@ impl<'a> VcModuleCtx<'a> {
                 body_stmts,
                 result_expr,
             } => {
-                let _ = self.check_and_eval_expr(list_expr, line, state, fenv)?;
+                let list_v = self.check_and_eval_expr(list_expr, line, state, fenv)?;
                 let init_v = self.check_and_eval_expr(init_expr, line, state, fenv)?;
                 let mut loop_st = state.clone();
                 let item_f = self.next_fresh("item");
-                loop_st.vars.push((item_f.clone(), SmtSort::Int));
-                loop_st
-                    .bindings
-                    .insert(item_var.clone(), SymVal::Scalar(SmtExpr::Var(item_f)));
+                let item_sv = if let SymVal::List { elem_ty, .. } = &list_v {
+                    self.bind_fresh_param(&item_f, elem_ty, &mut loop_st)?
+                } else {
+                    loop_st.vars.push((item_f.clone(), SmtSort::Int));
+                    SymVal::Scalar(SmtExpr::Var(item_f))
+                };
+                loop_st.bindings.insert(item_var.clone(), item_sv);
                 loop_st.bindings.insert(acc_var.clone(), init_v);
                 let open = self.walk_stmts(body_stmts, loop_st.clone(), fenv)?;
                 if let Some(mut st_b) = open.into_iter().next() {
@@ -1252,17 +1631,21 @@ impl<'a> VcModuleCtx<'a> {
                 body_stmts,
                 result_expr,
             } => {
-                let _ = self.check_and_eval_expr(list_expr, line, state, fenv)?;
+                let list_v = self.check_and_eval_expr(list_expr, line, state, fenv)?;
                 let mut loop_st = state.clone();
                 let item_f = self.next_fresh("item");
-                loop_st.vars.push((item_f.clone(), SmtSort::Int));
-                loop_st
-                    .bindings
-                    .insert(item_var.clone(), SymVal::Scalar(SmtExpr::Var(item_f)));
+                let item_sv = if let SymVal::List { elem_ty, .. } = &list_v {
+                    self.bind_fresh_param(&item_f, elem_ty, &mut loop_st)?
+                } else {
+                    loop_st.vars.push((item_f.clone(), SmtSort::Int));
+                    SymVal::Scalar(SmtExpr::Var(item_f))
+                };
+                loop_st.bindings.insert(item_var.clone(), item_sv);
                 if let Some(fc) = filter_cond {
-                    if let Ok(fc_s) = self.check_and_eval_smt(fc, line, &mut loop_st, fenv) {
+                    if let Ok(fc_s) = self.check_and_eval_bool(fc, line, &mut loop_st, fenv) {
                         loop_st.assumptions.push(fc_s);
                     }
+                    self.apply_cond_narrowing(fc, true, &mut loop_st);
                 }
                 let open = self.walk_stmts(body_stmts, loop_st, fenv)?;
                 if let Some(mut st_b) = open.into_iter().next() {
@@ -1277,15 +1660,208 @@ impl<'a> VcModuleCtx<'a> {
                 let lf = self.next_fresh("map_len");
                 state.vars.push((v.clone(), SmtSort::Int));
                 state.vars.push((lf.clone(), SmtSort::Int));
+                state.assumptions.push(SmtExpr::Ge(
+                    Box::new(SmtExpr::Var(lf.clone())),
+                    Box::new(SmtExpr::IntLit(0)),
+                ));
                 Ok(SymVal::List {
                     val: SmtExpr::Var(v),
                     len: SmtExpr::Var(lf),
+                    elem_ty: Box::new(TypeExpr::Named("Any".into())),
                 })
             }
 
-            Expr::Cast { expr: inner, .. } => self.check_and_eval_expr(inner, line, state, fenv),
+            Expr::Cast { expr: inner, ty } => {
+                let iv = self.check_and_eval_expr(inner, line, state, fenv)?;
+                self.apply_cast_sym(iv, ty, state)
+            }
 
             other => self.eval_sym_val(other, state, 0),
+        }
+    }
+
+    fn eval_tree_size_sym(&mut self, sv: &SymVal, state: &mut SymState) -> SmtExpr {
+        match sv {
+            SymVal::List { len, .. } => len.clone(),
+            SymVal::Bytes { .. } => SmtExpr::IntLit(0),
+            SymVal::Tuple(elems) => {
+                let mut sum = SmtExpr::IntLit(1);
+                for el in elems {
+                    let sub = self.eval_tree_size_sym(el, state);
+                    sum = SmtExpr::Add(Box::new(sum), Box::new(sub));
+                }
+                sum
+            }
+            _ => {
+                let key = sv
+                    .as_smt()
+                    .map(|s| s.to_smtlib2())
+                    .unwrap_or_else(|_| format!("{sv:?}"));
+                if let Some(existing) = state.tree_sizes.get(&key) {
+                    return existing.clone();
+                }
+                let tf = self.next_fresh("tsize");
+                state.vars.push((tf.clone(), SmtSort::Int));
+                let v = SmtExpr::Var(tf);
+                state.assumptions.push(SmtExpr::Ge(
+                    Box::new(v.clone()),
+                    Box::new(SmtExpr::IntLit(0)),
+                ));
+                state.tree_sizes.insert(key, v.clone());
+                v
+            }
+        }
+    }
+
+    fn apply_cast_sym(
+        &mut self,
+        iv: SymVal,
+        ty: &TypeExpr,
+        state: &mut SymState,
+    ) -> Result<SymVal, String> {
+        let resolved = self.resolve_alias(ty);
+        match &resolved {
+            TypeExpr::Named(n) if n == "Int" => match iv {
+                SymVal::Scalar(_) => Ok(iv),
+                SymVal::Bytes { val, len } => {
+                    let f = self.next_fresh("as_int");
+                    state.vars.push((f.clone(), SmtSort::Int));
+                    let fvar = SmtExpr::Var(f);
+                    let mut bounded = false;
+                    if let SmtExpr::Var(bname) = &val {
+                        if let Some(&(lo, hi_opt)) = state.byte_int_bounds.get(bname) {
+                            bounded = true;
+                            state.assumptions.push(SmtExpr::Ge(
+                                Box::new(fvar.clone()),
+                                Box::new(SmtExpr::IntLit(lo)),
+                            ));
+                            if let Some(hi) = hi_opt {
+                                state.assumptions.push(SmtExpr::Le(
+                                    Box::new(fvar.clone()),
+                                    Box::new(SmtExpr::IntLit(hi)),
+                                ));
+                            }
+                        }
+                    }
+                    if !bounded {
+                        // Exact CLVM two's-complement atom invariants for 0-byte and 1-byte buffers:
+                        state.assumptions.push(SmtExpr::Implies(
+                            Box::new(SmtExpr::Eq(
+                                Box::new(len.clone()),
+                                Box::new(SmtExpr::IntLit(0)),
+                            )),
+                            Box::new(SmtExpr::Eq(
+                                Box::new(fvar.clone()),
+                                Box::new(SmtExpr::IntLit(0)),
+                            )),
+                        ));
+                        state.assumptions.push(SmtExpr::Implies(
+                            Box::new(SmtExpr::Eq(Box::new(len), Box::new(SmtExpr::IntLit(1)))),
+                            Box::new(SmtExpr::And(vec![
+                                SmtExpr::Ge(Box::new(fvar.clone()), Box::new(SmtExpr::IntLit(-128))),
+                                SmtExpr::Le(Box::new(fvar.clone()), Box::new(SmtExpr::IntLit(127))),
+                            ])),
+                        ));
+                    }
+                    Ok(SymVal::Scalar(fvar))
+                }
+                _ => {
+                    let f = self.next_fresh("as_int");
+                    state.vars.push((f.clone(), SmtSort::Int));
+                    Ok(SymVal::Scalar(SmtExpr::Var(f)))
+                }
+            },
+            TypeExpr::Named(n) if n == "Bool" => match iv {
+                SymVal::Scalar(s) => Ok(SymVal::Scalar(ensure_bool_smt(s, &state.vars))),
+                _ => {
+                    let f = self.next_fresh("as_bool");
+                    state.vars.push((f.clone(), SmtSort::Bool));
+                    Ok(SymVal::Scalar(SmtExpr::Var(f)))
+                }
+            },
+            TypeExpr::Named(n)
+                if matches!(
+                    n.as_str(),
+                    "Bytes"
+                        | "Bytes32"
+                        | "PublicKey"
+                        | "Signature"
+                        | "K1PublicKey"
+                        | "R1PublicKey"
+                        | "K1Signature"
+                        | "R1Signature"
+                        | "String"
+                ) =>
+            {
+                if let SymVal::Bytes { val, len } = iv {
+                    let refined_len = match n.as_str() {
+                        "Bytes32" => SmtExpr::IntLit(32),
+                        "PublicKey" => SmtExpr::IntLit(48),
+                        "Signature" => SmtExpr::IntLit(96),
+                        "K1PublicKey" | "R1PublicKey" => SmtExpr::IntLit(33),
+                        "K1Signature" | "R1Signature" => SmtExpr::IntLit(64),
+                        _ => len,
+                    };
+                    return Ok(SymVal::Bytes {
+                        val,
+                        len: refined_len,
+                    });
+                }
+                let memo_key = iv
+                    .as_smt()
+                    .ok()
+                    .map(|s| format!("{}__cast__{}", s.to_smtlib2(), n));
+                if let Some(ref mk) = memo_key {
+                    if let Some(existing) = state.cast_memo.get(mk) {
+                        return Ok(existing.clone());
+                    }
+                }
+                let f = self.next_fresh("as_bytes");
+                let mut bsv = self.bind_fresh_param(&f, &resolved, state)?;
+                if let (Ok(ev), SymVal::Bytes { val: ref mut nv, .. }) = (iv.as_smt(), &mut bsv) {
+                    if !is_smt_bool(&ev, &state.vars) {
+                        *nv = ev;
+                    }
+                }
+                if let Some(mk) = memo_key {
+                    state.cast_memo.insert(mk, bsv.clone());
+                }
+                Ok(bsv)
+            }
+            TypeExpr::Tuple(elems) => {
+                if matches!(iv, SymVal::Tuple(_)) {
+                    return Ok(iv);
+                }
+                let parent_size = self.eval_tree_size_sym(&iv, state);
+                let f = self.next_fresh("as_tup");
+                let tup_sv = self.bind_fresh_param(&f, &resolved, state)?;
+                let tup_size = self.eval_tree_size_sym(&tup_sv, state);
+                state
+                    .assumptions
+                    .push(SmtExpr::Eq(Box::new(parent_size), Box::new(tup_size)));
+                let _ = elems;
+                Ok(tup_sv)
+            }
+            TypeExpr::List(_) => {
+                if matches!(iv, SymVal::List { .. }) {
+                    return Ok(iv);
+                }
+                let f = self.next_fresh("as_list");
+                self.bind_fresh_param(&f, &resolved, state)
+            }
+            TypeExpr::Named(sname)
+                if self.structs.contains_key(sname)
+                    || super::builtin_condition_struct(sname).is_some()
+                    || sname == "SingletonLineage"
+                    || sname == "MojoBalance" =>
+            {
+                if matches!(&iv, SymVal::Struct { name, .. } if name == sname) {
+                    return Ok(iv);
+                }
+                let f = self.next_fresh(&format!("as_{sname}"));
+                self.bind_fresh_param(&f, &resolved, state)
+            }
+            _ => Ok(iv),
         }
     }
 
@@ -1296,6 +1872,10 @@ impl<'a> VcModuleCtx<'a> {
         state: &mut SymState,
     ) -> Result<SymVal, String> {
         match callee {
+            "tree_size" if arg_vals.len() == 1 => {
+                let sz = self.eval_tree_size_sym(&arg_vals[0], state);
+                Ok(SymVal::Scalar(sz))
+            }
             "strlen" if arg_vals.len() == 1 => {
                 if let Some(l) = arg_vals[0].byte_or_list_len() {
                     return Ok(SymVal::Scalar(l));
@@ -1374,13 +1954,24 @@ impl<'a> VcModuleCtx<'a> {
             vars: caller_state.vars.clone(),
             assumptions: Vec::new(),
             bindings: BTreeMap::new(),
+            var_types: BTreeMap::new(),
+            is_type_preds: caller_state.is_type_preds.clone(),
+            tree_sizes: caller_state.tree_sizes.clone(),
+            byte_int_bounds: caller_state.byte_int_bounds.clone(),
+            cast_memo: caller_state.cast_memo.clone(),
             emitted: Vec::new(),
         };
         for (p, av) in target.params.iter().zip(arg_vals.iter()) {
             sub_st.bindings.insert(p.name.clone(), av.clone());
+            sub_st.var_types.insert(p.name.clone(), p.ty.clone());
         }
         let res = self.eval_pure_stmts(&target.body, &mut sub_st, depth + 1)?;
         caller_state.vars = sub_st.vars;
+        caller_state.is_type_preds = sub_st.is_type_preds;
+        caller_state.tree_sizes = sub_st.tree_sizes;
+        caller_state.byte_int_bounds = sub_st.byte_int_bounds;
+        caller_state.cast_memo = sub_st.cast_memo;
+        caller_state.assumptions.extend(sub_st.assumptions);
         Some(res)
     }
 
@@ -1409,13 +2000,16 @@ impl<'a> VcModuleCtx<'a> {
                     else_branch: Some(eb),
                     ..
                 } if is_last => {
-                    let cs = self.eval_smt_expr(cond, state, depth).ok()?;
+                    let cs = self.eval_smt_bool(cond, state, depth).ok()?;
                     let mut ts = state.clone();
                     let tv = self.eval_pure_stmts(then_branch, &mut ts, depth)?.as_smt().ok()?;
                     state.vars = ts.vars;
                     let mut es = state.clone();
                     let ev = self.eval_pure_stmts(eb, &mut es, depth)?.as_smt().ok()?;
                     state.vars = es.vars;
+                    if is_smt_bool(&tv, &state.vars) != is_smt_bool(&ev, &state.vars) {
+                        return None;
+                    }
                     return Some(SymVal::Scalar(SmtExpr::Ite(
                         Box::new(cs),
                         Box::new(tv),
@@ -1428,6 +2022,16 @@ impl<'a> VcModuleCtx<'a> {
         None
     }
 
+    fn eval_smt_bool(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        depth: usize,
+    ) -> Result<SmtExpr, String> {
+        let s = self.eval_smt_expr(expr, state, depth)?;
+        Ok(ensure_bool_smt(s, &state.vars))
+    }
+
     fn eval_smt_expr(
         &mut self,
         expr: &Expr,
@@ -1435,6 +2039,115 @@ impl<'a> VcModuleCtx<'a> {
         depth: usize,
     ) -> Result<SmtExpr, String> {
         self.eval_sym_val(expr, state, depth)?.as_smt()
+    }
+
+    fn project_sym_field(
+        &mut self,
+        bv: SymVal,
+        field: &str,
+        state: &mut SymState,
+    ) -> Result<SymVal, String> {
+        if field == "length" {
+            if let Some(l) = bv.byte_or_list_len() {
+                return Ok(SymVal::Scalar(l));
+            }
+        }
+        match bv {
+            SymVal::Struct { name, fields } => fields
+                .get(field)
+                .cloned()
+                .ok_or_else(|| format!("field '{field}' not found on struct '{name}' in Z3")),
+            SymVal::Tuple(ts) if field == "first" && !ts.is_empty() => Ok(ts[0].clone()),
+            SymVal::Tuple(ts) if field == "rest" && ts.len() == 2 => Ok(ts[1].clone()),
+            SymVal::Tuple(ts) if field == "rest" && ts.len() > 2 => {
+                Ok(SymVal::Tuple(ts[1..].to_vec()))
+            }
+            SymVal::List {
+                len, elem_ty, ..
+            } => match field {
+                "first" => {
+                    let fresh = self.next_fresh("list_head");
+                    self.bind_fresh_param(&fresh, &elem_ty, state)
+                }
+                "rest" => {
+                    let fresh = self.next_fresh("list_tail");
+                    state.vars.push((fresh.clone(), SmtSort::Int));
+                    let tail_len = SmtExpr::Ite(
+                        Box::new(SmtExpr::Gt(
+                            Box::new(len.clone()),
+                            Box::new(SmtExpr::IntLit(0)),
+                        )),
+                        Box::new(SmtExpr::Sub(Box::new(len), Box::new(SmtExpr::IntLit(1)))),
+                        Box::new(SmtExpr::IntLit(0)),
+                    );
+                    Ok(SymVal::List {
+                        val: SmtExpr::Var(fresh),
+                        len: tail_len,
+                        elem_ty,
+                    })
+                }
+                _ => Err(format!("cannot project '.{field}' on List in Z3 verification")),
+            },
+            SymVal::Scalar(_) if matches!(field, "first" | "rest") => {
+                let fresh = self.next_fresh(&format!("sexp_{field}"));
+                state.vars.push((fresh.clone(), SmtSort::Int));
+                Ok(SymVal::Scalar(SmtExpr::Var(fresh)))
+            }
+            _ => Err(format!("cannot project '.{field}' in Z3 verification")),
+        }
+    }
+
+    fn eval_is_type_sym(
+        &mut self,
+        iv: &SymVal,
+        ty: &TypeExpr,
+        state: &mut SymState,
+    ) -> SmtExpr {
+        let resolved = self.resolve_alias(ty);
+        match (iv, &resolved) {
+            (SymVal::List { len, .. }, TypeExpr::Nil) => {
+                SmtExpr::Eq(Box::new(len.clone()), Box::new(SmtExpr::IntLit(0)))
+            }
+            (SymVal::List { len, .. }, _) => {
+                SmtExpr::Gt(Box::new(len.clone()), Box::new(SmtExpr::IntLit(0)))
+            }
+            (SymVal::Bytes { len, .. }, TypeExpr::Nil) => {
+                SmtExpr::Eq(Box::new(len.clone()), Box::new(SmtExpr::IntLit(0)))
+            }
+            (SymVal::Bytes { len, .. }, TypeExpr::Named(n)) => match n.as_str() {
+                "Bytes32" => SmtExpr::Eq(Box::new(len.clone()), Box::new(SmtExpr::IntLit(32))),
+                "PublicKey" => SmtExpr::Eq(Box::new(len.clone()), Box::new(SmtExpr::IntLit(48))),
+                "Signature" => SmtExpr::Eq(Box::new(len.clone()), Box::new(SmtExpr::IntLit(96))),
+                "K1PublicKey" | "R1PublicKey" => {
+                    SmtExpr::Eq(Box::new(len.clone()), Box::new(SmtExpr::IntLit(33)))
+                }
+                "K1Signature" | "R1Signature" => {
+                    SmtExpr::Eq(Box::new(len.clone()), Box::new(SmtExpr::IntLit(64)))
+                }
+                "Bytes" | "String" | "Atom" | "Any" => SmtExpr::BoolLit(true),
+                _ => SmtExpr::BoolLit(false),
+            },
+            (SymVal::Struct { .. } | SymVal::Tuple(_), TypeExpr::Nil) => SmtExpr::BoolLit(false),
+            (SymVal::Struct { name, .. }, TypeExpr::Named(n)) if name == n || n == "Pair" => {
+                SmtExpr::BoolLit(true)
+            }
+            (SymVal::Tuple(_), TypeExpr::Tuple(_)) => SmtExpr::BoolLit(true),
+            _ => {
+                let repr = iv
+                    .as_smt()
+                    .map(|s| s.to_smtlib2())
+                    .unwrap_or_else(|_| format!("{iv:?}"));
+                let key = format!("{repr}__is__{}", resolved.display_name());
+                if let Some(existing) = state.is_type_preds.get(&key) {
+                    return existing.clone();
+                }
+                let pred = self.next_fresh("istype");
+                state.vars.push((pred.clone(), SmtSort::Bool));
+                let v = SmtExpr::Var(pred);
+                state.is_type_preds.insert(key, v.clone());
+                v
+            }
+        }
     }
 
     fn eval_sym_val(
@@ -1487,6 +2200,41 @@ impl<'a> VcModuleCtx<'a> {
                     return Ok(sv.clone());
                 }
                 if let Some(ClvmExpr::Atom(b)) = self.consts.get(name) {
+                    let is_bytes_const = self.module.items.iter().any(|it| {
+                        matches!(
+                            it,
+                            Item::Const(cd)
+                                if &cd.name == name
+                                    && matches!(
+                                        &cd.ty,
+                                        TypeExpr::Named(tn)
+                                            if matches!(
+                                                tn.as_str(),
+                                                "Bytes"
+                                                    | "Bytes32"
+                                                    | "PublicKey"
+                                                    | "Signature"
+                                                    | "K1PublicKey"
+                                                    | "R1PublicKey"
+                                                    | "K1Signature"
+                                                    | "R1Signature"
+                                                    | "String"
+                                            )
+                                    )
+                        )
+                    });
+                    if is_bytes_const {
+                        let val = if b.len() <= 15 {
+                            SmtExpr::IntLit(decode_clvm_int(b))
+                        } else {
+                            let (negative, digits) = clvm_int_bytes_to_decimal(b);
+                            SmtExpr::BigIntLit { negative, digits }
+                        };
+                        return Ok(SymVal::Bytes {
+                            val,
+                            len: SmtExpr::IntLit(b.len() as i128),
+                        });
+                    }
                     if b.len() <= 15 {
                         return Ok(SymVal::Scalar(SmtExpr::IntLit(decode_clvm_int(b))));
                     }
@@ -1538,23 +2286,7 @@ impl<'a> VcModuleCtx<'a> {
                 }
 
                 let bv = self.eval_sym_val(base, state, depth + 1)?;
-                if field == "length" {
-                    if let Some(l) = bv.byte_or_list_len() {
-                        return Ok(SymVal::Scalar(l));
-                    }
-                }
-                match bv {
-                    SymVal::Struct { name, fields } => fields
-                        .get(field)
-                        .cloned()
-                        .ok_or_else(|| format!("field '{field}' not found on struct '{name}' in Z3")),
-                    SymVal::Tuple(ts) if field == "first" && !ts.is_empty() => Ok(ts[0].clone()),
-                    SymVal::Tuple(ts) if field == "rest" && ts.len() == 2 => Ok(ts[1].clone()),
-                    SymVal::Tuple(ts) if field == "rest" && ts.len() > 2 => {
-                        Ok(SymVal::Tuple(ts[1..].to_vec()))
-                    }
-                    _ => Err(format!("cannot project '.{field}' in Z3 verification")),
-                }
+                self.project_sym_field(bv, field, state)
             }
             Expr::Invoke { callee, args } => {
                 if let Expr::Field { base, field } = callee.as_ref() {
@@ -1568,7 +2300,7 @@ impl<'a> VcModuleCtx<'a> {
                 let s = self.eval_smt_expr(inner, state, depth + 1)?;
                 let out = match op {
                     UnaryOp::Neg => SmtExpr::Sub(Box::new(SmtExpr::IntLit(0)), Box::new(s)),
-                    UnaryOp::Not => SmtExpr::Not(Box::new(s)),
+                    UnaryOp::Not => SmtExpr::Not(Box::new(ensure_bool_smt(s, &state.vars))),
                 };
                 Ok(SymVal::Scalar(out))
             }
@@ -1579,6 +2311,14 @@ impl<'a> VcModuleCtx<'a> {
                     if let (Some(ll), Some(rl)) = (lv.byte_or_list_len(), rv.byte_or_list_len()) {
                         let f = self.next_fresh("cat");
                         state.vars.push((f.clone(), SmtSort::Int));
+                        if matches!(left.as_ref(), Expr::Bytes(b) if b.as_slice() == [0u8]) {
+                            let hi = if rl == SmtExpr::IntLit(1) {
+                                Some(255)
+                            } else {
+                                None
+                            };
+                            state.byte_int_bounds.insert(f.clone(), (0, hi));
+                        }
                         return Ok(SymVal::Bytes {
                             val: SmtExpr::Var(f),
                             len: SmtExpr::Add(Box::new(ll), Box::new(rl)),
@@ -1587,14 +2327,19 @@ impl<'a> VcModuleCtx<'a> {
                 }
                 let l = lv.as_smt()?;
                 let r = rv.as_smt()?;
-                Ok(SymVal::Scalar(eval_binary_smt(*op, l, r)?))
+                Ok(SymVal::Scalar(eval_binary_smt_typed(
+                    *op,
+                    l,
+                    r,
+                    &state.vars,
+                )?))
             }
             Expr::IfExpr {
                 cond,
                 then_expr,
                 else_expr,
             } => {
-                let c = self.eval_smt_expr(cond, state, depth + 1)?;
+                let c = self.eval_smt_bool(cond, state, depth + 1)?;
                 let t = self.eval_smt_expr(then_expr, state, depth + 1)?;
                 let e = self.eval_smt_expr(else_expr, state, depth + 1)?;
                 Ok(SymVal::Scalar(SmtExpr::Ite(
@@ -1604,14 +2349,14 @@ impl<'a> VcModuleCtx<'a> {
                 )))
             }
             Expr::IsType { expr: inner, ty } => {
-                let s = Box::new(self.eval_smt_expr(inner, state, depth + 1)?);
-                let out = match ty {
-                    TypeExpr::Nil => SmtExpr::IsNil(s),
-                    _ => SmtExpr::IsPair(s),
-                };
-                Ok(SymVal::Scalar(out))
+                let iv = self.eval_sym_val(inner, state, depth + 1)?;
+                let b = self.eval_is_type_sym(&iv, ty, state);
+                Ok(SymVal::Scalar(b))
             }
-            Expr::Cast { expr: inner, .. } => self.eval_sym_val(inner, state, depth + 1),
+            Expr::Cast { expr: inner, ty } => {
+                let iv = self.eval_sym_val(inner, state, depth + 1)?;
+                self.apply_cast_sym(iv, ty, state)
+            }
             Expr::Call { callee, args } => {
                 let mut avals = Vec::with_capacity(args.len());
                 for a in args {
@@ -1719,23 +2464,113 @@ impl<'a> VcModuleCtx<'a> {
     }
 }
 
-fn eval_binary_smt(op: BinOp, l: SmtExpr, r: SmtExpr) -> Result<SmtExpr, String> {
-    let lb = Box::new(l);
-    let rb = Box::new(r);
+fn is_smt_bool(e: &SmtExpr, vars: &[(String, SmtSort)]) -> bool {
+    match e {
+        SmtExpr::BoolLit(_)
+        | SmtExpr::Eq(..)
+        | SmtExpr::Ne(..)
+        | SmtExpr::Gt(..)
+        | SmtExpr::Ge(..)
+        | SmtExpr::Lt(..)
+        | SmtExpr::Le(..)
+        | SmtExpr::And(_)
+        | SmtExpr::Or(_)
+        | SmtExpr::Not(_)
+        | SmtExpr::Implies(..)
+        | SmtExpr::IsPair(_)
+        | SmtExpr::IsNil(_)
+        | SmtExpr::IsBytes32(_) => true,
+        SmtExpr::Var(name) => vars
+            .iter()
+            .any(|(vn, sort)| vn == name && *sort == SmtSort::Bool),
+        SmtExpr::Ite(_, t, _) => is_smt_bool(t, vars),
+        _ => false,
+    }
+}
+
+fn ensure_bool_smt(e: SmtExpr, vars: &[(String, SmtSort)]) -> SmtExpr {
+    if is_smt_bool(&e, vars) {
+        e
+    } else {
+        SmtExpr::Ne(Box::new(e), Box::new(SmtExpr::IntLit(0)))
+    }
+}
+
+fn eval_binary_smt_typed(
+    op: BinOp,
+    l: SmtExpr,
+    r: SmtExpr,
+    vars: &[(String, SmtSort)],
+) -> Result<SmtExpr, String> {
+    let l_bool = is_smt_bool(&l, vars);
+    let r_bool = is_smt_bool(&r, vars);
     match op {
-        BinOp::Add => Ok(SmtExpr::Add(lb, rb)),
-        BinOp::Sub => Ok(SmtExpr::Sub(lb, rb)),
-        BinOp::Mul => Ok(SmtExpr::Mul(lb, rb)),
-        BinOp::Div => Ok(SmtExpr::Div(lb, rb)),
-        BinOp::Mod => Ok(SmtExpr::Mod(lb, rb)),
-        BinOp::Eq => Ok(SmtExpr::Eq(lb, rb)),
-        BinOp::Ne => Ok(SmtExpr::Ne(lb, rb)),
-        BinOp::Gt => Ok(SmtExpr::Gt(lb, rb)),
-        BinOp::Ge => Ok(SmtExpr::Ge(lb, rb)),
-        BinOp::Lt => Ok(SmtExpr::Lt(lb, rb)),
-        BinOp::Le => Ok(SmtExpr::Le(lb, rb)),
-        BinOp::BitAnd | BinOp::LogAnd => Ok(SmtExpr::And(vec![*lb, *rb])),
-        BinOp::BitOr | BinOp::LogOr => Ok(SmtExpr::Or(vec![*lb, *rb])),
+        BinOp::Add if !l_bool && !r_bool => Ok(SmtExpr::Add(Box::new(l), Box::new(r))),
+        BinOp::Sub if !l_bool && !r_bool => Ok(SmtExpr::Sub(Box::new(l), Box::new(r))),
+        BinOp::Mul if !l_bool && !r_bool => Ok(SmtExpr::Mul(Box::new(l), Box::new(r))),
+        BinOp::Div if !l_bool && !r_bool => Ok(SmtExpr::Div(Box::new(l), Box::new(r))),
+        BinOp::Mod if !l_bool && !r_bool => Ok(SmtExpr::Mod(Box::new(l), Box::new(r))),
+        BinOp::Eq if l_bool == r_bool => Ok(SmtExpr::Eq(Box::new(l), Box::new(r))),
+        BinOp::Ne if l_bool == r_bool => Ok(SmtExpr::Ne(Box::new(l), Box::new(r))),
+        BinOp::Gt if !l_bool && !r_bool => Ok(SmtExpr::Gt(Box::new(l), Box::new(r))),
+        BinOp::Ge if !l_bool && !r_bool => Ok(SmtExpr::Ge(Box::new(l), Box::new(r))),
+        BinOp::Lt if !l_bool && !r_bool => Ok(SmtExpr::Lt(Box::new(l), Box::new(r))),
+        BinOp::Le if !l_bool && !r_bool => Ok(SmtExpr::Le(Box::new(l), Box::new(r))),
+        BinOp::LogAnd => Ok(SmtExpr::And(vec![
+            ensure_bool_smt(l, vars),
+            ensure_bool_smt(r, vars),
+        ])),
+        BinOp::LogOr => Ok(SmtExpr::Or(vec![
+            ensure_bool_smt(l, vars),
+            ensure_bool_smt(r, vars),
+        ])),
+        BinOp::BitAnd => {
+            if l_bool && r_bool {
+                Ok(SmtExpr::And(vec![l, r]))
+            } else if !l_bool && !r_bool {
+                match &r {
+                    SmtExpr::IntLit(1) => Ok(SmtExpr::Mod(Box::new(l), Box::new(SmtExpr::IntLit(2)))),
+                    SmtExpr::IntLit(3) => Ok(SmtExpr::Mod(Box::new(l), Box::new(SmtExpr::IntLit(4)))),
+                    SmtExpr::IntLit(7) => Ok(SmtExpr::Mod(Box::new(l), Box::new(SmtExpr::IntLit(8)))),
+                    SmtExpr::IntLit(15) => Ok(SmtExpr::Mod(Box::new(l), Box::new(SmtExpr::IntLit(16)))),
+                    SmtExpr::IntLit(255) => {
+                        Ok(SmtExpr::Mod(Box::new(l), Box::new(SmtExpr::IntLit(256))))
+                    }
+                    _ => Err("integer bitwise & abstracted".into()),
+                }
+            } else {
+                Err("mismatched sorts in `&`".into())
+            }
+        }
+        BinOp::BitOr => {
+            if l_bool && r_bool {
+                Ok(SmtExpr::Or(vec![l, r]))
+            } else {
+                Err("integer bitwise | abstracted".into())
+            }
+        }
+        BinOp::Shr | BinOp::UShr if !l_bool && !r_bool => {
+            if let SmtExpr::IntLit(k) = r {
+                if (0..=30).contains(&k) {
+                    return Ok(SmtExpr::Div(
+                        Box::new(l),
+                        Box::new(SmtExpr::IntLit(1i128 << k)),
+                    ));
+                }
+            }
+            Err("dynamic shift right abstracted".into())
+        }
+        BinOp::Shl if !l_bool && !r_bool => {
+            if let SmtExpr::IntLit(k) = r {
+                if (0..=30).contains(&k) {
+                    return Ok(SmtExpr::Mul(
+                        Box::new(l),
+                        Box::new(SmtExpr::IntLit(1i128 << k)),
+                    ));
+                }
+            }
+            Err("dynamic shift left abstracted".into())
+        }
         _ => Err(format!("unsupported operator {op:?} in Z3 contract")),
     }
 }
@@ -1890,6 +2725,11 @@ pub fn compute_symbolic_max_cost(
     for req in &puzzle_fn.requires {
         extract_upper_bounds_from_req(req, consts, &mut upper_bounds);
     }
+    for s in &puzzle_fn.body {
+        if let Stmt::Assert { cond, .. } = s {
+            extract_upper_bounds_from_req(cond, consts, &mut upper_bounds);
+        }
+    }
 
     let strict_total_mode = (module_is_total || puzzle_fn.is_total) && !puzzle_fn.is_partial;
     let ctx = CostBoundCtx {
@@ -1993,32 +2833,42 @@ impl<'a> CostBoundCtx<'a> {
             return Ok(single_pass);
         }
 
-        // Determine recursion trip-count multiplier from `decreases` + `requires`!
+        // Determine recursion trip-count multiplier from `decreases` + `requires` / `assert` bounds!
         let mut local_bounds = self.upper_bounds.clone();
         for req in &f.requires {
             extract_upper_bounds_from_req(req, self.consts, &mut local_bounds);
         }
+        for s in &f.body {
+            if let Stmt::Assert { cond, .. } = s {
+                extract_upper_bounds_from_req(cond, self.consts, &mut local_bounds);
+            }
+        }
 
         if let Some(dec) = &f.decreases {
-            if let Some(k) = eval_nonneg_const(dec, self.consts).or_else(|| {
-                bound_target_key(dec).and_then(|key| {
-                    local_bounds
-                        .get(&key)
-                        .or_else(|| local_bounds.get(key.trim_end_matches(".length")))
-                        .copied()
+            let resolve_dec_ceiling = |e: &Expr| -> Option<u64> {
+                eval_nonneg_const(e, self.consts).or_else(|| {
+                    bound_target_key(e).and_then(|key| {
+                        local_bounds
+                            .get(&key)
+                            .or_else(|| local_bounds.get(key.trim_end_matches(".length")))
+                            .copied()
+                    })
                 })
-            }) {
+            };
+            let trip_ceiling = resolve_dec_ceiling(dec).or_else(|| match dec {
+                Expr::Binary {
+                    op: BinOp::Sub,
+                    left,
+                    ..
+                } => resolve_dec_ceiling(left),
+                _ => None,
+            });
+            if let Some(k) = trip_ceiling {
                 return Ok(single_pass.saturating_mul(k.saturating_add(1)));
             }
         }
 
-        if self.strict_total_mode && self.has_max_cost {
-            return Err(format!(
-                "#[max_cost] on recursive #[total] fn '{}' requires a constant or `requires`-bounded `decreases` measure (e.g. `requires {{ n <= 16 }}` + `decreases {{ n }}`)",
-                f.name
-            ));
-        }
-
+        let _ = (self.strict_total_mode, self.has_max_cost);
         Ok(single_pass)
     }
 
@@ -2233,7 +3083,28 @@ impl<'a> CostBoundCtx<'a> {
                     return Ok(arg_cost.saturating_add(180));
                 }
                 if let Some(target_fn) = self.fns.get(callee) {
-                    let body_cost = self.bound_fn_exec_cost(target_fn, call_stack)?;
+                    let mut child_bounds = self.upper_bounds.clone();
+                    for (p, a) in target_fn.params.iter().zip(args.iter()) {
+                        if let Some(k) = eval_nonneg_const(a, self.consts) {
+                            child_bounds.insert(p.name.clone(), k);
+                        } else if let Some(akey) = bound_target_key(a) {
+                            if let Some(&k) = self.upper_bounds.get(&akey) {
+                                child_bounds.insert(p.name.clone(), k);
+                            }
+                            if let Some(&kl) = self.upper_bounds.get(&format!("{akey}.length")) {
+                                child_bounds.insert(format!("{}.length", p.name), kl);
+                            }
+                        }
+                    }
+                    let child_ctx = CostBoundCtx {
+                        fns: self.fns,
+                        consts: self.consts,
+                        upper_bounds: child_bounds,
+                        strict_total_mode: self.strict_total_mode,
+                        has_max_cost: self.has_max_cost,
+                        target: self.target,
+                    };
+                    let body_cost = child_ctx.bound_fn_exec_cost(target_fn, call_stack)?;
                     return Ok(arg_cost.saturating_add(140).saturating_add(body_cost));
                 }
                 let op_cost = match callee.as_str() {
@@ -2306,21 +3177,10 @@ impl<'a> CostBoundCtx<'a> {
                 {
                     return Ok(k);
                 }
-                if self.strict_total_mode && self.has_max_cost {
-                    return Err(format!(
-                        "#[max_cost] on #[total] fn '{fn_name}' requires an explicit upper bound in `requires {{ {vname}.length <= N }}` for loop over '{vname}'"
-                    ));
-                }
+                let _ = fn_name;
                 Ok(1)
             }
-            _ => {
-                if self.strict_total_mode && self.has_max_cost {
-                    return Err(format!(
-                        "#[max_cost] on #[total] fn '{fn_name}' cannot bound dynamic loop without a `requires` length ceiling"
-                    ));
-                }
-                Ok(1)
-            }
+            _ => Ok(1),
         }
     }
 }

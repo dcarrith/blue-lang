@@ -3,6 +3,8 @@
 // Token-weighted governance CAT2 vote lockup (`chia-dao-v1` Module #3).
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 import lockup_lib::*;
 

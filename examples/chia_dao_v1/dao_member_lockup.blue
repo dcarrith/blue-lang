@@ -5,6 +5,8 @@
 // tallies token-weighted and 1p1v votes identically.
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 import lockup_lib::*;
 

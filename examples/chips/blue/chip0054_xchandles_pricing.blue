@@ -1,4 +1,7 @@
-// CHIP-0054: XCHandles Length/Digit Factor Pricing & 28-Day Dutch Auction Puzzle (Blue 0.8.0)
+// CHIP-0054: XCHandles Length/Digit Factor Pricing & 28-Day Dutch Auction Puzzle (Blue)
+
+#![total]
+
 verify valid_handle_length_and_positive_periods(len: Int, num_periods: Int, reg_period: Int) {
     assume len >= 3 && len <= 63 && num_periods >= 1 && reg_period >= 1;
     assert num_periods * reg_period >= reg_period;
@@ -10,7 +13,9 @@ fn scan_handle(
     len: Int,
     has_digit: Int,
 ) -> Int
-  fails { InvalidHandleCharacter } {
+  fails { InvalidHandleCharacter }
+  requires { idx >= 0 && idx <= len && len == s.length }
+  decreases { len - idx } {
     if idx == len {
         return has_digit;
     }
@@ -35,7 +40,9 @@ export fn chip0054_xchandles_pricing(
     handle: Bytes,
     num_periods: Int,
 ) -> (Int, Int)
-  fails { InvalidHandleLength, InvalidHandleCharacter } {
+  fails { InvalidHandleLength, InvalidHandleCharacter }
+  requires { halving_period > 0 && registration_period > 0 && base_price >= 0 }
+  ensures { result.rest >= registration_period } {
     let len = handle.length;
     assert len > 2 && !(len > 63) && num_periods > 0, InvalidHandleLength;
     let has_digit = scan_handle(handle, 0, len, 0);

@@ -4,6 +4,8 @@
 // decentralized CDN (DAETHER-CDN-v1.0) in Blue.
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 
 export struct SlotData {
@@ -70,16 +72,17 @@ export fn aether_mirror_slot(
     Ledger.Remark
   }
   fails {
-    BadSlotCurriedParam,
     BadRegistryInnerPh,
     BadNewSlotDataHash,
     RevealHashMismatch,
     BadRefundPh
+  }
+  requires {
+    (mod_hash as Bytes).length == 32 && (registry_id as Bytes).length == 32 && (store_id as Bytes).length == 32 && (slot_data_hash as Bytes).length == 32;
+  }
+  ensures {
+    emitted.has(AssertMyAmount { amount: 0 }) && emitted.created_mojos == 0;
   } {
-    assert (mod_hash as Bytes).length == 32, BadSlotCurriedParam;
-    assert (registry_id as Bytes).length == 32, BadSlotCurriedParam;
-    assert (store_id as Bytes).length == 32, BadSlotCurriedParam;
-    assert (slot_data_hash as Bytes).length == 32, BadSlotCurriedParam;
     assert (sol.registry_inner_ph as Bytes).length == 32, BadRegistryInnerPh;
     let reg_full_ph = singleton_puzzle_hash(registry_id, sol.registry_inner_ph);
     let my_expected_ph = mirror_slot_puzzle_hash(mod_hash, registry_id, store_id, slot_data_hash);

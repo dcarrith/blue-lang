@@ -1,7 +1,10 @@
 // ============================================================================
-// chips_lib.blue — Clean-Room MIT/Apache-2.0 Shared Blue 0.8.0 Helpers
+// chips_lib.blue — Clean-Room MIT/Apache-2.0 Shared Blue Helpers
 // Specifications: CHIP-0050, CHIP-0051, CHIP-0054 (CC0-1.0)
 // ============================================================================
+
+#![total]
+
 export inline const MSG_PUZZLE_TO_PUZZLE: Int = 18;
 export inline const MSG_PUZZLE_TO_COIN: Int = 23;
 export inline const RESERVE_COND_TAG: Int = -42;
@@ -31,6 +34,10 @@ export struct HandleSlotValue {
     counter: Int,
     key_and_neighbors: (Bytes32, HandleNeighbors),
     exp_and_data: (Int, HandleData),
+}
+
+export spec fn valid_bps_share(bps: Int) -> Bool {
+    return bps >= 0 && bps <= BPS_DENOM;
 }
 
 export inline fn slot_puzzle_hash(slot_1st_curry_hash: Bytes32, value_hash: Bytes32) -> Bytes32 {

@@ -5,6 +5,8 @@
 // and treasury relative-quorum reject.
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 
 export inline const STATE_VOTING: Int = 0;
@@ -147,7 +149,8 @@ fn tally(
     conds: List<Condition>,
 ) -> TallyResult
   needs { Msg.Receive }
-  fails { BadVoteChoice } {
+  fails { BadVoteChoice }
+  decreases { records.length } {
     if records is nil {
         return TallyResult { yes_no: (yes, no), abstain, conds };
     }
@@ -188,7 +191,8 @@ fn tally(
 }
 
 fn melt_and_pay(destination: Bytes32, bond: Int, hint: Bytes32) -> List<Condition>
-  needs { Ledger.CreateCoin } {
+  needs { Ledger.CreateCoin }
+  ensures { emitted.count(CreateCoin) == 2 } {
     return [
         CreateCoin { puzzle_hash: destination, amount: SINGLETON_MELT_AMOUNT },
         CreateCoin { puzzle_hash: destination, amount: bond - 1, memos: Memos { value: [hint] } },

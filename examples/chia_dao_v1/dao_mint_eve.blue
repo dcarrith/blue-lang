@@ -5,6 +5,9 @@
 // identity trampoline, Z3 positive-issuance verification, and totality-guided
 // strict `i` lowering.
 // ===========================================================================
+
+#![total]
+
 export struct MintOutput {
     inner_puzzle_hash: Bytes32,
     amount: Int,
@@ -32,7 +35,8 @@ export fn dao_mint_eve(
     tail_solution: Any,
 )
   needs { Ledger.CreateCoin, Cat.RunTail }
-  fails { NonPositiveAmount } {
+  fails { NonPositiveAmount }
+  decreases { outputs.length } {
     if outputs is nil {
         return [RunTailCondition { tail_reveal, tail_solution }];
     }

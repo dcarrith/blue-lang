@@ -1,4 +1,6 @@
-// CHIP-0051: Reward Distributor Pre-Epoch Clawback / Withdraw Incentives Action (Blue 0.8.0)
+// CHIP-0051: Reward Distributor Pre-Epoch Clawback / Withdraw Incentives Action (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -22,7 +24,9 @@ export fn chip0051_rd_withdraw_incentives(
     committed_value: Int,
 ) -> ((Any, DistributorState), List<Condition>)
   needs { Time.Assert, Msg.Receive, Msg.Send, Ledger.CreateCoin }
-  fails { InvalidClawbackAmount } {
+  fails { InvalidClawbackAmount }
+  requires { valid_bps_share(withdrawal_share_bps) }
+  ensures { result.first.rest.reserve_amount <= truths.rest.reserve_amount } {
     let st: DistributorState = truths.rest;
     assert committed_value > 0 && !(committed_value > slot_total_rewards), InvalidClawbackAmount;
     let refund_amt = committed_value * withdrawal_share_bps / BPS_DENOM;

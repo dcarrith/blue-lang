@@ -1,4 +1,7 @@
 // CHIP-0038: Revocable CATs (rCAT) Hidden-Puzzle Revocation Layer (Blue)
+
+#![total]
+
 verify revocation_branch_exclusivity(hidden: Bool) {
     assert hidden == true | hidden == false;
 }
@@ -23,7 +26,8 @@ fn wrap_create_coins(
     hidden_puzzle_hash: Bytes32,
     conditions: List<Condition>,
 ) -> List<Condition>
-  needs { Ledger.CreateCoin } {
+  needs { Ledger.CreateCoin }
+  decreases { conditions.length } {
     if conditions is nil {
         return nil;
     }

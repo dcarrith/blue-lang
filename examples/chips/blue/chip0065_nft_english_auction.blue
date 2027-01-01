@@ -1,5 +1,7 @@
 // CHIP-0065: Anti-Sniping NFT English Auction Bid & Increment Verifier (Blue)
 
+#![total]
+
 import chips_lib;
 
 export struct Bid {
@@ -44,7 +46,13 @@ export fn chip0065_nft_english_auction(
     use_grace: Bool,
 ) -> (AuctionTruth, List<Condition>)
   needs { Announce.Coin, Ledger.CreateCoin, Time.Assert }
-  fails { InvalidAuctionBid } {
+  fails { InvalidAuctionBid }
+  requires {
+    min_bid > 0 && increment_bps >= 0 && buyers_premium_bps >= 0 && royalty_bps >= 0;
+  }
+  ensures {
+    !result.first.state.ended && result.first.state.winning_bid.amount == bid_amount;
+  } {
     let old_amt = truth.state.winning_bid.amount;
     let old_ph = truth.state.winning_bid.puzzle_hash;
     let canon_amt = bid_amount + 0;

@@ -796,7 +796,7 @@ def main() -> None:
         "compilers": {
             "chialisp": "chialisp 0.7.0 (*standard-cl-26*)",
             "rue": "rue 0.13.1",
-            "blue": "Blue 0.9.x (Z3 :rlimit 500000 + Two-Sorted E-Graph)",
+            "blue": "Blue 0.14.1 (Z3 :rlimit 500000 + Relational Translation Proofs + Two-Sorted E-Graph)",
         },
         "vm": "chia_rs run_chia_program (MEMPOOL_MODE, clvmr 0.22.0)",
         "chip_count": len(ordered_chips),

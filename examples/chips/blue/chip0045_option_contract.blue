@@ -1,5 +1,7 @@
 // CHIP-0045: American Put & Call Option Contract Singleton Inner Puzzle (Blue)
 
+#![total]
+
 import chips_lib;
 
 verify option_melt_iff_exercise(melted: Bool, exercised: Bool) {
@@ -33,7 +35,8 @@ fn morph_conditions(
     exercised: Bool,
 ) -> List<Condition>
   needs { Ledger.CreateCoin }
-  fails { ExerciseDelegatedHashMismatch, MeltExerciseAsymmetry } {
+  fails { ExerciseDelegatedHashMismatch, MeltExerciseAsymmetry }
+  decreases { conditions.length } {
     if conditions is nil {
         assert melted == exercised, MeltExerciseAsymmetry;
         return nil;

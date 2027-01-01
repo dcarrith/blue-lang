@@ -1,4 +1,7 @@
 // CHIP-0021: Bidirectional NFT1 Fusion & Defusion Swap Puzzle (Blue)
+
+#![total]
+
 verify reversible_fusion_direction_flip(dir: Int) {
     assume dir == 0 | dir == 1;
     let next_dir = if dir == 0 { 1 } else { 0 };
@@ -22,6 +25,10 @@ export fn chip0021_nft_fusion(
     Announce.Puzzle,
     Coin.AssertCoinId,
     Ledger.CreateCoin
+  }
+  requires { current_direction == 0 || current_direction == 1 }
+  ensures {
+    emitted.has(AssertMyCoinId { coin_id: my_coin_id }) && emitted.count(CreateCoin) == 1 && emitted.created_mojos == 1;
   } {
     let is_fuse = current_direction == 0;
     let required_root = if is_fuse { side_b_root } else { side_a_root };

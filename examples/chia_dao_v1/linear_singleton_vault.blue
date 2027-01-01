@@ -5,6 +5,9 @@
 // control-flow path (either advancing to a new odd-1 inner puzzle hash or
 // executing an authorized `-113` `SINGLETON_MELT_AMOUNT` burn).
 // ===========================================================================
+
+#![total]
+
 verify singleton_amount_is_odd_one(singleton_amt: Int) {
     assume singleton_amt == 1;
     assert singleton_amt > 0;
@@ -18,7 +21,8 @@ export fn linear_singleton_vault(
     lineage: SingletonLineage,
 )
   needs { Sig.AggSigMe, Ledger.CreateCoin }
-  fails { UnknownVaultAction } {
+  fails { UnknownVaultAction }
+  ensures { emitted.count(AggSigMe) == 1 && emitted.count(CreateCoin) == 1 } {
     emit AggSigMe {
         public_key: admin_pubkey,
         message: sha256("blue-singleton-v1" + next_inner_ph),

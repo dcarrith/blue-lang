@@ -1,4 +1,6 @@
-// CHIP-0051: Reward Distributor Commit Future-Epoch Incentives Action (Blue 0.8.0)
+// CHIP-0051: Reward Distributor Commit Future-Epoch Incentives Action (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -22,7 +24,10 @@ export fn chip0051_rd_commit_incentives(
     rewards_to_add: Int,
 ) -> ((Any, DistributorState), List<Condition>)
   needs { Msg.Send, Ledger.CreateCoin, Announce.Puzzle }
-  fails { InvalidCommitment } {
+  fails { InvalidCommitment }
+  ensures {
+    result.first.rest.reserve_amount == truths.rest.reserve_amount + rewards_to_add;
+  } {
     let st: DistributorState = truths.rest;
     assert !(st.epoch_end > slot_epoch_time) && rewards_to_add > 0 && epoch_seconds > 0, InvalidCommitment;
     let old_reward_hash = tree_hash(

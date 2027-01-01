@@ -11,7 +11,7 @@ use blue_hir::{
     compile_module, load_module_with_imports, run_module_tests, synthesize_direct_trace_inputs,
     verify_protocol_directory,
 };
-use blue_lint::{lint_module, LintSeverity};
+use blue_lint::{lint_module_scoped, LintSeverity};
 use blue_migrate::migrate_rue_to_blue;
 use blue_store::{CachedArtifact, IncrementalStore};
 use blue_types::check_module;
@@ -282,20 +282,26 @@ fn cmd_lint(path: &Path, deny_warnings: bool, emit_json: bool) -> Result<(), Str
                 _ => None,
             })
             .collect();
-        for it in &ast.items {
-            if let blue_syntax::Item::Fn(fn_d) = it {
-                if !own_fn_names.contains(&fn_d.name) {
-                    combined_for_caps.items.push(it.clone());
-                }
-            }
-        }
-        let diags: Vec<_> = lint_module(&combined_for_caps)
-            .into_iter()
-            .filter(|d| {
-                // Report diagnostics only on lines belonging to `f` (own items)
-                d.line <= raw_src.lines().count() + 1
+        let own_const_names: std::collections::BTreeSet<String> = own_ast
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                blue_syntax::Item::Const(cd) => Some(cd.name.clone()),
+                _ => None,
             })
             .collect();
+        for it in &ast.items {
+            match it {
+                blue_syntax::Item::Fn(fn_d) if !own_fn_names.contains(&fn_d.name) => {
+                    combined_for_caps.items.push(it.clone());
+                }
+                blue_syntax::Item::Const(cd) if !own_const_names.contains(&cd.name) => {
+                    combined_for_caps.items.push(it.clone());
+                }
+                _ => {}
+            }
+        }
+        let diags = lint_module_scoped(&combined_for_caps, Some(&own_fn_names));
 
         for d in &diags {
             if d.severity == LintSeverity::Warning {

@@ -4,6 +4,8 @@
 // and DID coins owned by the DAO treasury singleton.
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 
 inline const ACTION_TREASURY: Int = 1;
@@ -50,7 +52,8 @@ fn absorb_messages(
     total: Int,
     conds: List<Condition>,
 ) -> AbsorbResult
-  needs { Msg.Send } {
+  needs { Msg.Send }
+  decreases { siblings.length } {
     if siblings is nil {
         return AbsorbResult { total, sends: conds };
     }

@@ -1,4 +1,7 @@
 // CHIP-0037: EIP-712 Ethereum Typed-Data Secp256k1 Wallet (Blue)
+
+#![total]
+
 verify eip712_typed_struct_preimage_bytes(type_len: Int, id_len: Int, ph_len: Int) {
     assume type_len == 32;
     assume id_len == 32;
@@ -19,7 +22,8 @@ export fn chip0037_eip712_wallet(
     delegated_puzzle: fn(...sol: Any) -> List<Condition>,
     delegated_solution: Any,
 ) -> List<Condition>
-  needs { Coin.AssertCoinId } {
+  needs { Coin.AssertCoinId }
+  ensures { emitted.has(AssertMyCoinId { coin_id: my_id }) } {
     keccak256_verify(type_hash + my_id + tree_hash(delegated_puzzle), message_hash);
     keccak256_verify(prefix_and_domain_separator + message_hash, signed_hash);
     secp256k1_verify(pubkey, signed_hash, signature);

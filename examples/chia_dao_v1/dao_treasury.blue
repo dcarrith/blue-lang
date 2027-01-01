@@ -5,6 +5,8 @@
 // relay (`PERM_VAULT` & `PERM_SUPPLY`), genesis bootstrap, and proposal reject.
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 
 inline const ACTION_EXECUTE: Int = 1;
@@ -129,7 +131,8 @@ fn snapshot_walk(
     wlo: Int,
     acc: Int,
 ) -> Int
-  fails { SupplySnapshotUnavailable } {
+  fails { SupplySnapshotUnavailable }
+  decreases { log.length } {
     if log is nil {
         assert !(0 > acc), SupplySnapshotUnavailable;
         return acc;
@@ -145,11 +148,13 @@ fn snapshot_walk(
 }
 
 fn supply_at(log: List<SupplyBucket>, s: Int, g: Int) -> Int
-  fails { SupplySnapshotUnavailable } {
+  fails { SupplySnapshotUnavailable }
+  requires { g > 0 } {
     return snapshot_walk(log, s / g, (s - SUPPLY_SLACK_BLOCKS) / g, -1);
 }
 
-fn prune_log(log: List<SupplyBucket>, cutoff: Int) -> List<SupplyBucket> {
+fn prune_log(log: List<SupplyBucket>, cutoff: Int) -> List<SupplyBucket>
+  decreases { log.length } {
     if log is nil {
         return nil;
     }
@@ -168,7 +173,8 @@ fn log_update(
     tail_conds: List<Condition>,
 ) -> LogUpdateResult
   needs { Time.Assert }
-  fails { BadSupplyUpdate } {
+  fails { BadSupplyUpdate }
+  requires { max_lock >= 0 } {
     assert !(log is nil), BadSupplyUpdate;
     let g = 1 + max_lock / LOG_BUCKETS;
     let last = log.first;
@@ -205,7 +211,8 @@ fn maybe_log_update(
     tail_conds: List<Condition>,
 ) -> LogUpdateResult
   needs { Time.Assert }
-  fails { BadSupplyUpdate } {
+  fails { BadSupplyUpdate }
+  requires { max_lock >= 0 } {
     if delta != 0 {
         return log_update(
             log,
@@ -238,7 +245,8 @@ fn filter_payload(conds: List<Condition>) -> List<Condition>
     ForbiddenPayloadCondition,
     SupplyMessagesMustUseSupplyOps,
     CreateCoinForbiddenInPayload
-  } {
+  }
+  decreases { conds.length } {
     if conds is nil {
         return nil;
     }
@@ -275,7 +283,8 @@ fn supply_messages(
     conds: List<Condition>,
 ) -> SupplyFoldResult
   needs { Msg.Send }
-  fails { BadSupplyOp } {
+  fails { BadSupplyOp }
+  decreases { ops.length } {
     if ops is nil {
         return SupplyFoldResult { delta, conds };
     }
@@ -310,7 +319,8 @@ fn run_payload(
     BadSupplyUpdate,
     ExclusiveUpgradeAndSupply,
     BadNewInnerPh
-  } {
+  }
+  requires { params.max_lock_blocks >= 0 } {
     let sup = supply_messages(
         params.gov_tail_hash,
         params.vault_ph,
@@ -388,7 +398,8 @@ fn relative_quorum(
     turnout: Int,
 ) -> QuorumVerdict
   needs { Time.Assert }
-  fails { SupplySnapshotUnavailable } {
+  fails { SupplySnapshotUnavailable }
+  requires { max_lock_blocks >= 0 } {
     let s_eff = max2(voting_start, voting_end - max_lock_blocks);
     let snapshot = supply_at(supply_log, s_eff, 1 + max_lock_blocks / LOG_BUCKETS);
     return QuorumVerdict {
@@ -423,7 +434,8 @@ fn governance_execute(
     BadNewInnerPh,
     SupplySnapshotUnavailable,
     RelativeQuorumNotMet
-  } {
+  }
+  requires { params.max_lock_blocks >= 0 } {
     let exec_hash = tree_hash(args.payload);
     let prop_ph = queued_proposal_ph(
         params.proposal_mod_hash,
@@ -477,7 +489,8 @@ fn governance_reject(
     args: RejectArgs,
 ) -> List<Condition>
   needs { Coin.AssertAmount, Time.Assert, Msg.Send, Ledger.CreateCoin }
-  fails { NoRelativeQuorumToFail, SupplySnapshotUnavailable, RelativeQuorumMet } {
+  fails { NoRelativeQuorumToFail, SupplySnapshotUnavailable, RelativeQuorumMet }
+  requires { params.max_lock_blocks >= 0 } {
     assert quorum_bps != 0, NoRelativeQuorumToFail;
     let verdict = relative_quorum(
         params.max_lock_blocks,
@@ -523,7 +536,8 @@ fn governance_reject(
 }
 
 fn module_perms(modules: List<ModulePerm>, module_id: Bytes32) -> Int
-  fails { UnknownTreasuryModule } {
+  fails { UnknownTreasuryModule }
+  decreases { modules.length } {
     assert !(modules is nil), UnknownTreasuryModule;
     if modules.first.module_launcher_id == module_id {
         return modules.first.perms;
@@ -539,7 +553,8 @@ fn relay(
     conds: List<Condition>,
 ) -> SupplyFoldResult
   needs { Msg.Send }
-  fails { LacksVaultPermission, LacksSupplyPermission, BadModuleRequest } {
+  fails { LacksVaultPermission, LacksSupplyPermission, BadModuleRequest }
+  decreases { requests.length } {
     if requests is nil {
         return SupplyFoldResult { delta, conds };
     }
@@ -595,7 +610,8 @@ fn module_relay(
     LacksVaultPermission,
     LacksSupplyPermission,
     BadSupplyUpdate
-  } {
+  }
+  requires { params.max_lock_blocks >= 0 } {
     assert !(args.requests is nil), BadModuleRequest;
     let perms = module_perms(modules, args.module_id);
     let rel = relay(
@@ -671,7 +687,8 @@ export fn dao_treasury(
     BootstrapUnavailable,
     UnknownTreasuryAction,
     AwaitingGenesis
-  } {
+  }
+  requires { params.max_lock_blocks >= 0 } {
     assert valid_quorum_bps(quorum_bps), BadQuorumBps;
     let params_hash = tree_hash(params);
     let head_pair = supply_log as (Any, Any);

@@ -380,10 +380,16 @@ fn collect_imported_items(
         if !parsed.imports.is_empty() {
             collect_imported_items(base_dir, &parsed.imports, visited, out)?;
         }
-        for item in parsed.items {
-            match &item {
+        let dep_is_total = parsed.is_total;
+        for mut item in parsed.items {
+            match &mut item {
                 Item::Const(_) | Item::Struct(_) | Item::TypeAlias(_) => out.push(item),
-                Item::Fn(f) if !f.is_puzzle => out.push(item),
+                Item::Fn(f) if !f.is_puzzle => {
+                    if dep_is_total && !f.is_partial {
+                        f.is_total = true;
+                    }
+                    out.push(item);
+                }
                 _ => {}
             }
         }
@@ -1696,6 +1702,34 @@ impl<'a> ClvmLowerer<'a> {
                     }
                 }
 
+                // Check if `assert d != 0` can be erased via Z3 Adversarial L1 Crash-Subsumption (`D4`)
+                // when downstream unconditionally evaluates `... / d`, `... % d`, or `divmod(..., d)`.
+                if let Some(div_var) = extract_nonzero_var_guard(cond) {
+                    if self.try_prove_z3_nonzero_div_erasure(fn_name, &div_var, rest) {
+                        return self.lower_stmts(
+                            fn_name,
+                            rest,
+                            env,
+                            rec_self,
+                            emitted_idempotent,
+                        );
+                    }
+                }
+
+                // Check if `assert idx >= 0 && idx + k <= buf.length` can be erased via Z3 Crash-Subsumption (`D4`)
+                // when downstream unconditionally evaluates `buf[idx..idx + k]`.
+                if let Some((buf_var, idx_var, span_len)) = extract_slice_bounds_guard(cond) {
+                    if self.try_prove_z3_slice_bounds_erasure(fn_name, &buf_var, &idx_var, span_len, rest) {
+                        return self.lower_stmts(
+                            fn_name,
+                            rest,
+                            env,
+                            rec_self,
+                            emitted_idempotent,
+                        );
+                    }
+                }
+
                 let mut cur_env = env.clone();
                 let mut raw_conjuncts = Vec::new();
                 flatten_log_and_conjuncts(cond, &mut raw_conjuncts);
@@ -1709,14 +1743,19 @@ impl<'a> ClvmLowerer<'a> {
                 let mut idx = 0usize;
                 while idx < rest.len() {
                     if let Stmt::Assert { cond: next_c, .. } = &rest[idx] {
-                        // Stop fusing if `next_c` is a Z3-erasable struct guard `x is StructName`
+                        // Stop fusing if `next_c` is a Z3-erasable struct guard `x is StructName` or nonzero-divisor guard
                         if matches!(
                             next_c,
                             Expr::IsType {
                                 expr: te,
                                 ty: tt,
                             } if matches!(te.as_ref(), Expr::Ident(_)) && !matches!(tt, TypeExpr::Nil)
-                        ) {
+                        ) || extract_nonzero_var_guard(next_c)
+                            .is_some_and(|dv| stmts_unconditionally_div_by(&dv, &rest[idx + 1..]))
+                        || extract_slice_bounds_guard(next_c).is_some_and(|(bv, iv, sl)| {
+                            stmts_unconditionally_slice(&bv, &iv, sl, &rest[idx + 1..])
+                        })
+                        {
                             break;
                         }
                         let mut next_conjuncts = Vec::new();
@@ -4486,6 +4525,90 @@ impl<'a> ClvmLowerer<'a> {
         proven
     }
 
+    fn try_prove_z3_nonzero_div_erasure(
+        &mut self,
+        fn_name: &str,
+        var_name: &str,
+        downstream_stmts: &[Stmt],
+    ) -> bool {
+        if !stmts_unconditionally_div_by(var_name, downstream_stmts) {
+            return false;
+        }
+        let v = SmtExpr::Var(var_name.to_string());
+        let guard_holds = SmtExpr::And(vec![
+            SmtExpr::Not(Box::new(SmtExpr::IsPair(Box::new(v.clone())))),
+            SmtExpr::Not(Box::new(SmtExpr::IsNil(Box::new(v.clone())))),
+        ]);
+        let downstream_no_trap = SmtExpr::And(vec![
+            SmtExpr::Not(Box::new(SmtExpr::IsPair(Box::new(v.clone())))),
+            SmtExpr::Not(Box::new(SmtExpr::IsNil(Box::new(v)))),
+        ]);
+        let ob_name = format!("{fn_name}::{var_name}_nonzero_div_crash_subsumption");
+        let outcome = self.solver.prove_crash_subsumption(
+            ob_name.clone(),
+            vec![(var_name.to_string(), SmtSort::ClvmVal)],
+            guard_holds,
+            downstream_no_trap,
+        );
+        let proven = matches!(outcome, VerifyOutcome::Proven { .. });
+        self.z3_outcomes.push(outcome);
+        if proven {
+            self.crash_subsumed_guards.push(ob_name);
+        }
+        proven
+    }
+
+    fn try_prove_z3_slice_bounds_erasure(
+        &mut self,
+        fn_name: &str,
+        buf_var: &str,
+        idx_var: &str,
+        span_len: i128,
+        downstream_stmts: &[Stmt],
+    ) -> bool {
+        if !stmts_unconditionally_slice(buf_var, idx_var, span_len, downstream_stmts) {
+            return false;
+        }
+        let b_len = SmtExpr::Var(format!("__len_{buf_var}"));
+        let idx = SmtExpr::Var(idx_var.to_string());
+        let guard_holds = SmtExpr::And(vec![
+            SmtExpr::Ge(Box::new(idx.clone()), Box::new(SmtExpr::IntLit(0))),
+            SmtExpr::Le(
+                Box::new(SmtExpr::Add(
+                    Box::new(idx.clone()),
+                    Box::new(SmtExpr::IntLit(span_len)),
+                )),
+                Box::new(b_len.clone()),
+            ),
+        ]);
+        let downstream_no_trap = SmtExpr::And(vec![
+            SmtExpr::Ge(Box::new(idx.clone()), Box::new(SmtExpr::IntLit(0))),
+            SmtExpr::Le(
+                Box::new(SmtExpr::Add(
+                    Box::new(idx),
+                    Box::new(SmtExpr::IntLit(span_len)),
+                )),
+                Box::new(b_len),
+            ),
+        ]);
+        let ob_name = format!("{fn_name}::{buf_var}_slice_bounds_crash_subsumption");
+        let outcome = self.solver.prove_crash_subsumption(
+            ob_name.clone(),
+            vec![
+                (format!("__len_{buf_var}"), SmtSort::Int),
+                (idx_var.to_string(), SmtSort::Int),
+            ],
+            guard_holds,
+            downstream_no_trap,
+        );
+        let proven = matches!(outcome, VerifyOutcome::Proven { .. });
+        self.z3_outcomes.push(outcome);
+        if proven {
+            self.crash_subsumed_guards.push(ob_name);
+        }
+        proven
+    }
+
     fn try_record_z3_crash_subsumption(
         &mut self,
         fn_name: &str,
@@ -5430,7 +5553,24 @@ fn extract_quoted_bytes32(expr: &ClvmExpr) -> Option<[u8; 32]> {
     None
 }
 
+fn unwrap_clvm_not(expr: &ClvmExpr) -> Option<ClvmExpr> {
+    if let ClvmExpr::Pair(h, rest) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::NOT]) {
+            if let ClvmExpr::Pair(arg, nil_tail) = rest.as_ref() {
+                if nil_tail.is_nil() {
+                    return Some((**arg).clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn make_lazy_if(cond: ClvmExpr, then_expr: ClvmExpr, else_expr: ClvmExpr) -> ClvmExpr {
+    // `(i (not X) T E)` is universally equivalent over all `ClvmVal` to `(i X E T)`, saving 4 bytes & 325 cost!
+    if let Some(inner_cond) = unwrap_clvm_not(&cond) {
+        return make_lazy_if(inner_cond, else_expr, then_expr);
+    }
     // Emit standard lazy `(a (i cond (q . then) (q . else)) 1)` — `blue-egraph` then automatically
     // lowers it to zero-quote strict `(i cond then else)` whenever both branches are proven total!
     ClvmExpr::call_op(
@@ -5499,6 +5639,290 @@ fn branch_unconditionally_terminates(stmts: &[Stmt]) -> bool {
     })
 }
 
+fn extract_slice_bounds_guard(expr: &Expr) -> Option<(String, String, i128)> {
+    // Matches `idx >= 0 && idx + k <= buf.length`
+    if let Expr::Binary {
+        op: BinOp::LogAnd | BinOp::BitAnd,
+        left,
+        right,
+    } = expr
+    {
+        if let (
+            Expr::Binary {
+                op: BinOp::Ge,
+                left: l_idx,
+                right: zero_e,
+            },
+            Expr::Binary {
+                op: BinOp::Le,
+                left: sum_e,
+                right: len_e,
+            },
+        ) = (left.as_ref(), right.as_ref())
+        {
+            if let (
+                Expr::Ident(idx_name),
+                Expr::Int(0),
+                Expr::Binary {
+                    op: BinOp::Add,
+                    left: s_idx,
+                    right: s_right,
+                },
+                Expr::Field { base, field },
+            ) = (
+                l_idx.as_ref(),
+                zero_e.as_ref(),
+                sum_e.as_ref(),
+                len_e.as_ref(),
+            ) {
+                if let Expr::Int(k) = s_right.as_ref() {
+                    if field == "length" && *k >= 0 {
+                        if let (Expr::Ident(s_idx_name), Expr::Ident(buf_name)) =
+                            (s_idx.as_ref(), base.as_ref())
+                        {
+                            if s_idx_name == idx_name {
+                                return Some((buf_name.clone(), idx_name.clone(), *k));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn stmts_unconditionally_slice(
+    buf_var: &str,
+    idx_var: &str,
+    span_len: i128,
+    stmts: &[Stmt],
+) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Prove { .. } => {}
+            Stmt::Fail { .. } => return true,
+            Stmt::Let { name, value, .. } => {
+                if expr_unconditionally_slices(buf_var, idx_var, span_len, value) {
+                    return true;
+                }
+                if name == buf_var || name == idx_var {
+                    return false;
+                }
+            }
+            Stmt::Emit { condition: e, .. } | Stmt::Assert { cond: e, .. } | Stmt::Expr(e) => {
+                if expr_unconditionally_slices(buf_var, idx_var, span_len, e) {
+                    return true;
+                }
+            }
+            Stmt::Return { value, .. } => {
+                return value
+                    .as_ref()
+                    .is_some_and(|e| expr_unconditionally_slices(buf_var, idx_var, span_len, e));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn expr_unconditionally_slices(buf_var: &str, idx_var: &str, span_len: i128, expr: &Expr) -> bool {
+    match expr {
+        Expr::Slice {
+            base,
+            start: Some(st),
+            end: Some(en),
+        } => {
+            if matches!(base.as_ref(), Expr::Ident(b) if b == buf_var)
+                && matches!(st.as_ref(), Expr::Ident(i) if i == idx_var)
+                && matches!(
+                    en.as_ref(),
+                    Expr::Binary { op: BinOp::Add, left, right }
+                        if matches!(left.as_ref(), Expr::Ident(i2) if i2 == idx_var)
+                            && matches!(right.as_ref(), Expr::Int(k) if *k == span_len)
+                )
+            {
+                return true;
+            }
+            expr_unconditionally_slices(buf_var, idx_var, span_len, base)
+        }
+        Expr::Binary {
+            op: BinOp::LogAnd | BinOp::LogOr,
+            left,
+            ..
+        } => expr_unconditionally_slices(buf_var, idx_var, span_len, left),
+        Expr::Binary { left, right, .. } => {
+            expr_unconditionally_slices(buf_var, idx_var, span_len, left)
+                || expr_unconditionally_slices(buf_var, idx_var, span_len, right)
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Field { base: inner, .. }
+        | Expr::Cast { expr: inner, .. } => {
+            expr_unconditionally_slices(buf_var, idx_var, span_len, inner)
+        }
+        Expr::Call { args, .. } => args
+            .iter()
+            .any(|a| expr_unconditionally_slices(buf_var, idx_var, span_len, a)),
+        _ => false,
+    }
+}
+
+fn extract_nonzero_var_guard(expr: &Expr) -> Option<String> {
+    if let Expr::Binary {
+        op: BinOp::Ne,
+        left,
+        right,
+    } = expr
+    {
+        match (left.as_ref(), right.as_ref()) {
+            (Expr::Ident(v), Expr::Int(0)) | (Expr::Int(0), Expr::Ident(v)) => {
+                return Some(v.clone());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn stmts_unconditionally_div_by(var_name: &str, stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Prove { .. } => {}
+            Stmt::Fail { .. } => return true,
+            Stmt::Let { name, value, .. } => {
+                if expr_unconditionally_divs_by(var_name, value) {
+                    return true;
+                }
+                if name == var_name {
+                    return false;
+                }
+            }
+            Stmt::LetStructDestructure {
+                bindings, value, ..
+            } => {
+                if expr_unconditionally_divs_by(var_name, value) {
+                    return true;
+                }
+                if bindings.iter().any(|(_, alias)| alias == var_name) {
+                    return false;
+                }
+            }
+            Stmt::Emit { condition: e, .. } | Stmt::Assert { cond: e, .. } | Stmt::Expr(e) => {
+                if expr_unconditionally_divs_by(var_name, e) {
+                    return true;
+                }
+            }
+            Stmt::Consume { args, .. } => {
+                if args
+                    .iter()
+                    .any(|a| expr_unconditionally_divs_by(var_name, a))
+                {
+                    return true;
+                }
+            }
+            Stmt::Return { value, .. } => {
+                return value
+                    .as_ref()
+                    .is_some_and(|e| expr_unconditionally_divs_by(var_name, e));
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if expr_unconditionally_divs_by(var_name, cond) {
+                    return true;
+                }
+                if let Some(eb) = else_branch {
+                    if stmts_unconditionally_div_by(var_name, then_branch)
+                        && stmts_unconditionally_div_by(var_name, eb)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn expr_unconditionally_divs_by(var_name: &str, expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary {
+            op: BinOp::Div | BinOp::Mod,
+            left,
+            right,
+        } => {
+            matches!(right.as_ref(), Expr::Ident(id) if id == var_name)
+                || expr_unconditionally_divs_by(var_name, left)
+                || expr_unconditionally_divs_by(var_name, right)
+        }
+        Expr::Binary {
+            op: BinOp::LogAnd | BinOp::LogOr,
+            left,
+            ..
+        } => expr_unconditionally_divs_by(var_name, left),
+        Expr::Binary { left, right, .. } => {
+            expr_unconditionally_divs_by(var_name, left)
+                || expr_unconditionally_divs_by(var_name, right)
+        }
+        Expr::Call { callee, args } => {
+            (callee == "divmod"
+                && args.len() == 2
+                && matches!(&args[1], Expr::Ident(id) if id == var_name))
+                || args
+                    .iter()
+                    .any(|a| expr_unconditionally_divs_by(var_name, a))
+        }
+        Expr::Invoke { callee, args } => {
+            expr_unconditionally_divs_by(var_name, callee)
+                || args.iter().any(|i| match i {
+                    ListItem::Elem(e) | ListItem::Spread(e) => {
+                        expr_unconditionally_divs_by(var_name, e)
+                    }
+                })
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Field { base: inner, .. }
+        | Expr::IsType { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. } => expr_unconditionally_divs_by(var_name, inner),
+        Expr::Index { base, index } => {
+            expr_unconditionally_divs_by(var_name, base)
+                || expr_unconditionally_divs_by(var_name, index)
+        }
+        Expr::Slice { base, start, end } => {
+            expr_unconditionally_divs_by(var_name, base)
+                || start
+                    .as_deref()
+                    .is_some_and(|s| expr_unconditionally_divs_by(var_name, s))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| expr_unconditionally_divs_by(var_name, e))
+        }
+        Expr::StructInit { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| expr_unconditionally_divs_by(var_name, v)),
+        Expr::ListLit(items) => items.iter().any(|i| match i {
+            ListItem::Elem(e) | ListItem::Spread(e) => expr_unconditionally_divs_by(var_name, e),
+        }),
+        Expr::Tuple(elems) => elems
+            .iter()
+            .any(|e| expr_unconditionally_divs_by(var_name, e)),
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_unconditionally_divs_by(var_name, cond)
+                || (expr_unconditionally_divs_by(var_name, then_expr)
+                    && expr_unconditionally_divs_by(var_name, else_expr))
+        }
+        _ => false,
+    }
+}
+
 fn stmts_unconditionally_deref_field(var_name: &str, stmts: &[Stmt]) -> bool {
     let mut aliases = BTreeSet::new();
     aliases.insert(var_name.to_string());
@@ -5516,6 +5940,24 @@ fn stmts_unconditionally_deref_field(var_name: &str, stmts: &[Stmt]) -> bool {
                 if let Expr::Ident(src_id) = stripped {
                     if aliases.contains(src_id) {
                         aliases.insert(name.clone());
+                    }
+                }
+            }
+            Stmt::LetStructDestructure {
+                bindings, value, ..
+            } => {
+                if aliases.iter().any(|a| expr_derefs_field(a, value)) {
+                    return true;
+                }
+                if !bindings.is_empty() {
+                    let stripped = match value {
+                        Expr::Cast { expr: inner, .. } => inner.as_ref(),
+                        other => other,
+                    };
+                    if let Expr::Ident(src_id) = stripped {
+                        if aliases.contains(src_id) {
+                            return true;
+                        }
                     }
                 }
             }

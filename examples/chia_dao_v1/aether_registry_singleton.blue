@@ -4,6 +4,8 @@
 // CDN (DAETHER-CDN-v1.0) in Blue.
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 import aether_mirror_slot::*;
 
@@ -93,7 +95,8 @@ fn registry_inner_ph(
 }
 
 fn fold_action_proof(cur: Bytes32, proof: List<MerkleStep>) -> Bytes32
-  fails { BadActionMerkleSibling } {
+  fails { BadActionMerkleSibling }
+  decreases { proof.length } {
     if proof is nil {
         return cur;
     }
@@ -172,6 +175,9 @@ export fn aether_registry_singleton(
     InvalidHeartbeatArgs,
     UnknownRegistryAction,
     InvalidEvictArgs
+  }
+  requires {
+    config.min_bond_mojos > 0 && config.min_lease_seconds > 0 && active_slots >= 0 && total_bonded_aeth >= 0;
   } {
     assert is_canonical_int(sol.my_amount) && sol.my_amount % 2 == 1, OddSingletonAmountRequired;
     assert is_canonical_int(sol.action_id), NonCanonicalActionId;

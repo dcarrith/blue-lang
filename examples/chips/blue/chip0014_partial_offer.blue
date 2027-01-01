@@ -1,7 +1,11 @@
 // CHIP-0014: Pro-Rata Partial & Expiring Offer (Blue)
+
+#![total]
+
 export struct Precisions {
     price_precision: Int,
     ...precision: Int,
+    ghost positive_precision: { precision > 0 },
 }
 
 export struct CoinProof {
@@ -45,7 +49,8 @@ export fn chip0014_partial_offer(
     Ledger.CreateCoin,
     Ledger.Remark
   }
-  fails { OtherAssetAmountTooSmall } {
+  fails { OtherAssetAmountTooSmall }
+  requires { precisions.precision > 0 && precisions.price_precision >= 0 } {
     assert other_asset_amount > min_other_asset_amount_minus_one, OtherAssetAmountTooSmall;
     emit AssertPuzzleAnnouncement {
         id: sha256(

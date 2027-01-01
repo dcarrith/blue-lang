@@ -4,6 +4,8 @@
 // escrow (`chia-dao-v1` Module #12) written in Blue with ZERO `unchecked_cast`!
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 
 inline const ACT_RELEASE: Int = 1;
@@ -75,7 +77,8 @@ fn locate(
     prev_amount: Int,
     my_amount: Int,
 ) -> LocatedScheduleState
-  fails { AmountMatchesNoScheduleState } {
+  fails { AmountMatchesNoScheduleState }
+  decreases { schedule.length } {
     assert !(schedule is nil), AmountMatchesNoScheduleState;
     if remaining == my_amount {
         return LocatedScheduleState { idx, prev_amount, suffix: schedule };
@@ -168,7 +171,8 @@ export fn dao_escrow(
     UnauthorizedApprover,
     BadMessageMode,
     UnknownAction
-  } {
+  }
+  ensures { emitted.has(AssertMyAmount { amount: my_amount }) } {
     let arbiter_ok = config.arbiter_id is nil || (config.arbiter_id as Bytes).length == 32;
     let valid_cfg = (config.treasury_id as Bytes).length == 32 && arbiter_ok && (config.beneficiary_ph as Bytes).length == 32 & (config.refund_ph as Bytes).length == 32 & is_canonical_int(config.expiry) & config.expiry > 0;
     assert valid_cfg, MisconfiguredEscrow;

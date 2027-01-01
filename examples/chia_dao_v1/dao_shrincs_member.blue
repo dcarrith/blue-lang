@@ -4,6 +4,8 @@
 // for `dao_council` (Council, Fiduciary Guardian, 1p1v Registrar, and Arbiter).
 // ===========================================================================
 
+#![total]
+
 import shrincs_lib::shrincs_verify;
 
 verify wots_plus_c_target_sum(nibble_sum: Int) {
@@ -26,7 +28,8 @@ export fn dao_shrincs_member(
     BadWotsChecksum,
     BadStatelessSigLength,
     RootMismatch
-  } {
+  }
+  ensures { emitted.count == 1 && emitted.has(AssertMyCoinId { coin_id: my_id }) } {
     assert (delegated_puzzle_hash as Bytes).length == 32 & (my_id as Bytes).length == 32, BadMemberInputs;
     shrincs_verify(public_key, sha256(delegated_puzzle_hash + my_id), signature);
     return [AssertMyCoinId { coin_id: my_id }];

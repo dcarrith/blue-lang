@@ -1,4 +1,7 @@
 // CHIP-0044: Finite-Window Clawback Standard v2 (Blue)
+
+#![total]
+
 verify clawback_v2_disjoint_time_windows(now_sec: Int, exp_sec: Int) {
     assume exp_sec > 0;
     assert !(now_sec < exp_sec & now_sec >= exp_sec);
@@ -16,7 +19,8 @@ export fn chip0044_clawback_v2(
     inner_solution: Any,
 ) -> List<Condition>
   needs { Coin.AssertAmount, Ledger.CreateCoin, Time.Assert }
-  fails { AuthorizedPuzzleMismatch, InvalidClawbackMode } {
+  fails { AuthorizedPuzzleMismatch, InvalidClawbackMode }
+  requires { expiration_seconds > 0 } {
     if mode == 2 {
         emit AssertMyAmount { amount: my_amount };
         emit AssertSecondsAbsolute { seconds: expiration_seconds };

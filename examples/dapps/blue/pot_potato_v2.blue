@@ -9,6 +9,9 @@
 //      and proves pot/royalty invariants in Z3 (`:rlimit 500000`) with zero `unchecked_cast`s.
 // Protocol Attribution: Cameron Cooper (`https://github.com/cameroncooper/pot-potato`, 0BSD)
 // Blue v2 Covenant Upgrade: SPDX-License-Identifier: MIT OR Apache-2.0
+
+#![total]
+
 const PRICE: Int = 1000000000000;
 const ROYALTY: Int = 1000000000;
 const TIME_LOCK: Int = 86400;
@@ -21,6 +24,7 @@ export struct Bag {
     conditions: List<CreateCoin>,
     size: Int,
     amount: Int,
+    ghost bag_invariants: { size >= 0 && amount >= 0 && (size > 0 || conditions.length == 0) },
 }
 
 export struct Potato {
@@ -45,7 +49,9 @@ fn royalty_bag_ph(conds: Any) -> Bytes32
 }
 
 fn increment_amount_if_found(list: List<CreateCoin>, recipient: Bytes32, amount: Int) -> (Bool, List<CreateCoin>)
-  needs { Ledger.CreateCoin } {
+  needs { Ledger.CreateCoin }
+  ensures { !result.first || list.length > 0 }
+  decreases { list.length } {
     if list is nil {
         return (false, nil);
     }
@@ -60,7 +66,13 @@ fn increment_amount_if_found(list: List<CreateCoin>, recipient: Bytes32, amount:
 
 fn add_to_bag(old_bag: Bag, recipient: Bytes32, amount: Int) -> Bag
   needs { Announce.Coin, Ledger.CreateCoin }
-  fails { MalformedBagCollapse } {
+  fails { MalformedBagCollapse }
+  requires {
+    old_bag.size >= 0 && old_bag.size <= MAX_BAG_SIZE && old_bag.amount >= 0 && amount > 0;
+  }
+  ensures {
+    result.size >= 1 && result.size <= MAX_BAG_SIZE && result.amount == old_bag.amount + amount;
+  } {
     let res = increment_amount_if_found(old_bag.conditions, recipient, amount);
     let found = res.first;
     let new_bag_conditions: List<CreateCoin> = if found {
@@ -123,7 +135,11 @@ export fn pot_potato_v2(
     timestamp: Int,
 ) -> List<Condition>
   needs { Announce.Coin, Coin.AssertAmount, Ledger.CreateCoin, Time.Assert }
-  fails { InvalidOwnerHash, MalformedBagCollapse } {
+  fails { InvalidOwnerHash, MalformedBagCollapse }
+  requires {
+    potato.amount >= 0 && potato.royalties.amount >= 0 && potato.royalties.size >= 0 && potato.royalties.size <= MAX_BAG_SIZE;
+  }
+  ensures { emitted.has(AssertMyAmount { amount: potato.amount }) } {
     assert new_owner is Bytes32, InvalidOwnerHash;
     let owner32: Bytes32 = new_owner as Bytes32;
     let next_potato = Potato {

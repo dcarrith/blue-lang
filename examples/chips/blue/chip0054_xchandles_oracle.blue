@@ -1,4 +1,6 @@
-// CHIP-0054: XCHandles On-Chain Handle Resolution Oracle Action (Blue 0.8.0)
+// CHIP-0054: XCHandles On-Chain Handle Resolution Oracle Action (Blue)
+
+#![total]
 
 import chips_lib::*;
 

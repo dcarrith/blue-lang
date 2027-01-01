@@ -1,4 +1,7 @@
-// CHIP-0050: Action Layer Singleton Inner Puzzle (Blue 0.8.0)
+// CHIP-0050: Action Layer Singleton Inner Puzzle (Blue)
+
+#![total]
+
 export struct SelectorProof {
     selector: Any,
     ...proof: (Int, List<Bytes32>) | nil,
@@ -9,7 +12,8 @@ verify merkle_non_empty_actions(action_count: Int) {
     assert action_count > 0;
 }
 
-fn merkle_root_from_proof(leaf_hash: Bytes32, path_bits: Int, siblings: List<Bytes32>) -> Bytes32 {
+fn merkle_root_from_proof(leaf_hash: Bytes32, path_bits: Int, siblings: List<Bytes32>) -> Bytes32
+  decreases { siblings.length } {
     if siblings is nil {
         return leaf_hash;
     }
@@ -21,7 +25,8 @@ fn merkle_root_from_proof(leaf_hash: Bytes32, path_bits: Int, siblings: List<Byt
     return merkle_root_from_proof(next_hash, path_bits >> 1, siblings.rest);
 }
 
-fn contains_selector(sel: Any, seen: List<Any>) -> Bool {
+fn contains_selector(sel: Any, seen: List<Any>) -> Bool
+  decreases { seen.length } {
     if seen is nil {
         return false;
     }
@@ -31,7 +36,8 @@ fn contains_selector(sel: Any, seen: List<Any>) -> Bool {
     return contains_selector(sel, seen.rest);
 }
 
-fn append_conds(xs: List<Any>, ys: List<Any>) -> List<Any> {
+fn append_conds(xs: List<Any>, ys: List<Any>) -> List<Any>
+  decreases { xs.length } {
     if xs is nil {
         return ys;
     }
@@ -48,7 +54,8 @@ fn run_actions(
     st: Any,
     acc_conds: List<Any>,
 ) -> (Any, List<Any>)
-  fails { InvalidMerkleProof, UnverifiedSelector } {
+  fails { InvalidMerkleProof, UnverifiedSelector }
+  decreases { sel_proofs.length } {
     if sel_proofs is nil {
         return (st, acc_conds);
     }

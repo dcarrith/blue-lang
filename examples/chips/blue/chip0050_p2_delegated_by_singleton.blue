@@ -1,4 +1,6 @@
-// CHIP-0050: p2_delegated_by_singleton Reserve & Custody Puzzle (Blue 0.8.0)
+// CHIP-0050: p2_delegated_by_singleton Reserve & Custody Puzzle (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -18,7 +20,8 @@ export fn chip0050_p2_delegated_by_singleton(
     delegated_solution: Any,
 ) -> List<Condition>
   needs { Msg.Receive }
-  fails { InvalidDelegationNonce } {
+  fails { InvalidDelegationNonce }
+  ensures { emitted.count(ReceiveMessage) == 1 } {
     assert nonce > -1, InvalidDelegationNonce;
     let sender_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, singleton_inner_ph);
     return [

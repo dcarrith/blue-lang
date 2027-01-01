@@ -1,10 +1,14 @@
 // CHIP-0043: Meta Inner Puzzle Spec (MIPS) 1-of-N Merkle Custody Vault (Blue)
+
+#![total]
+
 verify mips_1_of_n_threshold(valid_leaves: Int) {
     assume valid_leaves == 1;
     assert valid_leaves >= 1;
 }
 
-fn merkle_up(cur_hash: Bytes32, bits: Int, siblings: List<Bytes32>) -> Bytes32 {
+fn merkle_up(cur_hash: Bytes32, bits: Int, siblings: List<Bytes32>) -> Bytes32
+  decreases { siblings.length } {
     if siblings is nil {
         return cur_hash;
     }

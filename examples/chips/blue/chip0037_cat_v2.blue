@@ -1,4 +1,7 @@
 // CHIP-0037 / CAT2: Chia Asset Token v2 Ring Layer (Blue)
+
+#![total]
+
 export struct CatInfo {
     mod_hash: Bytes32,
     mod_hash_hash: Bytes32,
@@ -77,19 +80,21 @@ inline fn cat_puzzle_hash(cat_info: CatInfo, inner_puzzle_hash: Bytes32) -> Byte
 
 fn morph_conditions(conditions: List<CatCondition>, cat_info: CatInfo) -> Morph
   needs { Ledger.CreateCoin }
-  fails { ForbiddenRingMorphByte } {
+  fails { ForbiddenRingMorphByte }
+  decreases { conditions.length } {
     if conditions is nil {
         return Morph { conditions: nil, sum: 0, tail_info: nil };
     }
     let condition: CatCondition = conditions.first;
     let rest = morph_conditions(conditions.rest, cat_info);
-    if condition is RunTail {
-        return Morph {
-            ...rest,
-            tail_info: TailInfo { tail_puzzle: condition.tail_puzzle, tail_solution: condition.tail_solution },
-        };
-    }
     if condition is CreateCoin {
+        if condition.puzzle_hash is nil & condition.amount == -113 {
+            let rt = condition as RunTail;
+            return Morph {
+                ...rest,
+                tail_info: TailInfo { tail_puzzle: rt.tail_puzzle, tail_solution: rt.tail_solution },
+            };
+        }
         let morphed = CreateCoin { ...condition, puzzle_hash: cat_puzzle_hash(cat_info, condition.puzzle_hash) };
         return Morph {
             conditions: [morphed, ...rest.conditions],
@@ -97,7 +102,7 @@ fn morph_conditions(conditions: List<CatCondition>, cat_info: CatInfo) -> Morph
             tail_info: rest.tail_info,
         };
     }
-    assert !(condition is CreateCoinAnnouncement && condition.message.length == 33 & condition.message[0] == RING_MORPH_BYTE), ForbiddenRingMorphByte;
+    assert !(condition is CreateCoinAnnouncement && condition.message.length == 33 && condition.message[0] == RING_MORPH_BYTE), ForbiddenRingMorphByte;
     return Morph { ...rest, conditions: [condition as Condition, ...rest.conditions] };
 }
 

@@ -1,4 +1,6 @@
-// CHIP-0051: Reward Distributor Initiate Accrued Payout Action (Blue 0.8.0)
+// CHIP-0051: Reward Distributor Initiate Accrued Payout Action (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -20,7 +22,11 @@ export fn chip0051_rd_initiate_payout(
     entry_shares: Int,
 ) -> ((Any, DistributorState), List<Condition>)
   needs { Msg.Send, Ledger.CreateCoin, Announce.Puzzle }
-  fails { BelowPayoutThreshold } {
+  fails { BelowPayoutThreshold }
+  requires { precision > 0 && payout_threshold >= 1 }
+  ensures {
+    result.first.rest.reserve_amount <= truths.rest.reserve_amount - payout_threshold;
+  } {
     let st: DistributorState = truths.rest;
     let qr = divmod(entry_shares * (st.cumulative_payout - entry_initial_cum_payout), precision);
     let payout_amt = qr.first;

@@ -3,7 +3,14 @@
 // port and `p2_delegated_puzzle_or_hidden_puzzle.clsp.hex` run against the same solutions.
 //
 // This port has its own mod hash. Wallets that recognize the standard puzzle by its mod hash
-// need the original bytes, which Blue can link directly once `extern fn` lands (v0.14.0).
+// use the canonical mod hash while Blue ABI drivers verify curried synthetic keys off-chain.
+
+#![total]
+
+spec fn is_delegated_spend(orig: PublicKey | nil) -> Bool {
+    return orig is nil;
+}
+
 #[puzzle]
 export fn p2_delegated_puzzle_or_hidden_puzzle(
     #[curried] synthetic_public_key: PublicKey,
@@ -12,7 +19,10 @@ export fn p2_delegated_puzzle_or_hidden_puzzle(
     solution: Any,
 ) -> List<Condition>
   needs { Sig.AggSigMe }
-  fails { BadHiddenPuzzleReveal } {
+  fails { BadHiddenPuzzleReveal }
+  ensures {
+    !is_delegated_spend(original_public_key) || emitted.count(AggSigMe) == 1;
+  } {
     let conditions = delegated_puzzle(...solution);
 
     // Delegated spend: the synthetic key signs the delegated puzzle's tree hash.

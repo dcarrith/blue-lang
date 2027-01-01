@@ -1,4 +1,7 @@
 // CHIP-0066: DOG Token Anti-Collusion Holder-Change-Exempt Transfer-Fee Layer (Blue)
+
+#![total]
+
 inline const BASIS_POINTS: Int = 10000;
 
 export struct Layer {
@@ -32,7 +35,8 @@ inline fn layer_puzzle_hash(layer: Layer, inner_puzzle_hash: Bytes32) -> Bytes32
 }
 
 fn wrap(layer: Layer, my_inner_puzzle_hash: Bytes32, conditions: List<Condition>) -> Wrapped
-  needs { Ledger.CreateCoin } {
+  needs { Ledger.CreateCoin }
+  decreases { conditions.length } {
     if conditions is nil {
         return Wrapped { conditions: nil, kept: 0 };
     }
@@ -56,7 +60,8 @@ export fn chip0066_dog_transfer_fee(
     my_amount: Int,
     inner_solution: Any,
 ) -> List<Condition>
-  needs { Coin.AssertAmount, Ledger.CreateCoin } {
+  needs { Coin.AssertAmount, Ledger.CreateCoin }
+  requires { fee_basis_points >= 0 && fee_basis_points <= BASIS_POINTS } {
     let layer = Layer {
         mod_hash,
         mod_hash_hash: tree_hash_atom(mod_hash),

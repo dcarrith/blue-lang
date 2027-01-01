@@ -4,6 +4,8 @@
 // helpers for `dao_vote_lockup` (token-weighted) and `dao_member_lockup` (1p1v).
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 
 export struct ActiveVote {
@@ -52,7 +54,10 @@ export fn lockup_vote(
     Msg.Send,
     Ledger.CreateCoin
   }
-  fails { InvalidVote } {
+  fails { InvalidVote }
+  ensures {
+    emitted.created_mojos == args.my_amount && emitted.has(AssertMyAmount { amount: args.my_amount });
+  } {
     let vote_msg = tree_hash_pair(
         tree_hash_atom(args.proposal_id),
         tree_hash_pair(

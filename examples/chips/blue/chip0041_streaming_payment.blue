@@ -1,5 +1,7 @@
 // CHIP-0041: Linear Time-Vesting Streaming Payment Puzzle (Blue)
 
+#![total]
+
 import chips_lib;
 
 verify linear_stream_conservation(my_amount: Int, to_pay: Int) {
@@ -29,7 +31,9 @@ export fn chip0041_streaming_payment(
     Msg.Receive,
     Time.Assert
   }
-  fails { InvalidStreamPayout } {
+  fails { InvalidStreamPayout }
+  requires { end_time > last_payment_time }
+  ensures { emitted.has(AssertMyAmount { amount: my_amount }) } {
     assert to_pay == my_amount * (payment_time - last_payment_time) / (end_time - last_payment_time), InvalidStreamPayout;
     emit AssertMyAmount { amount: my_amount };
     if clawback {

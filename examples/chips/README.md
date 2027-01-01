@@ -1,6 +1,6 @@
 # Chia Ecosystem CHIPs 3-Way & Live `testnet11` Corpus (`36` Puzzles Across `15` CHIP Standards)
 
-Clean-room `MIT OR Apache-2.0` 3-way smart-contract implementations (`108` contracts), `chia_rs` (`MEMPOOL_MODE`, `clvmr 0.22.0`) consensus benchmarks, automated `blue migrate` regression suites, and **live on-chain Chia `testnet11` SpendBundle confirmations** across **Chialisp 26** (`*standard-cl-26*`), **Rue `0.13.1`**, and **Blue `0.10.0`**:
+Clean-room `MIT OR Apache-2.0` 3-way smart-contract implementations (`108` contracts), `chia_rs` (`MEMPOOL_MODE`, `clvmr 0.22.0`) consensus benchmarks, `#![total]` + `v0.14.1` Z3 contract/termination/relational proofs (`36 / 36` `verified_clean`, `0` `BLUE-V001` warnings), automated `blue migrate` regression suites, and **live on-chain Chia `testnet11` SpendBundle confirmations** across **Chialisp 26** (`*standard-cl-26*`), **Rue `0.13.1`**, and **Blue `0.14.1`**:
 
 1. **CHIP-0005 (`1` puzzle):** `chip0005_singleton_top_layer` — Singleton Top Layer v1.1 odd-output lineage & `-113` melt.
 2. **CHIP-0008 (`1` puzzle):** `chip0008_royalty_split` — Proportional NFT royalty & treasury splitter with dust preservation.
@@ -20,16 +20,16 @@ Clean-room `MIT OR Apache-2.0` 3-way smart-contract implementations (`108` contr
 
 ## Verified 3-Way Results (`36 / 36` Clean Sweep, `100%` Spend Output Equivalence)
 
-| CHIP Standard | Puzzles | Chialisp 26 | Rue `0.13.1` | **Blue `0.10.0`** | Blue vs. Rue | Blue vs. Chialisp 26 | Blue Mempool vs. CL26 |
+| CHIP Standard | Puzzles | Chialisp 26 | Rue `0.13.1` | **Blue `0.14.1`** | Blue vs. Rue | Blue vs. Chialisp 26 | Blue Mempool vs. CL26 |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **CHIP-0005 (Singleton v1.1)** | `1` | `976 B` | `791 B` | **`732 B`** | **`-7.46%`** | **`-25.00%`** | **`-24.94%`** |
+| **CHIP-0005 (Singleton v1.1)** | `1` | `976 B` | `791 B` | **`724 B`** | **`-8.47%`** | **`-25.82%`** | **`-25.76%`** |
 | **CHIP-0008 (Royalty Splitter)** | `1` | `325 B` | `283 B` | **`235 B`** | **`-16.96%`** | **`-27.69%`** | **`-27.63%`** |
 | **CHIP-0014 (Partial Offers)** | `1` | `526 B` | `402 B` | **`392 B`** | **`-2.49%`** | **`-25.48%`** | **`-25.53%`** |
 | **CHIP-0021 (NFT1 Fusion)** | `1` | `727 B` | `569 B` | **`529 B`** | **`-7.03%`** | **`-27.24%`** | **`-27.00%`** |
-| **CHIP-0037 (CAT2 & EIP-712 Wallet)** | `3` | `2,013 B` | `1,746 B` | **`1,643 B`** | **`-5.90%`** | **`-18.38%`** | **`-17.42%`** |
+| **CHIP-0037 (CAT2 & EIP-712 Wallet)** | `3` | `2,013 B` | `1,746 B` | **`1,569 B`** | **`-10.14%`** | **`-22.06%`** | **`-20.88%`** |
 | **CHIP-0038 (Revocable CATs / rCAT)** | `1` | `693 B` | `549 B` | **`523 B`** | **`-4.74%`** | **`-24.53%`** | **`-24.37%`** |
 | **CHIP-0041 (Streaming Payments)** | `1` | `663 B` | `531 B` | **`509 B`** | **`-4.14%`** | **`-23.23%`** | **`-23.13%`** |
-| **CHIP-0043 (MIPS Multisig & Passkeys)** | `5` | `2,412 B` | `2,024 B` | **`1,769 B`** | **`-12.60%`** | **`-26.66%`** | **`-24.76%`** |
+| **CHIP-0043 (MIPS Multisig & Passkeys)** | `5` | `2,412 B` | `2,024 B` | **`1,745 B`** | **`-13.78%`** | **`-27.65%`** | **`-25.71%`** |
 | **CHIP-0044 (Clawback Standard v2)** | `1` | `401 B` | `367 B` | **`331 B`** | **`-9.81%`** | **`-17.46%`** | **`-17.38%`** |
 | **CHIP-0045 (Option Contracts)** | `1` | `906 B` | `718 B` | **`604 B`** | **`-15.88%`** | **`-33.33%`** | **`-33.33%`** |
 | **CHIP-0050 (Action Layer & Slots)** | `6` | `3,642 B` | `2,975 B` | **`2,699 B`** | **`-9.28%`** | **`-25.89%`** | **`-25.75%`** |
@@ -37,7 +37,7 @@ Clean-room `MIT OR Apache-2.0` 3-way smart-contract implementations (`108` contr
 | **CHIP-0054 (XCHandles)** | `6` | `6,844 B` | `5,645 B` | **`5,336 B`** | **`-5.47%`** | **`-22.03%`** | **`-21.88%`** |
 | **CHIP-0065 (NFT English Auctions)** | `1` | `745 B` | `488 B` | **`420 B`** | **`-13.93%`** | **`-43.62%`** | **`-43.55%`** |
 | **CHIP-0066 (DOG Token Standard)** | `1` | `1,101 B` | `800 B` | **`797 B`** | **`-0.38%`** | **`-27.61%`** | **`-27.41%`** |
-| **Total (`36 / 36` Individual Wins)** | **`36`** | **`27,369 B`** | **`22,236 B`** | **`20,637 B`** | **`-7.19%`** | **`-24.60%`** | **`-24.23%`** |
+| **Total (`36 / 36` Individual Wins)** | **`36`** | **`27,369 B`** | **`22,236 B`** | **`20,531 B`** | **`-7.67%`** | **`-24.98%`** | **`-24.61%`** |
 
 ## Live Chia `testnet11` On-Chain Confirmation (`36 / 36` Confirmed)
 

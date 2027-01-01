@@ -1,4 +1,6 @@
-// CHIP-0051: Reward Distributor New Epoch Rollover Action (Blue 0.8.0)
+// CHIP-0051: Reward Distributor New Epoch Rollover Action (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -22,7 +24,9 @@ export fn chip0051_rd_new_epoch(
     slot_total_rewards: Int,
 ) -> ((Any, DistributorState), List<Condition>)
   needs { Msg.Send, Ledger.CreateCoin, Announce.Puzzle }
-  fails { EpochNotReady } {
+  fails { EpochNotReady }
+  requires { valid_bps_share(fee_bps) && epoch_seconds > 0 && precision > 0 }
+  ensures { result.first.rest.epoch_end == truths.rest.epoch_end + epoch_seconds } {
     let st: DistributorState = truths.rest;
     assert st.last_update == st.epoch_end && slot_epoch_time == st.epoch_end && slot_total_rewards > -1, EpochNotReady;
     let old_val_hash = tree_hash(

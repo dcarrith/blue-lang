@@ -1,5 +1,7 @@
 // CHIP-0037: Multi-Coin 1-Signature Controller Puzzle (Blue)
 
+#![total]
+
 import chips_lib;
 
 verify controller_msg_mode_commits_puzzle_to_coin(mode: Int) {
@@ -14,7 +16,8 @@ export fn chip0037_multi_coin_controller(
     delegated_puzzle: fn(...sol: Any) -> List<Condition>,
     delegated_solution: Any,
 ) -> List<Condition>
-  needs { Msg.Receive } {
+  needs { Msg.Receive }
+  ensures { emitted.count(ReceiveMessage) == 1 } {
     emit ReceiveMessage {
         mode: MSG_PUZZLE_TO_COIN,
         message: tree_hash(delegated_puzzle),

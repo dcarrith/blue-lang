@@ -1,4 +1,6 @@
-// CHIP-0051: Reward Distributor Continuous Per-Second Sync Action (Blue 0.8.0)
+// CHIP-0051: Reward Distributor Continuous Per-Second Sync Action (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -11,7 +13,8 @@ verify monotonic_sync_clock(last_update: Int, update_time: Int, epoch_end: Int) 
 #[max_cost(6500000)]
 export fn chip0051_rd_sync(truths: (Any, DistributorState), update_time: Int) -> ((Any, DistributorState), List<Condition>)
   needs { Time.Assert, Announce.Puzzle }
-  fails { InvalidSyncTimestamp } {
+  fails { InvalidSyncTimestamp }
+  ensures { result.first.rest.last_update == update_time } {
     let st: DistributorState = truths.rest;
     assert update_time > st.last_update && !(update_time > st.epoch_end), InvalidSyncTimestamp;
     let elapsed = update_time - st.last_update;

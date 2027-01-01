@@ -5,6 +5,9 @@
 // automatic destination-passing `needs` condition fusion, and loop-invariant
 // improper-tail sharing.
 // ===========================================================================
+
+#![total]
+
 export struct PayoutSpec {
     puzzle_hash: Bytes32,
     amount: Int,
@@ -20,7 +23,8 @@ verify no_value_skimming(my_amount: Int, total_paid: Int, remaining: Int) {
 
 fn pay_loop(change_ph: Bytes32, payments: List<PayoutSpec>, remaining: Int) -> List<Condition>
   needs { Ledger.CreateCoin }
-  fails { NonPositiveAmount, InsufficientFunds } {
+  fails { NonPositiveAmount, InsufficientFunds }
+  decreases { payments.length } {
     if payments is nil {
         assert remaining > -1, InsufficientFunds;
         if remaining != 0 {
@@ -46,7 +50,8 @@ export fn dao_vault_payout(
     my_amount: Int,
 )
   needs { Coin.AssertAmount, Ledger.CreateCoin }
-  fails { NonPositiveAmount, InsufficientFunds } {
+  fails { NonPositiveAmount, InsufficientFunds }
+  ensures { emitted.has(AssertMyAmount { amount: my_amount }) } {
     emit AssertMyAmount { amount: my_amount };
     return pay_loop(change_ph, payments, my_amount);
 }

@@ -57,6 +57,11 @@ pub fn migrate_rue_to_blue(rue_src: &str) -> Result<MigrationReport, String> {
             direct_needs.insert(f.name.clone(), needs);
             direct_fails.insert(f.name.clone(), fails);
             call_edges.insert(f.name.clone(), callees);
+            if f.decreases.is_none() {
+                if let Some(dec_expr) = infer_structural_list_decreases(f) {
+                    f.decreases = Some(dec_expr);
+                }
+            }
         } else if let Item::Test(t) = item {
             let mut t_needs = BTreeSet::new();
             let mut t_fails = BTreeSet::new();
@@ -129,6 +134,68 @@ pub fn migrate_rue_to_blue(rue_src: &str) -> Result<MigrationReport, String> {
         inferred_fails: top_fails,
         unchecked_casts_eliminated,
     })
+}
+
+fn infer_structural_list_decreases(f: &FnDecl) -> Option<Expr> {
+    // Check if `f` is self-recursive and recurses strictly on `<list_param>.rest` (or a local alias `let rest = <list_param>.rest;`).
+    let mut rec_calls: Vec<Vec<Expr>> = Vec::new();
+    blue_syntax::walk::visit_stmts(&f.body, &mut |e| {
+        if let Expr::Call { callee, args } = e {
+            if callee == &f.name && args.len() == f.params.len() {
+                rec_calls.push(args.clone());
+            }
+        }
+    });
+    if rec_calls.is_empty() {
+        return None;
+    }
+
+    let mut rest_aliases: BTreeMap<String, String> = BTreeMap::new();
+    for s in &f.body {
+        if let Stmt::Let {
+            name,
+            value: Expr::Field { base, field },
+            ..
+        } = s
+        {
+            if field == "rest" {
+                if let Expr::Ident(p) = base.as_ref() {
+                    rest_aliases.insert(name.clone(), p.clone());
+                }
+            }
+        }
+    }
+
+    for (idx, p) in f.params.iter().enumerate() {
+        if !matches!(p.ty, TypeExpr::List(_)) {
+            continue;
+        }
+        // Require an `if <p> is nil` base-case guard in `f.body`
+        let has_nil_guard = f.body.iter().any(|s| {
+            matches!(
+                s,
+                Stmt::If { cond: Expr::IsType { expr: inner, ty: TypeExpr::Nil }, .. }
+                    if matches!(inner.as_ref(), Expr::Ident(id) if id == &p.name)
+            )
+        });
+        if !has_nil_guard {
+            continue;
+        }
+        let all_step_rest = rec_calls.iter().all(|args| match &args[idx] {
+            Expr::Field { base, field } if field == "rest" => {
+                matches!(base.as_ref(), Expr::Ident(id) if id == &p.name)
+            }
+            Expr::Ident(alias) => rest_aliases.get(alias).is_some_and(|src| src == &p.name),
+            _ => false,
+        });
+        if all_step_rest {
+            return Some(Expr::Field {
+                base: Box::new(Expr::Ident(p.name.clone())),
+                field: "length".to_string(),
+            });
+        }
+    }
+    None
 }
 
 fn parse_curried_doc_hints(src: &str) -> BTreeSet<String> {
@@ -677,8 +744,20 @@ fn render_blue_module(m: &Module) -> String {
                 if f.is_puzzle {
                     out.push_str("#[puzzle]\n");
                 }
+                if f.is_total {
+                    out.push_str("#[total]\n");
+                }
+                if f.is_partial {
+                    out.push_str("#[partial]\n");
+                }
+                if let Some(mc) = f.max_cost {
+                    out.push_str(&format!("#[max_cost({mc})]\n"));
+                }
                 if f.exported {
                     out.push_str("export ");
+                }
+                if f.is_spec {
+                    out.push_str("spec ");
                 }
                 if f.is_inline {
                     out.push_str("inline ");
@@ -695,6 +774,15 @@ fn render_blue_module(m: &Module) -> String {
                 out.push_str(&format!("fn {}({})", f.name, params.join(", ")));
                 if let Some(rt) = &f.ret_ty {
                     out.push_str(&format!(" -> {}", rt.display_name()));
+                }
+                for req in &f.requires {
+                    out.push_str(&format!("\n  requires {{ {} }}", render_expr(req)));
+                }
+                for ens in &f.ensures {
+                    out.push_str(&format!("\n  ensures {{ {} }}", render_expr(ens)));
+                }
+                if let Some(dec) = &f.decreases {
+                    out.push_str(&format!("\n  decreases {{ {} }}", render_expr(dec)));
                 }
                 if !f.needs.is_empty() {
                     out.push_str(&format!("\n  needs {{ {} }}", f.needs.join(", ")));

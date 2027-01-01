@@ -25,6 +25,15 @@ pub struct LintDiagnostic {
 /// Lint a parsed (or import-resolved) Blue `Module` for consensus security, capability least-privilege,
 /// Kraft Depth-6 path cliffs, and redundant CLVM opcodes.
 pub fn lint_module(module: &Module) -> Vec<LintDiagnostic> {
+    lint_module_scoped(module, None)
+}
+
+/// Lint a module while restricting reported per-function diagnostics to `only_fns` when imported
+/// helper items have been merged for transitive capability/constant resolution.
+pub fn lint_module_scoped(
+    module: &Module,
+    only_fns: Option<&BTreeSet<String>>,
+) -> Vec<LintDiagnostic> {
     let mut diags = Vec::new();
 
     // Build function map for transitive capability/call reachability
@@ -41,7 +50,13 @@ pub fn lint_module(module: &Module) -> Vec<LintDiagnostic> {
     for (name, f) in &fn_map {
         let mut caps = BTreeSet::new();
         let mut callees = BTreeSet::new();
-        scan_stmts_caps_and_calls(&f.body, &mut caps, &mut callees, &mut diags);
+        let mut sink = Vec::new();
+        let out_diags = if only_fns.is_none_or(|set| set.contains(name.as_str())) {
+            &mut diags
+        } else {
+            &mut sink
+        };
+        scan_stmts_caps_and_calls(&f.body, &mut caps, &mut callees, out_diags);
         direct_caps.insert(name.clone(), caps);
         call_graph.insert(name.clone(), callees);
     }
@@ -66,6 +81,9 @@ pub fn lint_module(module: &Module) -> Vec<LintDiagnostic> {
 
     for item in &module.items {
         if let Item::Fn(f) = item {
+            if only_fns.is_some_and(|set| !set.contains(&f.name)) {
+                continue;
+            }
             // BLUE-L001: Over-declared capability in `needs { ... }` (Least-Authority violation)
             if let Some(used_caps) = direct_caps.get(&f.name) {
                 for declared in &f.needs {
@@ -138,6 +156,9 @@ pub fn lint_module(module: &Module) -> Vec<LintDiagnostic> {
                             non_zero_consts.insert(cd.name.clone());
                         }
                     }
+                }
+                for req in &f.requires {
+                    collect_nonzero_guards(req, &mut non_zero_consts);
                 }
                 scan_unverified_trap_ops(&f.name, &f.body, f.span, &non_zero_consts, &mut diags);
             }

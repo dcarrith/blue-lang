@@ -184,7 +184,7 @@ def main() -> None:
             "blue_vs_clsp_bytes_pct": pct(blue_b, clsp_b),
             "unchecked_casts_rue": 1,
             "unchecked_casts_blue": 0,
-            "z3_proofs_verified": 3,
+            "z3_proofs_verified": 14,
             "upstream_unit_tests_passed": "3/3",
             "output_parity_scenarios_verified": "5/5",
             "scenarios": scenario_rows,

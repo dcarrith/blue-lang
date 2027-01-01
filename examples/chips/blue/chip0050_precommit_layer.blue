@@ -1,4 +1,6 @@
-// CHIP-0050: Two-Phase Anti-Frontrunning Precommit Layer (Blue 0.8.0)
+// CHIP-0050: Two-Phase Anti-Frontrunning Precommit Layer (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -21,7 +23,11 @@ export fn chip0050_precommit_layer(
     singleton_inner_ph: Bytes32,
 )
   needs { Time.Assert, Coin.AssertAmount, Msg.Receive, Ledger.CreateCoin }
-  fails { InvalidPrecommitSpend } {
+  fails { InvalidPrecommitSpend }
+  requires { relative_block_height >= 0 }
+  ensures {
+    emitted.has(AssertMyAmount { amount: my_amount }) && emitted.count(CreateCoin) == 1 && emitted.created_mojos == my_amount;
+  } {
     assert (mode == 0 || mode == 1) && my_amount > 0, InvalidPrecommitSpend;
     let dest_ph = if mode == 1 { payout_ph } else { refund_ph };
     let sender_ph = singleton_full_ph(singleton_mod_hash, singleton_struct_hash, singleton_inner_ph);

@@ -1,4 +1,6 @@
-// CHIP-0051: Reward Distributor Permissionless CAT/NFT Stake Action (Blue 0.8.0)
+// CHIP-0051: Reward Distributor Permissionless CAT/NFT Stake Action (Blue)
+
+#![total]
 
 import chips_lib::*;
 
@@ -27,7 +29,9 @@ export fn chip0051_rd_stake(
     Msg.Send,
     Msg.Receive
   }
-  fails { NonPositiveStakeShares } {
+  fails { NonPositiveStakeShares }
+  requires { max_second_offset > 0 }
+  ensures { result.first.rest.active_shares > truths.rest.active_shares } {
     let st: DistributorState = truths.rest;
     let cur_eph = if truths.first is nil { 0 } else { truths.first };
     let lock_out = lock_puzzle(cur_eph, custody_ph, ...lock_solution);

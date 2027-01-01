@@ -4,6 +4,8 @@
 // supporting XCH (`""`), CAT2 (`Bytes32`), and NFT1 (`NftAssetSpec`) payouts.
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 import dao_vault_payout::PayoutSpec;
 
@@ -153,7 +155,8 @@ fn update_spent(
     reset: Bool,
     found: Bool,
 ) -> List<Int>
-  fails { AssetHasNoAllowance, AllowanceExceeded } {
+  fails { AssetHasNoAllowance, AllowanceExceeded }
+  decreases { allowances.length } {
     if allowances is nil {
         if found {
             return nil;
@@ -208,6 +211,9 @@ export fn dao_allowance(
     AllowanceExceeded,
     InvalidEpochRoll,
     MisconfiguredAllowance
+  }
+  ensures {
+    emitted.has(AssertMyAmount { amount: 1 }) && emitted.count(CreateCoin) == 1 && emitted.created_mojos == 1;
   } {
     let classified = classify(config.vault_ph, asset, payments);
     let is_roll = !(new_epoch_start is nil);

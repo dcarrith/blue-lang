@@ -4,6 +4,8 @@
 // Module #11) for Sybil-resistant one-member-one-vote (1p1v) DAOs.
 // ===========================================================================
 
+#![total]
+
 import dao_lib::*;
 import dao_mint_eve::MintOutput;
 
@@ -110,7 +112,8 @@ fn fold_path(
     path: List<Bytes32>,
     depth: Int,
 ) -> Bytes32
-  fails { BadMerkleProof } {
+  fails { BadMerkleProof }
+  decreases { path.length } {
     if path is nil {
         if depth == DEPTH {
             return node;
@@ -143,9 +146,8 @@ fn attest(
     sigs: List<Condition>,
 ) -> List<Condition>
   needs { Sig.AggSigUnsafe }
-  fails { MisconfiguredRegistry } {
+  requires { config.issuer_pk is nil || (config.issuer_pk as Bytes).length == 48 } {
     if !(config.issuer_pk is nil) {
-        assert (config.issuer_pk as Bytes).length == 48, MisconfiguredRegistry;
         return [
             AggSigUnsafe {
                 public_key: config.issuer_pk,
@@ -184,12 +186,15 @@ fn process(
   needs { Sig.AggSigUnsafe }
   fails {
     BadMerkleProof,
-    MisconfiguredRegistry,
     InvalidEnroll,
     InvalidRevoke,
     InvalidReenroll,
     UnknownRegistryOp
-  } {
+  }
+  requires {
+    size > 0 && (config.issuer_pk is nil || (config.issuer_pk as Bytes).length == 48);
+  }
+  decreases { ops.length } {
     if ops is nil {
         return ProcessState {
             left: ProcessLeft { root, size, outputs },
