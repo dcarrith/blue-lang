@@ -18,11 +18,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
-authors = ["Cerebreal Labs, Inc.", "Blue Language Contributors"]
+authors = ["Cerebreal Labs, Inc."]
 repository = "https://github.com/dcarrith/blue-lang"
 homepage = "https://proven.blue"
 documentation = "https://learn.proven.blue"

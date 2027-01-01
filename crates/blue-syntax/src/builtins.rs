@@ -76,8 +76,8 @@ pub const BUILTINS: &[BuiltinSpec] = &[
     ),
     spec(
         "tree_hash_atom",
-        "fn tree_hash_atom(value: Bytes) -> Bytes32",
-        &["value: Bytes"],
+        "fn tree_hash_atom(value: Bytes | Int | Bool | nil) -> Bytes32",
+        &["value: Bytes | Int | Bool | nil"],
         "sha256(1, value): the tree hash of an atom.",
         1,
         Some(1),

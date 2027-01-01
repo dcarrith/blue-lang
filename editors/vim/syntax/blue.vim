@@ -1,6 +1,6 @@
 " Vim / Neovim syntax file for Blue (*.blue)
 " Language:    Blue (proven.blue — Daughter of Blood and Rue for Verified Chia Smart Coins)
-" Maintainer:  Cerebreal Labs, Inc. & Blue Language Contributors
+" Maintainer:  Cerebreal Labs, Inc.
 " License:     MIT OR Apache-2.0
 
 if exists("b:current_syntax")

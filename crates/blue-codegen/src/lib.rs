@@ -52,6 +52,28 @@ pub fn generate_rust_driver(cm: &CompiledModule) -> String {
     out.push_str("}\n\n");
 
     out.push_str("impl CurriedParams {\n");
+    if !cm.curried_preconditions.is_empty() {
+        let pre_strs: Vec<String> = cm
+            .curried_preconditions
+            .iter()
+            .map(|s| format!("{s:?}"))
+            .collect();
+        out.push_str(&format!(
+            "    pub const PRECONDITIONS: &'static [&'static str] = &[{}];\n\n",
+            pre_strs.join(", ")
+        ));
+        out.push_str("    pub fn validate_preconditions(&self) -> Result<(), &'static str> {\n");
+        for p in &cm.curried_params {
+            if matches!(&p.ty, TypeExpr::Named(n) if n == "Bytes32") {
+                out.push_str(&format!(
+                    "        if !matches!(&self.{0}, ClvmExpr::Atom(b) if b.len() == 32) {{ return Err(\"curried Bytes32 '{0}' must be 32 bytes\"); }}\n",
+                    p.name
+                ));
+            }
+        }
+        out.push_str("        Ok(())\n");
+        out.push_str("    }\n\n");
+    }
     out.push_str("    pub fn curry_puzzle(&self) -> ClvmExpr {\n");
     if cm.curried_params.is_empty() {
         out.push_str("        puzzle_program()\n");
@@ -137,13 +159,22 @@ pub fn generate_ts_driver(cm: &CompiledModule) -> String {
 
     let needs_ts: Vec<String> = cm.needs.iter().map(|s| format!("\"{s}\"")).collect();
     let fails_ts: Vec<String> = cm.fails.iter().map(|s| format!("\"{s}\"")).collect();
+    let curried_pre_ts: Vec<String> = cm
+        .curried_preconditions
+        .iter()
+        .map(|s| format!("{s:?}"))
+        .collect();
     out.push_str(&format!(
         "export const REQUIRED_NEEDS = [{}] as const;\n",
         needs_ts.join(", ")
     ));
     out.push_str(&format!(
-        "export const DECLARED_FAILS = [{}] as const;\n\n",
+        "export const DECLARED_FAILS = [{}] as const;\n",
         fails_ts.join(", ")
+    ));
+    out.push_str(&format!(
+        "export const CURRIED_PRECONDITIONS = [{}] as const;\n\n",
+        curried_pre_ts.join(", ")
     ));
 
     out.push_str("export type ClvmNode = { kind: \"atom\"; bytes: Uint8Array } | { kind: \"pair\"; first: ClvmNode; rest: ClvmNode };\n\n");
@@ -158,7 +189,7 @@ pub fn generate_ts_driver(cm: &CompiledModule) -> String {
         if s.exported {
             out.push_str(&format!("export interface {} {{\n", s.name));
             for f in &s.fields {
-                if f.fixed_value.is_none() {
+                if !f.is_ghost && f.fixed_value.is_none() {
                     let ts_ty =
                         f.ty.as_ref()
                             .map(map_type_to_ts)
@@ -243,8 +274,11 @@ struct Chip0043AbiManifest {
     puzzle_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_cost_ceiling: Option<u64>,
+    symbolic_max_cost: u64,
     ast_nodes: AstNodeCounts,
     curried_params: Vec<AbiParam>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    curried_preconditions: Vec<String>,
     solution_params: Vec<AbiParam>,
     effects: AbiEffects,
     linear_capabilities_used: Vec<String>,
@@ -275,6 +309,8 @@ struct AbiVerification {
     solver: &'static str,
     deterministic_rlimit: u64,
     soundness_policy: &'static str,
+    verdict_tier: String,
+    axioms: Vec<String>,
     proven_invariants: Vec<String>,
     crash_subsumed_guards_erased: Vec<String>,
     totality_strict_ifs_lowered: usize,
@@ -323,6 +359,7 @@ pub fn generate_chip0043_abi(cm: &CompiledModule) -> Result<String, String> {
         mod_hash: format!("0x{}", cm.mod_hash),
         puzzle_bytes: cm.puzzle_bytes,
         max_cost_ceiling: cm.max_cost,
+        symbolic_max_cost: cm.symbolic_max_cost,
         ast_nodes: AstNodeCounts {
             atoms: cm.atoms_count,
             pairs: cm.pairs_count,
@@ -335,6 +372,7 @@ pub fn generate_chip0043_abi(cm: &CompiledModule) -> Result<String, String> {
                 r#type: p.ty.display_name(),
             })
             .collect(),
+        curried_preconditions: cm.curried_preconditions.clone(),
         solution_params: cm
             .solution_params
             .iter()
@@ -351,7 +389,9 @@ pub fn generate_chip0043_abi(cm: &CompiledModule) -> Result<String, String> {
         formal_verification: AbiVerification {
             solver: "z3-5.1.0",
             deterministic_rlimit: DEFAULT_Z3_RLIMIT,
-            soundness_policy: "adversarial_l1_crash_subsumption_and_translation_validation",
+            soundness_policy: "adversarial_l1_crash_subsumption_and_per_puzzle_relational_translation_validation",
+            verdict_tier: cm.translation_receipt.verdict_tier.clone(),
+            axioms: cm.translation_receipt.axioms.clone(),
             proven_invariants,
             crash_subsumed_guards_erased: cm.crash_subsumed_guards.clone(),
             totality_strict_ifs_lowered: cm.lazy_ifs_lowered,

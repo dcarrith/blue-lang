@@ -16,6 +16,8 @@ pub struct Span {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
+    #[serde(default)]
+    pub is_total: bool,
     pub imports: Vec<String>,
     pub items: Vec<Item>,
 }
@@ -56,6 +58,11 @@ pub struct StructField {
     pub fixed_value: Option<Expr>,
     /// Improper-tail spread field (`...rest: List<T>`), packed directly as the final cons pair's `rest`!
     pub is_rest_spread: bool,
+    /// Zero-byte compile-time Z3 invariant field (`ghost odd: { val % 2 == 1 }`).
+    #[serde(default)]
+    pub is_ghost: bool,
+    #[serde(default)]
+    pub ghost_invariant: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +95,15 @@ pub struct FnDecl {
     pub exported: bool,
     pub is_inline: bool,
     pub is_puzzle: bool,
+    /// Pure compile-time specification helper (`spec fn`) unfolded inside Z3 contracts (`0` CLVM bytes).
+    #[serde(default)]
+    pub is_spec: bool,
+    /// Strict trap-freedom & termination mode (`#[total]` or module `#![total]`).
+    #[serde(default)]
+    pub is_total: bool,
+    /// Explicit opt-out from module-wide `#![total]` (`#[partial]`).
+    #[serde(default)]
+    pub is_partial: bool,
     pub abi: PuzzleAbi,
     pub name: String,
     pub params: Vec<Param>,
@@ -96,6 +112,15 @@ pub struct FnDecl {
     pub needs: Vec<String>,
     /// Blood-style typed error channels (`fails { InsufficientFunds, NonPositiveAmount }`).
     pub fails: Vec<String>,
+    /// Inline Z3 precondition clauses (`requires { ... }`).
+    #[serde(default)]
+    pub requires: Vec<Expr>,
+    /// Inline Z3 postcondition clauses (`ensures { ... }`).
+    #[serde(default)]
+    pub ensures: Vec<Expr>,
+    /// Well-founded non-negative termination measure for recursive `#[total]` functions (`decreases { ... }`).
+    #[serde(default)]
+    pub decreases: Option<Expr>,
     /// Optional compile-time & test-time mempool cost ceiling (`#[max_cost(30_000_000)]`).
     #[serde(default)]
     pub max_cost: Option<u64>,
@@ -179,6 +204,19 @@ pub enum Stmt {
         name: String,
         ty: Option<TypeExpr>,
         value: Expr,
+        span: Span,
+    },
+    /// Module-local struct destructuring (`let MyLinear { field_a, field_b: alias, .. } = expr;`).
+    LetStructDestructure {
+        struct_name: String,
+        bindings: Vec<(String, String)>,
+        allow_omitted: bool,
+        value: Expr,
+        span: Span,
+    },
+    /// Zero-byte inline Z3 cut lemma (`prove! { expr };`).
+    Prove {
+        expr: Expr,
         span: Span,
     },
     /// `emit CreateCoin { puzzle_hash, amount, memos };` (Appends to destination-passing `needs` accumulator!)

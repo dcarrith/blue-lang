@@ -91,10 +91,9 @@ pub fn check_formatted(src: &str) -> Result<bool, String> {
 fn format_module(m: &Module, comments: &mut CommentCursor<'_>, out: &mut String) {
     let first_item_line = m.items.first().map(item_line).unwrap_or(usize::MAX);
 
-    if !m.imports.is_empty() {
+    if m.is_total || !m.imports.is_empty() {
         // Flush file-header banner comments appearing before the first import/item
         let import_cut = first_item_line.saturating_sub(1);
-        // Only flush comments at the very top (starting at line 1..import block)
         let mut header_end = 0usize;
         for c in comments.comments {
             if c.span.line == header_end + 1 || header_end == 0 && c.span.line <= 3 {
@@ -113,10 +112,16 @@ fn format_module(m: &Module, comments: &mut CommentCursor<'_>, out: &mut String)
                 out.push('\n');
             }
         }
+        if m.is_total {
+            out.push_str("#![total]\n");
+            if !m.imports.is_empty() || !m.items.is_empty() {
+                out.push('\n');
+            }
+        }
         for imp in &m.imports {
             out.push_str(&format!("import {imp};\n"));
         }
-        if !m.items.is_empty() {
+        if !m.imports.is_empty() && !m.items.is_empty() {
             out.push('\n');
         }
     }
@@ -193,6 +198,15 @@ fn format_struct(s: &StructDecl, out: &mut String) {
     out.push_str(&format!("struct {} {{\n", s.name));
     for f in &s.fields {
         out.push_str("    ");
+        if f.is_ghost {
+            out.push_str("ghost ");
+            out.push_str(&f.name);
+            if let Some(inv) = &f.ghost_invariant {
+                out.push_str(&format!(": {{ {} }}", format_expr(inv, 4)));
+            }
+            out.push_str(",\n");
+            continue;
+        }
         if f.is_rest_spread {
             out.push_str("...");
         }
@@ -245,9 +259,15 @@ fn format_test(t: &TestDecl, comments: &mut CommentCursor<'_>, out: &mut String)
 }
 
 fn format_fn(f: &FnDecl, comments: &mut CommentCursor<'_>, out: &mut String) {
-    let is_implicit_main_puzzle = f.exported && f.name == "main";
+    let is_implicit_main_puzzle = !f.is_spec && f.exported && f.name == "main";
     if f.is_puzzle && !is_implicit_main_puzzle {
         out.push_str("#[puzzle]\n");
+    }
+    if f.is_total {
+        out.push_str("#[total]\n");
+    }
+    if f.is_partial {
+        out.push_str("#[partial]\n");
     }
     if f.abi == PuzzleAbi::PackedHuffman {
         out.push_str("#[abi(packed)]\n");
@@ -260,6 +280,9 @@ fn format_fn(f: &FnDecl, comments: &mut CommentCursor<'_>, out: &mut String) {
     }
     if f.is_inline {
         out.push_str("inline ");
+    }
+    if f.is_spec {
+        out.push_str("spec ");
     }
     out.push_str(&format!("fn {}(", f.name));
     let ps: Vec<String> = f.params.iter().map(format_param).collect();
@@ -284,9 +307,31 @@ fn format_fn(f: &FnDecl, comments: &mut CommentCursor<'_>, out: &mut String) {
     if !f.fails.is_empty() {
         format_cap_clause("fails", &f.fails, out);
     }
+    if !f.requires.is_empty() {
+        format_contract_clause("requires", &f.requires, out);
+    }
+    if !f.ensures.is_empty() {
+        format_contract_clause("ensures", &f.ensures, out);
+    }
+    if let Some(dec) = &f.decreases {
+        out.push_str(&format!("\n  decreases {{ {} }}", format_expr(dec, 4)));
+    }
     out.push_str(" {\n");
     format_stmts(&f.body, 4, comments, out);
     out.push_str("}\n");
+}
+
+fn format_contract_clause(kw: &str, exprs: &[Expr], out: &mut String) {
+    let rendered: Vec<String> = exprs.iter().map(|e| format_expr(e, 4)).collect();
+    if rendered.len() == 1 && rendered[0].len() <= 68 && !rendered[0].contains('\n') {
+        out.push_str(&format!("\n  {kw} {{ {} }}", rendered[0]));
+    } else {
+        out.push_str(&format!("\n  {kw} {{\n"));
+        for item in &rendered {
+            out.push_str(&format!("    {item};\n"));
+        }
+        out.push_str("  }");
+    }
 }
 
 fn format_cap_clause(kw: &str, items: &[String], out: &mut String) {
@@ -318,6 +363,8 @@ fn format_param(p: &Param) -> String {
 fn stmt_line(s: &Stmt) -> Option<usize> {
     match s {
         Stmt::Let { span, .. }
+        | Stmt::LetStructDestructure { span, .. }
+        | Stmt::Prove { span, .. }
         | Stmt::Emit { span, .. }
         | Stmt::Consume { span, .. }
         | Stmt::Assert { span, .. }
@@ -349,6 +396,39 @@ fn format_stmts(stmts: &[Stmt], indent: usize, comments: &mut CommentCursor<'_>,
                 out.push_str(" = ");
                 out.push_str(&format_expr(value, indent));
                 out.push_str(";\n");
+            }
+            Stmt::LetStructDestructure {
+                struct_name,
+                bindings,
+                allow_omitted,
+                value,
+                ..
+            } => {
+                let mut parts: Vec<String> = bindings
+                    .iter()
+                    .map(|(f, alias)| {
+                        if f == alias {
+                            f.clone()
+                        } else {
+                            format!("{f}: {alias}")
+                        }
+                    })
+                    .collect();
+                if *allow_omitted {
+                    parts.push("..".to_string());
+                }
+                let inner = if parts.is_empty() {
+                    "{}".to_string()
+                } else {
+                    format!("{{ {} }}", parts.join(", "))
+                };
+                out.push_str(&format!(
+                    "{pad}let {struct_name} {inner} = {};\n",
+                    format_expr(value, indent)
+                ));
+            }
+            Stmt::Prove { expr, .. } => {
+                out.push_str(&format!("{pad}prove! {{ {} }};\n", format_expr(expr, indent)));
             }
             Stmt::Emit { condition, .. } => {
                 out.push_str(&format!("{pad}emit {};\n", format_expr(condition, indent)));
@@ -604,6 +684,8 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8, indent: usize) -> String {
                     let vs = format_expr(v, indent + 4);
                     if k == "__spread_base" {
                         format!("...{vs}")
+                    } else if k == "__wildcard_rest" {
+                        "..".to_string()
                     } else if vs == *k {
                         k.clone()
                     } else {
@@ -844,6 +926,7 @@ fn strip_spans_module(m: &Module) -> Module {
     let zero = Span::default();
     let strip_stmts = |stmts: &[Stmt]| -> Vec<Stmt> { strip_spans_stmts(stmts) };
     Module {
+        is_total: m.is_total,
         imports: m.imports.clone(),
         items: m
             .items
@@ -861,6 +944,7 @@ fn strip_spans_module(m: &Module) -> Module {
                         .iter()
                         .map(|f| blue_syntax::StructField {
                             fixed_value: f.fixed_value.as_ref().map(strip_spans_expr),
+                            ghost_invariant: f.ghost_invariant.as_ref().map(strip_spans_expr),
                             ..f.clone()
                         })
                         .collect(),
@@ -893,6 +977,9 @@ fn strip_spans_module(m: &Module) -> Module {
                 }),
                 Item::Fn(f) => Item::Fn(FnDecl {
                     span: zero,
+                    requires: f.requires.iter().map(strip_spans_expr).collect(),
+                    ensures: f.ensures.iter().map(strip_spans_expr).collect(),
+                    decreases: f.decreases.as_ref().map(strip_spans_expr),
                     body: strip_stmts(&f.body),
                     ..f.clone()
                 }),
@@ -912,6 +999,23 @@ fn strip_spans_stmts(stmts: &[Stmt]) -> Vec<Stmt> {
                 name: name.clone(),
                 ty: ty.clone(),
                 value: strip_spans_expr(value),
+                span: zero,
+            },
+            Stmt::LetStructDestructure {
+                struct_name,
+                bindings,
+                allow_omitted,
+                value,
+                ..
+            } => Stmt::LetStructDestructure {
+                struct_name: struct_name.clone(),
+                bindings: bindings.clone(),
+                allow_omitted: *allow_omitted,
+                value: strip_spans_expr(value),
+                span: zero,
+            },
+            Stmt::Prove { expr, .. } => Stmt::Prove {
+                expr: strip_spans_expr(expr),
                 span: zero,
             },
             Stmt::Emit { condition, .. } => Stmt::Emit {
@@ -961,11 +1065,11 @@ fn strip_spans_stmts(stmts: &[Stmt]) -> Vec<Stmt> {
 fn strip_spans_expr(e: &Expr) -> Expr {
     match e {
         Expr::Unary { op, expr: i } => Expr::Unary {
-            op: op.clone(),
+            op: *op,
             expr: Box::new(strip_spans_expr(i)),
         },
         Expr::Binary { op, left, right } => Expr::Binary {
-            op: op.clone(),
+            op: *op,
             left: Box::new(strip_spans_expr(left)),
             right: Box::new(strip_spans_expr(right)),
         },
@@ -1089,5 +1193,49 @@ mod tests {
         assert!(formatted1.contains("// inner guard"));
         let formatted2 = format_source(&formatted1).expect("format pass 2");
         assert_eq!(formatted1, formatted2, "formatter must be 100% idempotent");
+    }
+
+    #[test]
+    fn test_formatter_roundtrips_v014_contracts_ghost_prove_spec_and_total() {
+        let raw = r#"#![total]
+
+export struct OddAmount {
+    val: Int,
+    ghost odd: { val % 2 == 1 },
+}
+
+spec fn is_positive_odd(x: Int) -> Bool {
+    return x > 0 && x % 2 == 1;
+}
+
+#[total]
+fn sum_down(n: Int) -> Int
+  requires { n >= 0 }
+  ensures { result >= 0 }
+  decreases { n } {
+    if n == 0 {
+        return 0;
+    }
+    return n + sum_down(n - 1);
+}
+
+#[puzzle]
+#[max_cost(15000000)]
+export fn pay_odd(#[curried] owner_ph: Bytes32, amt: OddAmount)
+  needs { Ledger.CreateCoin }
+  requires { amt.val > 0 }
+  ensures {
+    emitted.count(CreateCoin) == 1;
+    emitted.created_mojos == amt.val;
+    emitted.has(CreateCoin { puzzle_hash: owner_ph, amount: amt.val, .. });
+  } {
+    let OddAmount { val: v } = amt;
+    prove! { is_positive_odd(v) };
+    emit CreateCoin { puzzle_hash: owner_ph, amount: v, memos: nil };
+}
+"#;
+        let f1 = format_source(raw).expect("format pass 1");
+        let f2 = format_source(&f1).expect("format pass 2");
+        assert_eq!(f1, f2, "v0.14 contract syntax must round-trip idempotently");
     }
 }

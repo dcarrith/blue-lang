@@ -52,7 +52,8 @@ pub enum TokenKind {
     StrLit(String),
 
     // Punctuation & Operators
-    HashBracket, // #[
+    HashBracket,     // #[
+    HashBangBracket, // #![
     LParen,
     RParen,
     LBrace,
@@ -184,6 +185,17 @@ pub fn tokenize_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Comment>), S
             line,
             col: start_col,
         };
+
+        // `#![` inner module attribute opener
+        if b == b'#' && i + 2 < bytes.len() && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            i += 3;
+            col += 3;
+            tokens.push(Token {
+                kind: TokenKind::HashBangBracket,
+                span: make_span(i),
+            });
+            continue;
+        }
 
         // `#[` attribute opener
         if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {

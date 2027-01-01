@@ -22,6 +22,11 @@ pub fn lambda_captures(params: &[Param], body: &Expr, locals: &BTreeSet<String>)
 fn stmts_bind_any(stmts: &[Stmt], names: &BTreeSet<String>) -> bool {
     stmts.iter().any(|s| match s {
         Stmt::Let { name, value, .. } => names.contains(name) || expr_binds_any(value, names),
+        Stmt::LetStructDestructure {
+            bindings, value, ..
+        } => {
+            bindings.iter().any(|(_, alias)| names.contains(alias)) || expr_binds_any(value, names)
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -32,7 +37,8 @@ fn stmts_bind_any(stmts: &[Stmt], names: &BTreeSet<String>) -> bool {
                 || stmts_bind_any(then_branch, names)
                 || else_branch.as_ref().is_some_and(|eb| stmts_bind_any(eb, names))
         }
-        Stmt::Emit { condition: e, .. }
+        Stmt::Prove { expr: e, .. }
+        | Stmt::Emit { condition: e, .. }
         | Stmt::Assert { cond: e, .. }
         | Stmt::Expr(e)
         | Stmt::Return { value: Some(e), .. } => expr_binds_any(e, names),

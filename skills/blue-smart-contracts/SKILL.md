@@ -1,7 +1,7 @@
 ---
 name: blue-smart-contracts
 description: Author, format, lint, test, and compile Chia Blockchain smart coins in Blue (Blood and Rue) with static types, #[curried] puzzle reveals, capability effects, and dual-target Rust/TypeScript drivers.
-version: 0.13.0
+version: 0.14.0
 ---
 
 # Writing Chia Smart Contracts in Blue (`blue-smart-contracts`)
@@ -11,13 +11,15 @@ version: 0.13.0
 ## 1. Canonical `.blue` Module Anatomy
 
 Every deployable smart coin declares:
-1. Optional `import <lib>::*;`, `export const`, `export struct`, and `linear struct` definitions.
-2. Compile-time `verify <theorem>(...) { assume ...; assert ...; }` invariants proven by Z3 (`:rlimit 500000`).
+1. Optional `#![total]` module-level totality header, `import <lib>::*;`, `export const`, `export struct` (with optional zero-byte `ghost` fields and `invariant { ... }`), `spec fn`, and `linear struct` definitions.
+2. Compile-time `verify <theorem>(...) { assume ...; assert ...; }` invariants and inline function contracts (`requires { ... }`, `ensures(ret) { ... }`, `decreases <expr>`, and `prove!(...)` cut lemmas) proven by Z3 (`:rlimit 500000`).
 3. Exactly one `#[puzzle]` entrypoint (`export fn <name>(#[curried] ..., ...)`) annotated with:
-   - `#[curried]` on parameters bound into the coin's `Q_CURRY` puzzle hash (`mod_hash`).
+   - `#[total]` (or module `#![total]`) so `blue lint` (`BLUE-V001`) and Z3 verify zero unguarded arithmetic/slice/projection traps.
+   - `#[curried]` on parameters bound into the coin's `Q_CURRY` puzzle hash (`mod_hash`). Preconditions in `requires { ... }` referencing only `#[curried]` parameters cost `0` on-chain bytes (exported in `<name>.abi.json`), while preconditions on untrusted `solution` inputs automatically emit fail-closed L1 `(x)` guards.
+   - `ensures { ... }` invariants (including `emitted.created_mojos`, `emitted.count`, and `emitted.has(...)` condition observers).
    - `needs { ... }` listing every consensus condition capability the puzzle (or its transitive callees) may emit.
    - `fails { ... }` listing PascalCase revert tags (compiled to 1-byte `(x)` on-chain, saving 12,000 mempool cost units per ASCII error byte).
-   - Optional `#[max_cost(N)]` enforcing a hard mempool cost ceiling (`12,000 * puzzle_bytes + exec_cost`).
+   - Optional `#[max_cost(N)]` enforcing a target-aware symbolic worst-case and concrete mempool cost ceiling (`12,000 * puzzle_bytes + exec_cost`).
 4. Inline `test <name>() { ... }` and `#[should_fail] test <name>() { ... }` blocks executed directly on `clvmr 0.22.0` (`ChiaDialect`).
 
 ```blue
@@ -77,9 +79,10 @@ Always run all five gates before shipping a `.blue` puzzle or SpendBundle protoc
 ```bash
 blue fmt --check path/to/puzzles
 blue lint --deny-warnings path/to/puzzles
+blue verify --no-cache path/to/puzzles
 blue test path/to/puzzles
 blue vp path/to/puzzles
 blue build path/to/puzzle.blue --out-dir dist --opt mempool
 ```
 
-`blue build` emits `<name>.clvm.hex`, `<name>.driver.rs`, zero-dependency `<name>.driver.ts`, `<name>.abi.json` (`blue-chip0043-abi/v2` with embedded Z3 translation proof receipts), and `mod_hashes.json`.
+`blue build` emits `<name>.clvm.hex`, `<name>.driver.rs`, zero-dependency `<name>.driver.ts`, `<name>.abi.json` (`blue-chip0043-abi/v2` with embedded Z3 per-puzzle relational translation proof receipts, `curriedPreconditions`, and AnTT `trustTier` / `axioms` metadata), and `mod_hashes.json`.

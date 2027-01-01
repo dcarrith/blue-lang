@@ -290,7 +290,7 @@ impl ClvmEGraph {
                             if let (Some((lc, le)), Some((rc, re))) =
                                 (best_cost.get(&rl), best_cost.get(&rr))
                             {
-                                let pair_byte = 1u128 * (config.byte_weight as u128);
+                                let pair_byte = config.byte_weight as u128;
                                 let op_exec =
                                     (pair_op_exec_cost(le) as u128) * (config.exec_weight as u128);
                                 Some((
@@ -685,15 +685,13 @@ pub fn collect_evaluated_atoms(expr: &ClvmExpr, out: &mut BTreeSet<u128>) {
 pub fn collect_truthy_dominated_atoms(cond: &ClvmExpr, out: &mut BTreeSet<u128>) {
     collect_evaluated_atoms(cond, out);
     // `(not (l X))` truthy ==> `(l X)` was `()` ==> `X` is an atom!
-    if let Some(inner) = unwrap_not_call(cond) {
-        if let ClvmExpr::Pair(lh, largs) = &inner {
-            if matches!(lh.as_ref(), ClvmExpr::Atom(b) if b == &[op::LISTP]) {
-                if let Some([ClvmExpr::Atom(b)]) = extract_fixed_args::<1>(largs) {
-                    if !b.is_empty() {
-                        let v = decode_clvm_int(b);
-                        if v >= 2 {
-                            out.insert(v as u128);
-                        }
+    if let Some(ClvmExpr::Pair(lh, largs)) = unwrap_not_call(cond) {
+        if matches!(lh.as_ref(), ClvmExpr::Atom(b) if b == &[op::LISTP]) {
+            if let Some([ClvmExpr::Atom(b)]) = extract_fixed_args::<1>(&largs) {
+                if !b.is_empty() {
+                    let v = decode_clvm_int(b);
+                    if v >= 2 {
+                        out.insert(v as u128);
                     }
                 }
             }
@@ -869,6 +867,7 @@ fn unquote(expr: &ClvmExpr) -> Option<ClvmExpr> {
 /// - `7` has `path_first(7) = 11` and `path_rest(7) = 23`! So `(c 11 23)` IS ALGEBRAICALLY `(c (f 7) (r 7)) == 7` (whenever `7` is a pair, which `11` = `(f 7)` ALREADY requires or faults!)!!
 /// - Then `(c 5 7)`: `3` has `path_first(3) = 5` and `path_rest(3) = 7`! So `(c 5 7)` IS ALGEBRAICALLY `3`!!
 /// - Then `(c 2 3)`: `1` has `path_first(1) = 2` and `path_rest(1) = 3`! So `(c 2 3)` IS ALGEBRAICALLY `1`!!
+///
 /// WHOA!! `(c (path_first P) (path_rest P)) ==> P` IS 100% SOUND EVEN WITHOUT ARITY ASSUMPTIONS?!
 /// WAIT A SECOND! CHECK THAT FOR ADVERSARIAL L1 SOUNDNESS (`D4`)!!
 /// Suppose an attacker passes an **atom** at `7` instead of a pair `(tail_reveal . ...)`:
@@ -904,6 +903,104 @@ fn try_collapse_cons_pair(expr: &ClvmExpr, known_pairs: &BTreeSet<u128>) -> Opti
         }
     }
     None
+}
+
+/// Derive pairs guaranteed to exist in the current environment strictly from paths ALREADY
+/// dominated by prior evaluation (never self-justifying a future `(c (f P) (r P))` collapse!).
+fn pairs_from_dominated_paths(dom: &BTreeSet<u128>) -> BTreeSet<u128> {
+    let mut pairs = BTreeSet::new();
+    for &p in dom {
+        if p >= 2 {
+            mark_parent_pairs(p, &mut pairs);
+        }
+    }
+    pairs
+}
+
+fn is_top_level_apply_of_2(expr: &ClvmExpr) -> bool {
+    if let ClvmExpr::Pair(h, r) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([p, _]) = extract_fixed_args::<2>(r) {
+                return matches!(p, ClvmExpr::Atom(b) if b == &[2]);
+            }
+        }
+    }
+    false
+}
+
+/// Intersect `frame_dom` (paths rooted at `3` constructed by `CONS` pairs on entry) with
+/// every recursive self-call `(a 2 (c 2 NEXT_ARGS))` inside `func_body`, so `func_body`
+/// only assumes `CONS`-frame paths that remain invariant across all recursive iterations.
+fn intersect_recursive_self_call_dom(
+    expr: &ClvmExpr,
+    target_self: u128,
+    frame_dom: &mut BTreeSet<u128>,
+) {
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        intersect_recursive_self_call_dom(cond, target_self, frame_dom);
+        if let Some(tb) = unquote(qt) {
+            intersect_recursive_self_call_dom(&tb, target_self, frame_dom);
+        } else {
+            intersect_recursive_self_call_dom(qt, target_self, frame_dom);
+        }
+        if let Some(eb) = unquote(qe) {
+            intersect_recursive_self_call_dom(&eb, target_self, frame_dom);
+        } else {
+            intersect_recursive_self_call_dom(qe, target_self, frame_dom);
+        }
+        return;
+    }
+    if let Some((body, val_e)) = is_open_let_frame(expr) {
+        intersect_recursive_self_call_dom(val_e, target_self, frame_dom);
+        intersect_recursive_self_call_dom(body, rebase_rel_path(target_self, 3), frame_dom);
+        return;
+    }
+    if let Some((loop_body, state_e)) = is_open_loop_trampoline(expr) {
+        intersect_recursive_self_call_dom(state_e, target_self, frame_dom);
+        intersect_recursive_self_call_dom(loop_body, rebase_rel_path(target_self, 7), frame_dom);
+        return;
+    }
+    if let ClvmExpr::Pair(h, r) = expr {
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+            return;
+        }
+        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
+            if let Some([prog, env_arg]) = extract_fixed_args::<2>(r) {
+                if matches!(prog, ClvmExpr::Atom(b) if !b.is_empty() && decode_clvm_int(b) == target_self as i128)
+                {
+                    let mut call_dom = BTreeSet::new();
+                    let mut dummy_atoms = BTreeSet::new();
+                    call_dom.insert(1);
+                    call_dom.insert(2);
+                    call_dom.insert(3);
+                    if let ClvmExpr::Pair(ch, cargs) = env_arg {
+                        if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
+                            if let Some([_self_slot, next_args]) = extract_fixed_args::<2>(cargs) {
+                                record_constructed_frame_paths(
+                                    next_args,
+                                    3,
+                                    &mut call_dom,
+                                    &mut dummy_atoms,
+                                );
+                                intersect_recursive_self_call_dom(
+                                    next_args,
+                                    target_self,
+                                    frame_dom,
+                                );
+                            }
+                        }
+                    }
+                    frame_dom.retain(|p| call_dom.contains(p));
+                    return;
+                }
+            }
+        }
+        let mut cursor = r.as_ref();
+        while let ClvmExpr::Pair(arg, next) = cursor {
+            intersect_recursive_self_call_dom(arg, target_self, frame_dom);
+            cursor = next;
+        }
+    }
 }
 
 /// Collect paths guaranteed to be pairs along EVERY returning (non-raising) execution path of `body`.
@@ -1133,7 +1230,7 @@ pub fn superoptimize_clvm(expr: &ClvmExpr, config: OptConfig) -> (ClvmExpr, Supe
     let mut dom = BTreeSet::new();
     dom.insert(1);
     let dom_atoms = BTreeSet::new();
-    let known_pairs = guaranteed_evaluated_pairs(expr);
+    let known_pairs = pairs_from_dominated_paths(&dom);
     let rewritten = rewrite_recursive(expr, &dom, &dom_atoms, &known_pairs, &mut stats);
 
     // Populate deterministic e-graph with both original and rewritten forms + local algebraic equivalences
@@ -1210,23 +1307,30 @@ fn rewrite_recursive(
                                         &mut inner_dom,
                                         &mut inner_atoms,
                                     );
-                                    // Note: inside recursive `func_body`, a frame slot might mutate to a pair on recursion,
-                                    // so `func_body` uses empty initial `dominated_atoms`, while non-recursive `caller` gets `inner_atoms`!
+                                    // Note: inside recursive `func_body`, a frame slot might mutate on recursion,
+                                    // so `func_body` intersects `inner_dom` across all recursive self-calls and uses
+                                    // empty initial `dominated_atoms`, while non-recursive `caller` gets full `inner_dom`!
+                                    let mut func_dom = inner_dom.clone();
+                                    intersect_recursive_self_call_dom(&func_body, 2, &mut func_dom);
                                     let empty_atoms = BTreeSet::new();
-                                    let func_pairs = guaranteed_evaluated_pairs(&func_body);
+                                    let func_pairs = pairs_from_dominated_paths(&func_dom);
                                     let opt_func = rewrite_recursive(
                                         &func_body,
-                                        &inner_dom,
+                                        &func_dom,
                                         &empty_atoms,
                                         &func_pairs,
                                         stats,
                                     );
-                                    let opt_func_pairs = guaranteed_evaluated_pairs(&opt_func);
+                                    let caller_pairs = if is_top_level_apply_of_2(&caller) {
+                                        guaranteed_evaluated_pairs(&opt_func)
+                                    } else {
+                                        pairs_from_dominated_paths(&inner_dom)
+                                    };
                                     let opt_caller = rewrite_recursive(
                                         &caller,
                                         &inner_dom,
                                         &inner_atoms,
-                                        &opt_func_pairs,
+                                        &caller_pairs,
                                         stats,
                                     );
                                     return ClvmExpr::call_op(
@@ -1283,7 +1387,7 @@ fn rewrite_recursive(
                                 for &a in &val_atoms {
                                     body_atoms.insert((a << 1) | 1);
                                 }
-                                let body_pairs = guaranteed_evaluated_pairs(&caller);
+                                let body_pairs = pairs_from_dominated_paths(&body_dom);
                                 let opt_body = rewrite_recursive(
                                     &caller,
                                     &body_dom,
@@ -1321,7 +1425,7 @@ fn rewrite_recursive(
                             &mut inner_dom,
                             &mut inner_atoms,
                         );
-                        let closed_pairs = guaranteed_evaluated_pairs(&closed_body);
+                        let closed_pairs = pairs_from_dominated_paths(&inner_dom);
                         let opt_closed = rewrite_recursive(
                             &closed_body,
                             &inner_dom,
@@ -1569,6 +1673,8 @@ fn rewrite_recursive(
                 rewrite_recursive(head, dominated_paths, dominated_atoms, known_pairs, stats);
             let mut cur_dom = dominated_paths.clone();
             let mut cur_atoms = dominated_atoms.clone();
+            let mut cur_pairs = known_pairs.clone();
+            cur_pairs.extend(pairs_from_dominated_paths(&cur_dom));
             let requires_atoms = matches!(
                 &opt_head,
                 ClvmExpr::Atom(b) if b.len() == 1 && is_atom_requiring_opcode(b[0])
@@ -1576,9 +1682,10 @@ fn rewrite_recursive(
             let mut items = Vec::new();
             let mut cursor = tail.as_ref();
             while let ClvmExpr::Pair(arg, next) = cursor {
-                let opt_arg = rewrite_recursive(arg, &cur_dom, &cur_atoms, known_pairs, stats);
+                let opt_arg = rewrite_recursive(arg, &cur_dom, &cur_atoms, &cur_pairs, stats);
                 collect_evaluated_paths(&opt_arg, &mut cur_dom);
                 collect_evaluated_atoms(&opt_arg, &mut cur_atoms);
+                cur_pairs.extend(pairs_from_dominated_paths(&cur_dom));
                 if requires_atoms {
                     if let ClvmExpr::Atom(b) = &opt_arg {
                         if !b.is_empty() {
@@ -1900,20 +2007,18 @@ fn is_open_let_frame(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
     // Matches `(a (q . BODY) (c VAL 1))` where `1` passes current open scope into `(r 1)` of `BODY`!
     if let ClvmExpr::Pair(h, args) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
-            if let Some([q_body, env_expr]) = extract_fixed_args::<2>(args) {
-                if let ClvmExpr::Pair(qh, qr) = q_body {
-                    if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
-                        if let ClvmExpr::Pair(ch, cargs) = env_expr {
-                            if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
-                                if let Some([val_expr, tail_one]) = extract_fixed_args::<2>(cargs) {
-                                    if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1])
-                                        && !is_trampoline_caller_a_2_1(qr)
-                                        && !contains_apply_on_path_two(qr)
-                                    {
-                                        return Some((qr.as_ref(), val_expr));
-                                    }
-                                }
-                            }
+            if let Some([ClvmExpr::Pair(qh, qr), ClvmExpr::Pair(ch, cargs)]) =
+                extract_fixed_args::<2>(args)
+            {
+                if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                    && matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                {
+                    if let Some([val_expr, tail_one]) = extract_fixed_args::<2>(cargs) {
+                        if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1])
+                            && !is_trampoline_caller_a_2_1(qr)
+                            && !contains_apply_on_path_two(qr)
+                        {
+                            return Some((qr.as_ref(), val_expr));
                         }
                     }
                 }
@@ -1946,25 +2051,22 @@ fn is_lazy_if_apply(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr, &ClvmExpr)
 fn is_closed_rec_trampoline(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
     if let ClvmExpr::Pair(h, args) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
-            if let Some([q_tramp, env_expr]) = extract_fixed_args::<2>(args) {
-                if let ClvmExpr::Pair(qh, qr) = q_tramp {
-                    if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
-                        && is_trampoline_caller_a_2_1(qr)
+            if let Some([ClvmExpr::Pair(qh, qr), ClvmExpr::Pair(ch, cargs)]) =
+                extract_fixed_args::<2>(args)
+            {
+                if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                    && is_trampoline_caller_a_2_1(qr)
+                    && matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                {
+                    if let Some([ClvmExpr::Pair(rqh, rqr), init_args]) =
+                        extract_fixed_args::<2>(cargs)
                     {
-                        if let ClvmExpr::Pair(ch, cargs) = env_expr {
-                            if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
-                                if let Some([q_rec, init_args]) = extract_fixed_args::<2>(cargs) {
-                                    if let ClvmExpr::Pair(rqh, rqr) = q_rec {
-                                        if matches!(rqh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
-                                            && matches!(rqr.as_ref(), ClvmExpr::Pair(_, _))
-                                            && !matches!(init_args, ClvmExpr::Atom(b) if b == &[1])
-                                            && !is_cons_with_tail_one(init_args)
-                                        {
-                                            return Some((rqr.as_ref(), init_args));
-                                        }
-                                    }
-                                }
-                            }
+                        if matches!(rqh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                            && matches!(rqr.as_ref(), ClvmExpr::Pair(_, _))
+                            && !matches!(init_args, ClvmExpr::Atom(b) if b == &[1])
+                            && !is_cons_with_tail_one(init_args)
+                        {
+                            return Some((rqr.as_ref(), init_args));
                         }
                     }
                 }
@@ -1978,36 +2080,23 @@ fn is_closed_rec_trampoline(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
 fn is_open_loop_trampoline(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
     if let ClvmExpr::Pair(h, args) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
-            if let Some([q_tramp, env_expr]) = extract_fixed_args::<2>(args) {
-                if let ClvmExpr::Pair(qh, qr) = q_tramp {
-                    if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
-                        && is_trampoline_caller_a_2_1(qr)
+            if let Some([ClvmExpr::Pair(qh, qr), ClvmExpr::Pair(ch, cargs)]) =
+                extract_fixed_args::<2>(args)
+            {
+                if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                    && is_trampoline_caller_a_2_1(qr)
+                    && matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                {
+                    if let Some([ClvmExpr::Pair(lqh, lqr), ClvmExpr::Pair(ich, icargs)]) =
+                        extract_fixed_args::<2>(cargs)
                     {
-                        if let ClvmExpr::Pair(ch, cargs) = env_expr {
-                            if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
-                                if let Some([q_loop, init_args]) = extract_fixed_args::<2>(cargs) {
-                                    if let ClvmExpr::Pair(lqh, lqr) = q_loop {
-                                        if matches!(lqh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
-                                            && matches!(lqr.as_ref(), ClvmExpr::Pair(_, _))
-                                        {
-                                            if let ClvmExpr::Pair(ich, icargs) = init_args {
-                                                if matches!(ich.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
-                                                {
-                                                    if let Some([state_expr, tail_one]) =
-                                                        extract_fixed_args::<2>(icargs)
-                                                    {
-                                                        if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1])
-                                                        {
-                                                            return Some((
-                                                                lqr.as_ref(),
-                                                                state_expr,
-                                                            ));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                        if matches!(lqh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                            && matches!(lqr.as_ref(), ClvmExpr::Pair(_, _))
+                            && matches!(ich.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                        {
+                            if let Some([state_expr, tail_one]) = extract_fixed_args::<2>(icargs) {
+                                if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1]) {
+                                    return Some((lqr.as_ref(), state_expr));
                                 }
                             }
                         }
@@ -2029,16 +2118,14 @@ fn is_closed_helper_apply(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
     }
     if let ClvmExpr::Pair(h, args) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
-            if let Some([q_body, frame_expr]) = extract_fixed_args::<2>(args) {
-                if let ClvmExpr::Pair(qh, qr) = q_body {
-                    if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
-                        && matches!(qr.as_ref(), ClvmExpr::Pair(_, _))
-                        && !is_trampoline_caller_a_2_1(qr)
-                        && !matches!(frame_expr, ClvmExpr::Atom(b) if b == &[1])
-                        && !is_cons_with_tail_one(frame_expr)
-                    {
-                        return Some((qr.as_ref(), frame_expr));
-                    }
+            if let Some([ClvmExpr::Pair(qh, qr), frame_expr]) = extract_fixed_args::<2>(args) {
+                if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                    && matches!(qr.as_ref(), ClvmExpr::Pair(_, _))
+                    && !is_trampoline_caller_a_2_1(qr)
+                    && !matches!(frame_expr, ClvmExpr::Atom(b) if b == &[1])
+                    && !is_cons_with_tail_one(frame_expr)
+                {
+                    return Some((qr.as_ref(), frame_expr));
                 }
             }
         }
@@ -2886,48 +2973,46 @@ fn optimize_evaluated_code_post_pool(
                         if is_trampoline_caller_a_4_1(&prog_body) {
                             if let ClvmExpr::Pair(ch, cargs) = env_expr {
                                 if matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS]) {
-                                    if let Some([self_pair, init_args]) =
+                                    if let Some([ClvmExpr::Pair(sch, scargs), init_args]) =
                                         extract_fixed_args::<2>(cargs)
                                     {
-                                        if let ClvmExpr::Pair(sch, scargs) = self_pair {
-                                            if matches!(sch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                                        if matches!(sch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
+                                        {
+                                            if let Some([q_rec, pool_ref]) =
+                                                extract_fixed_args::<2>(scargs)
                                             {
-                                                if let Some([q_rec, pool_ref]) =
-                                                    extract_fixed_args::<2>(scargs)
-                                                {
-                                                    if let Some(rec_body) = unquote(q_rec) {
-                                                        if !q_rec.is_nil() {
-                                                            let opt_rec =
-                                                                optimize_evaluated_code_post_pool(
-                                                                    &rec_body, config, stats,
-                                                                );
-                                                            let opt_init =
-                                                                optimize_evaluated_code_post_pool(
-                                                                    init_args, config, stats,
-                                                                );
-                                                            return ClvmExpr::call_op(
-                                                                op::APPLY,
-                                                                [
-                                                                    prog.clone(),
-                                                                    ClvmExpr::call_op(
-                                                                        op::CONS,
-                                                                        [
-                                                                            ClvmExpr::call_op(
-                                                                                op::CONS,
-                                                                                [
-                                                                                    ClvmExpr::quote(
-                                                                                        opt_rec,
-                                                                                    ),
-                                                                                    pool_ref
-                                                                                        .clone(),
-                                                                                ],
-                                                                            ),
-                                                                            opt_init,
-                                                                        ],
-                                                                    ),
-                                                                ],
+                                                if let Some(rec_body) = unquote(q_rec) {
+                                                    if !q_rec.is_nil() {
+                                                        let opt_rec =
+                                                            optimize_evaluated_code_post_pool(
+                                                                &rec_body, config, stats,
                                                             );
-                                                        }
+                                                        let opt_init =
+                                                            optimize_evaluated_code_post_pool(
+                                                                init_args, config, stats,
+                                                            );
+                                                        return ClvmExpr::call_op(
+                                                            op::APPLY,
+                                                            [
+                                                                prog.clone(),
+                                                                ClvmExpr::call_op(
+                                                                    op::CONS,
+                                                                    [
+                                                                        ClvmExpr::call_op(
+                                                                            op::CONS,
+                                                                            [
+                                                                                ClvmExpr::quote(
+                                                                                    opt_rec,
+                                                                                ),
+                                                                                pool_ref
+                                                                                    .clone(),
+                                                                            ],
+                                                                        ),
+                                                                        opt_init,
+                                                                    ],
+                                                                ),
+                                                            ],
+                                                        );
                                                     }
                                                 }
                                             }
@@ -2978,11 +3063,10 @@ fn optimize_evaluated_code_post_pool(
                     }
                     if hb.len() == 1 && matches!(hb[0], op::SHA256 | op::CONCAT) {
                         let coalesced = coalesce_adjacent_const_atoms(items, stats);
-                        if hb[0] == op::CONCAT && coalesced.len() == 1 {
-                            if unquote_const_atom_bytes(&coalesced[0]).is_some() {
+                        if hb[0] == op::CONCAT && coalesced.len() == 1
+                            && unquote_const_atom_bytes(&coalesced[0]).is_some() {
                                 return coalesced.into_iter().next().unwrap();
                             }
-                        }
                         return ClvmExpr::call_op(hb[0], coalesced);
                     }
                 }
@@ -3053,7 +3137,7 @@ mod tests {
             ClvmExpr::Atom(b"tail_sol".to_vec()),
         ]);
 
-        let rue_curried = rue_expr.curry(&[outputs.clone()]);
+        let rue_curried = rue_expr.curry(std::slice::from_ref(&outputs));
         let opt_curried = opt_expr.curry(&[outputs]);
 
         let rue_res = execute_puzzle(&rue_curried, &solution, None).unwrap();

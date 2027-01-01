@@ -137,7 +137,16 @@ pub fn free_vars_stmts(stmts: &[Stmt], bound: &mut BTreeSet<String>, out: &mut B
                 free_vars_expr(value, bound, out);
                 bound.insert(name.clone());
             }
-            Stmt::Emit { condition: e, .. }
+            Stmt::LetStructDestructure {
+                bindings, value, ..
+            } => {
+                free_vars_expr(value, bound, out);
+                for (_, alias) in bindings {
+                    bound.insert(alias.clone());
+                }
+            }
+            Stmt::Prove { expr: e, .. }
+            | Stmt::Emit { condition: e, .. }
             | Stmt::Assert { cond: e, .. }
             | Stmt::Expr(e)
             | Stmt::Return { value: Some(e), .. } => free_vars_expr(e, bound, out),
@@ -264,6 +273,8 @@ pub fn visit_stmts(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
     for s in stmts {
         match s {
             Stmt::Let { value: e, .. }
+            | Stmt::LetStructDestructure { value: e, .. }
+            | Stmt::Prove { expr: e, .. }
             | Stmt::Emit { condition: e, .. }
             | Stmt::Assert { cond: e, .. }
             | Stmt::Expr(e)
@@ -388,6 +399,8 @@ pub fn rewrite_stmts(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
     for s in stmts.iter_mut() {
         match s {
             Stmt::Let { value: e, .. }
+            | Stmt::LetStructDestructure { value: e, .. }
+            | Stmt::Prove { expr: e, .. }
             | Stmt::Emit { condition: e, .. }
             | Stmt::Assert { cond: e, .. }
             | Stmt::Expr(e)

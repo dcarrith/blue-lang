@@ -452,10 +452,8 @@ impl ClvmExpr {
 
 /// Exact serialized byte count for a CLVM atom.
 pub fn serialized_atom_len(bytes: &[u8]) -> usize {
-    if bytes.is_empty() {
-        1 // 0x80
-    } else if bytes.len() == 1 && bytes[0] <= 0x7f {
-        1
+    if bytes.is_empty() || (bytes.len() == 1 && bytes[0] <= 0x7f) {
+        1 // 0x80 or 1-byte inline atom
     } else if bytes.len() < 0x40 {
         1 + bytes.len()
     } else if bytes.len() < 0x2000 {

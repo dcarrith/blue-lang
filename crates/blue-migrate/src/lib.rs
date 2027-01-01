@@ -331,6 +331,29 @@ fn upgrade_stmts(
                 let upgraded_e = upgrade_expr(e, needs, fails, callees, eliminated_casts);
                 out.push(Stmt::Expr(upgraded_e));
             }
+            Stmt::LetStructDestructure {
+                struct_name,
+                bindings,
+                allow_omitted,
+                value,
+                span,
+            } => {
+                let upgraded_v = upgrade_expr(value, needs, fails, callees, eliminated_casts);
+                out.push(Stmt::LetStructDestructure {
+                    struct_name: struct_name.clone(),
+                    bindings: bindings.clone(),
+                    allow_omitted: *allow_omitted,
+                    value: upgraded_v,
+                    span: *span,
+                });
+            }
+            Stmt::Prove { expr, span } => {
+                let upgraded_e = upgrade_expr(expr, needs, fails, callees, eliminated_casts);
+                out.push(Stmt::Prove {
+                    expr: upgraded_e,
+                    span: *span,
+                });
+            }
         }
     }
     out
@@ -791,6 +814,35 @@ fn render_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
         }
         Stmt::Expr(e) => {
             out.push_str(&format!("{pad}{};\n", render_expr(e)));
+        }
+        Stmt::LetStructDestructure {
+            struct_name,
+            bindings,
+            allow_omitted,
+            value,
+            ..
+        } => {
+            let mut parts: Vec<String> = bindings
+                .iter()
+                .map(|(f, alias)| {
+                    if f == alias {
+                        f.clone()
+                    } else {
+                        format!("{f}: {alias}")
+                    }
+                })
+                .collect();
+            if *allow_omitted {
+                parts.push("..".to_string());
+            }
+            out.push_str(&format!(
+                "{pad}let {struct_name} {{ {} }} = {};\n",
+                parts.join(", "),
+                render_expr(value)
+            ));
+        }
+        Stmt::Prove { expr, .. } => {
+            out.push_str(&format!("{pad}prove! {{ {} }};\n", render_expr(expr)));
         }
     }
 }

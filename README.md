@@ -45,6 +45,13 @@ Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `
 
 ---
 
+## New in `0.14.0`
+
+- **Rattle-Grade Function Contracts & Ghost State:** `requires { ... }`, `ensures(ret) { ... }`, `emitted.{created_mojos,count,has}`, zero-runtime-byte `spec fn` helpers, zero-byte `ghost` struct fields with `invariant { ... }` obligations, and `prove!(lemma)` localized Z3 cut assertions. On `#[puzzle]` entrypoints, `#[curried]` preconditions cost `0` on-chain bytes (exported as ABI caller contracts) while untrusted `solution` preconditions automatically lower to fail-closed L1 `(x)` guards.
+- **Bidirectional Static Type-Checker & Transitive Linearity:** Full static expression type-checking with flow-sensitive `is` union narrowing and recursive linear containment checks blocking `linear struct` capability laundering through structs, tuples, lists, closures, or casts.
+- **Totality (`#![total]` / `#[total]`), Termination (`decreases`) & Symbolic Worst-Case `#[max_cost(N)]`:** Z3 proves absence of runtime arithmetic/slice/projection traps and verifies well-founded `decreases` measures on recursive helpers, paired with `BLUE-V001` lint enforcement and target-aware (`mainnet` vs. `hf2`) symbolic worst-case mempool cost ceilings.
+- **Per-Puzzle Z3 Relational Translation Validation & AnTT Trust Tiers:** Every compiled puzzle runs a real per-puzzle SMT proof that `(eval raw_clvm env) == (eval opt_clvm env)` (including exact trap equivalence) across all `55 / 55` benchmark puzzles, classifying proofs into `verified_clean` vs. `verified_with_axioms` (`axioms[]`) and documented in the [Soundness Ledger (`v0.14.0`)](docs/SOUNDNESS_LEDGER.md).
+
 ## New in `0.13.0`
 
 - **Closures** with real parameters: `let add = fn(a: Int) => a + k; add(x)` is inlined, and escaping closures become CLVM programs with their captured variables curried in.
@@ -111,8 +118,8 @@ cargo run --release -p blue-cli -- trace --puzzle-hex <PUZZLE_HEX> --solution-he
 | Crate | Responsibility |
 | :--- | :--- |
 | [`crates/blue-syntax`](crates/blue-syntax) | Span-tracked lexer (with lossless comment extraction), recursive-descent + Pratt parser (`needs`, `fails`, `linear`, `verify`, `test`, `#[puzzle]`, `#[curried]`, `#[max_cost(N)]`), and AST. |
-| [`crates/blue-types`](crates/blue-types) | Static type checker, transitive Blood capability effect checker (`needs` / `fails`), and lifetime-free linear UTXO capability checker (`SingletonLineage`, `MojoBalance`, `TailMeltAuth`). |
-| [`crates/blue-verify`](crates/blue-verify) | Deterministic Z3 (`:rlimit 500000`) SMT-LIB2 invariant prover, Z3 `ClvmVal` Fault-Equivalence Guard-Elision Prover, E-Graph Translation Validation Prover, and Pure-Rust `wasm32` algebraic prover. |
+| [`crates/blue-types`](crates/blue-types) | Bidirectional static type checker (with flow-sensitive `is` narrowing), transitive Blood capability effect checker (`needs` / `fails`), and transitive lifetime-free linear UTXO capability checker (`SingletonLineage`, `MojoBalance`, `TailMeltAuth`). |
+| [`crates/blue-verify`](crates/blue-verify) | Deterministic Z3 (`:rlimit 500000`) SMT-LIB2 function contract (`requires`/`ensures`/`ghost`/`prove!`) & totality (`#[total]`/`decreases`) prover, 256-bit `BigInt` & `ClvmVal` Fault-Equivalence Guard-Elision Prover, Per-Puzzle Relational CLVM Translation Validation Prover (`RelationalClvmDenoter`), AnTT trust-tier classifier, and Pure-Rust `wasm32` algebraic prover. |
 | [`crates/blue-hir`](crates/blue-hir) | High-level IR, partial `sha256tree` constant folder, single-spine `needs` output threader, unified 76-byte `Q_CURRY` combinator, Kraft Depth-6 Huffman frame lowerer, `clvmr` inline `test` runner, and `blue vp` SpendBundle protocol verifier. |
 | [`crates/blue-egraph`](crates/blue-egraph) | Deterministic `BTreeMap` Two-Sorted Evaluated-AST E-Graph Superoptimizer (`7`-byte `(a 2 1)` identity trampolines, totality-guided strict `i` lowering, variadic `sha256`/`concat` constant coalescing, small-preimage digest compression, and Kraft-6 `(CODE . POOL)` hoisting). |
 | [`crates/blue-clvm`](crates/blue-clvm) | Closed-form `O(1)` path composition, Kraft-invariant Depth-6 Length-Limited Huffman packer, `sha256tree` `mod_hash`, standard `curry`, `clvmr 0.22.0` `ChiaDialect` profiler, and `TracingChiaDialect` Reverse-Causality Time-Warp stepper. |
@@ -142,6 +149,7 @@ cargo run --release -p blue-cli -- trace --puzzle-hex <PUZZLE_HEX> --solution-he
 - [MCP 2.0 (`SEP-2640`) Downloadable Agent Skills (`skills/`)](skills/) — `blue-smart-contracts`, `blue-security-and-z3-verification`, `blue-clvm-cost-superoptimization`, `blue-chip-action-layer-dapps`, and `blue-migration-from-chialisp-and-rue`
 - [Chia Ecosystem CHIPs 3-Way & Live `testnet11` Benchmarks (`36` Puzzles Across `15` CHIPs)](examples/chips/README.md)
 - [Ecosystem dApps & Games 3-Way & Live `testnet11` Benchmarks (`Pot Potato` Covenant)](examples/dapps/README.md)
+- [Formal Verification Soundness Ledger (`v0.14.0`)](docs/SOUNDNESS_LEDGER.md)
 - [Compiler Internals & Mathematical Proofs Guide](docs/COMPILER_INTERNALS.md)
 - [Architecture & Design Decision Ledger (`D1`–`D8`)](docs/ARCHITECTURE_DECISIONS.md)
 - [Contributing Guide](CONTRIBUTING.md)

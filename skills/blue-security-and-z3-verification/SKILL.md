@@ -1,7 +1,7 @@
 ---
 name: blue-security-and-z3-verification
-description: Formally verify Chia smart coins in Blue using Z3 (:rlimit 500000) verify obligations, Blood capability effects (needs/fails), lifetime-free linear UTXO handles, zero unchecked_cast L1 crash-subsumption, and blue vp protocol closure.
-version: 0.8.0
+description: Formally verify Chia smart coins in Blue using Z3 (:rlimit 500000) function contracts (requires/ensures/emitted.*/spec fn/ghost/prove!), #[total]/decreases trap-freedom, per-puzzle relational CLVM translation validation, AnTT trust tiers, Blood capability effects (needs/fails), transitive linear UTXO handles, and blue vp protocol closure.
+version: 0.14.0
 ---
 
 # Security & Z3 Formal Verification in Blue (`blue-security-and-z3-verification`)
@@ -40,19 +40,48 @@ export fn singleton_controller(
 
 - Forgetting `consume(lineage, ...)` on any non-failing branch triggers `LinearUnconsumedResourceError`.
 - Consuming `lineage` twice on the same execution path triggers `LinearDoubleSpendError`.
+- Embedding a `linear struct` inside a non-linear `struct`, tuple, list, union, closure capture, or `as` cast is rejected at compile time (`LinearFieldContainmentError`, `LinearContainerError`, `LinearCastError`).
 
-## 3. Deterministic Z3 (`:rlimit 500000`) Proofs & Zero `unchecked_cast`
+## 3. Inline Function Contracts, Zero-Byte `ghost` Invariants, Totality & Per-Puzzle Relational Proofs
 
-1. **Value Conservation & Bounds (`verify` blocks):** Prove mojo conservation, odd-amount singleton invariants (`(amt % 2) == 1`), monotonic epochs, and fee splits symbolically across all unbounded integers (`+`, `-`, `*`, `/`, `%`, `if/else`):
+1. **Function Contracts (`requires` / `ensures`), `emitted.*` Observers & `spec fn`:**
    ```blue
-   verify payout_conserves_mojos(total: Int, fee: Int, net: Int) {
-       assume total > 0 && fee >= 0 && fee <= total;
-       assume net == total - fee;
-       assert fee + net == total && net >= 0;
+   #![total]
+
+   spec fn valid_split(total: Int, payout: Int, change: Int) -> Bool {
+       payout > 0 && change >= 0 && payout + change == total
+   }
+
+   #[puzzle]
+   export fn split_vault(
+       #[curried] min_payout: Int,
+       #[curried] change_ph: Bytes32,
+       total: Int,
+       recipient_ph: Bytes32,
+       payout: Int,
+   ) needs { Coin.AssertAmount, Ledger.CreateCoin }
+     requires { min_payout > 0 && payout >= min_payout && total >= payout }
+     ensures {
+         valid_split(total, payout, total - payout)
+             && emitted.created_mojos == total
+             && emitted.has(AssertMyAmount { amount: total })
+     } {
+       emit AssertMyAmount { amount: total };
+       emit CreateCoin { puzzle_hash: recipient_ph, amount: payout, memos: nil };
+       let rem = total - payout;
+       if rem > 0 {
+           emit CreateCoin { puzzle_hash: change_ph, amount: rem, memos: nil };
+       }
    }
    ```
-2. **Z3 Fault-Equivalence Guard Elision (`0` manual `unchecked_cast`s):** Instead of requiring manual opt-out casts, narrow unions explicitly with `assert x is MyStruct, MalformedInput;` or `if x is nil { ... }`. When downstream field projections already fault `(x)` on any non-pair atom in CLVM, Blue's Z3 `ClvmVal` prover automatically elides the redundant runtime guard (`-7 B` per guard) and logs the proof obligation in `crashSubsumedGuards`; when non-redundant (e.g., `x` is unprojected on a branch), Z3 finds a model (`sat: x = ClvmNil`) and retains the runtime check.
-3. **E-Graph Translation Validation:** Every compiled `.abi.json` embeds a deterministic `TranslationProofReceipt` certifying rewrite equivalence over `ClvmVal`.
+   - **Trust-Boundary Lowering:** Preconditions referencing only `#[curried]` parameters (`min_payout > 0`) emit `0` runtime bytes and export into `<name>.abi.json` (`curriedPreconditions`); preconditions referencing untrusted `solution` inputs (`payout >= min_payout && total >= payout`) emit fail-closed on-chain L1 `(x)` guards.
+2. **Zero-Byte `ghost` Struct Invariants & `prove!` Cut Lemmas:**
+   - Declare `ghost` fields and `invariant { ... }` on structs to track accounting witnesses verified at every construction and spread update, then stripped before CLVM tuple layout and `tree_hash` (`0` runtime bytes).
+   - Use `prove!(lemma);` to check intermediate facts and guide Z3 without runtime cost.
+3. **Trap-Freedom (`#![total]` / `#[total]`), Termination (`decreases`) & `BLUE-V001`:**
+   - Total functions prove zero division/modulo by zero, valid `substr` bounds, and narrowed union projections; recursive total functions require `decreases <expr>` proven non-negative and strictly decreasing. Use `#[partial]` only for explicit opt-out (recorded in `axioms`).
+4. **Z3 Fault-Equivalence Guard Elision (`0` manual `unchecked_cast`s):** Narrow unions explicitly with `assert x is MyStruct, MalformedInput;` or `if x is nil { ... }`. When downstream field projections already fault `(x)` on any non-pair atom in CLVM, Z3 automatically elides redundant guards (`-7 B` per guard) and logs them in `crashSubsumedGuards`.
+5. **Per-Puzzle Relational CLVM Translation Validation & AnTT Trust Tiers:** Every compiled puzzle runs a per-puzzle Z3 proof in `QF_UFLIA + DT` that `(eval raw_clvm env) == (eval opt_clvm env)` (value + fault equivalence) and reports `trustTier: "verified_clean"` (zero axioms) or `"verified_with_axioms"` (`axioms[]` inventory). Run `blue verify --no-cache <path>` for cold re-verification bypassing `.blue-cache/`.
 
 ## 4. Multi-Puzzle SpendBundle Protocol Verification (`blue vp`)
 

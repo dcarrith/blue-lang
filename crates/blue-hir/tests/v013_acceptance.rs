@@ -323,7 +323,7 @@ fn standard_wallet_port_matches_the_official_puzzle() {
     ];
 
     for (i, (syn, solution, should_pass)) in vectors.into_iter().enumerate() {
-        let off_puz = official.curry(&[syn.clone()]);
+        let off_puz = official.curry(std::slice::from_ref(&syn));
         let blue_puz = blue.clvm_expr.curry(&[syn]);
         let off_res = run(&off_puz, &solution);
         let blue_res = run(&blue_puz, &solution);

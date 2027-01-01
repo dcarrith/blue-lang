@@ -531,8 +531,26 @@ impl BlueLanguageServer {
 
         let mut items = Vec::new();
 
-        // 1. Attribute context: `#[...`
-        if trimmed_prefix.starts_with("#[") && !trimmed_prefix.contains(']') {
+        // 1. Attribute context: `#[...` or `#![...`
+        if (trimmed_prefix.starts_with("#[") || trimmed_prefix.starts_with("#!["))
+            && !trimmed_prefix.contains(']')
+        {
+            items.push(make_completion(
+                "total",
+                20,
+                "#[total] / #![total] Z3 trap-freedom & termination",
+                "total",
+                1,
+                "Enforces compile-time Z3 proofs of non-zero division/modulo, slice bounds, and `decreases` recursive termination.",
+            ));
+            items.push(make_completion(
+                "partial",
+                20,
+                "#[partial] opt-out from #![total]",
+                "partial",
+                1,
+                "Opts a function out of module-wide `#![total]` trap-freedom and termination obligations.",
+            ));
             items.push(make_completion(
                 "puzzle",
                 20,
@@ -644,7 +662,35 @@ impl BlueLanguageServer {
 
         // 5. Dot field projection context: `expr.`
         if let Some(dot_idx) = prefix.rfind('.') {
+            let before_dot = prefix[..dot_idx].trim_end();
             let after_dot = &prefix[dot_idx + 1..];
+            if before_dot.ends_with("emitted") {
+                items.push(make_completion(
+                    "created_mojos",
+                    5,
+                    "Int: sum of positive CreateCoin amounts",
+                    "created_mojos",
+                    1,
+                    "Total mojos created across emitted `CreateCoin` conditions on the verified execution path.",
+                ));
+                items.push(make_completion(
+                    "count",
+                    3,
+                    "emitted.count(ConditionType) -> Int",
+                    "count(${1:CreateCoin})",
+                    2,
+                    "Count of emitted consensus conditions (total or matching a specific condition type such as `CreateCoin`).",
+                ));
+                items.push(make_completion(
+                    "has",
+                    3,
+                    "emitted.has(ConditionPattern) -> Bool",
+                    "has(${1:CreateCoin { puzzle_hash: ph, amount: amt, .. }})",
+                    2,
+                    "True if an emitted consensus condition matches the given condition type or field pattern.",
+                ));
+                return items;
+            }
             if after_dot
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -847,6 +893,12 @@ impl BlueLanguageServer {
             ),
             ("needs", "needs { ${1:Ledger.CreateCoin} }", "Declare permitted Chia consensus capability effects."),
             ("fails", "fails { ${1:InvalidSpend} }", "Declare 1-byte `(x)` typed failure channels."),
+            ("requires", "requires { ${1:amount > 0} }", "Declare Z3 preconditions (caller-proven at 0 bytes on helpers; trust-boundary aware on `#[puzzle]`)."),
+            ("ensures", "ensures { ${1:emitted.created_mojos == amount} }", "Declare Z3 postconditions over `result` and `emitted.*` condition observers."),
+            ("decreases", "decreases { ${1:n} }", "Declare a non-negative well-founded termination measure for recursive `#[total]` functions."),
+            ("spec fn", "spec fn ${1:predicate}(${2:x: Int}) -> Bool {\n    return ${3:x > 0};\n}", "Declare a zero-byte pure specification helper unfolded in Z3 contracts."),
+            ("ghost", "ghost ${1:inv}: { ${2:val > 0} },", "Declare a zero-byte Z3 struct invariant field proven at construction and assumed in scope."),
+            ("prove!", "prove! { ${1:invariant_expr} };", "Assert an inline zero-byte Z3 cut lemma to guide downstream SMT obligations."),
             ("emit", "emit ${1:CreateCoin} { $0 };", "Append a Chia condition directly onto the tail-consed output spine."),
             ("consume", "consume(${1:lineage}, ${2:advance}, ${3:next_inner_ph});", "Consume a linear UTXO capability handle."),
         ] {
@@ -1151,7 +1203,7 @@ impl BlueLanguageServer {
                 continue;
             }
 
-            if matches!(tok.kind, TokenKind::HashBracket) {
+            if matches!(tok.kind, TokenKind::HashBracket | TokenKind::HashBangBracket) {
                 in_attr = true;
                 raw_entries.push((l0, c0, len, 7, 0));
                 continue;
@@ -1199,6 +1251,11 @@ impl BlueLanguageServer {
                 TokenKind::StrLit(_) => Some((9, 0)),
                 TokenKind::Ident(name) => {
                     if matches!(
+                        name.as_str(),
+                        "requires" | "ensures" | "decreases" | "ghost" | "spec" | "prove"
+                    ) {
+                        Some((0, 0))
+                    } else if matches!(
                         name.as_str(),
                         "Int"
                             | "Bool"
@@ -1423,7 +1480,7 @@ fn is_inside_header_brace(src: &str, line0: usize, byte_col: usize, keyword: &st
             break;
         }
     }
-    let pattern = format!("{keyword}");
+    let pattern = keyword.to_string();
     if let Some(pos) = window.rfind(&pattern) {
         let tail = &window[pos + pattern.len()..];
         let opens = tail.chars().filter(|c| *c == '{').count();
@@ -1498,6 +1555,45 @@ fn byte_offset_to_line_col(src: &str, byte_offset: usize) -> (usize, usize) {
 }
 
 fn describe_builtin_markdown(word: &str) -> Option<String> {
+    match word {
+        "requires" => {
+            return Some(
+                "**Blue Function Precondition** `requires { ... }`\n\n- On internal `fn` helpers: `0`-byte compile-time Z3 obligation proven at every call site.\n- On `#[puzzle]` solution parameters: lowered to a runtime CLVM guard (auto-elided to `0` bytes when crash-subsumed).\n- On `#[puzzle]` `#[curried]` parameters: `0` on-chain bytes; enforced in generated `.driver.rs`/`.driver.ts` builders."
+                    .to_string(),
+            );
+        }
+        "ensures" => {
+            return Some(
+                "**Blue Function Postcondition** `ensures { ... }`\n\nDischarged at compile time by Z3 (`:rlimit 500000`) over parameters, `result`, `emitted.*` condition observers, and `spec fn` helpers (`0` CLVM bytes)."
+                    .to_string(),
+            );
+        }
+        "decreases" => {
+            return Some(
+                "**Blue Termination Measure** `decreases { expr }`\n\nProves recursive termination under `#[total]` / `#![total]` by showing `expr >= 0` and strictly decreases across every recursive call."
+                    .to_string(),
+            );
+        }
+        "ghost" => {
+            return Some(
+                "**Blue Zero-Byte Struct Invariant** `ghost name: { expr }`\n\nOccupies `0` runtime CLVM cons slots. Z3 proves `expr` at every struct construction site and assumes `expr` whenever a value of the struct is in scope."
+                    .to_string(),
+            );
+        }
+        "prove" => {
+            return Some(
+                "**Blue Inline Proof Cut** `prove! { expr };`\n\nProves `expr` at the current program point in Z3 and appends it to active path assumptions (`0` on-chain CLVM bytes)."
+                    .to_string(),
+            );
+        }
+        "emitted" => {
+            return Some(
+                "**Blue Postcondition Ledger Observer** `emitted`\n\nAvailable inside `ensures { ... }`:\n- `emitted.created_mojos`: sum of positive `CreateCoin` amounts\n- `emitted.count` / `emitted.count(CreateCoin)`: emitted condition count\n- `emitted.has(CreateCoin { puzzle_hash: ph, amount: amt, .. })`: structural condition witness"
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
     for b in BUILTIN_INTRINSICS {
         if b.name == word {
             return Some(format!("```blue\n{}\n```\n\n{}", b.signature, b.summary));
@@ -1535,7 +1631,8 @@ fn describe_symbol_markdown(word: &str, ast: &Module) -> Option<String> {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                let mut md = format!("```blue\nfn {}({params_str})", f.name);
+                let prefix_kw = if f.is_spec { "spec fn" } else { "fn" };
+                let mut md = format!("```blue\n{prefix_kw} {}({params_str})", f.name);
                 if let Some(ret) = &f.ret_ty {
                     md.push_str(&format!(" -> {}", ret.display_name()));
                 }
@@ -1544,6 +1641,12 @@ fn describe_symbol_markdown(word: &str, ast: &Module) -> Option<String> {
                 }
                 if !f.fails.is_empty() {
                     md.push_str(&format!("\n  fails {{ {} }}", f.fails.join(", ")));
+                }
+                if !f.requires.is_empty() {
+                    md.push_str(&format!("\n  requires {{ /* {} clause(s) */ }}", f.requires.len()));
+                }
+                if !f.ensures.is_empty() {
+                    md.push_str(&format!("\n  ensures {{ /* {} clause(s) */ }}", f.ensures.len()));
                 }
                 md.push_str("\n```\n");
 

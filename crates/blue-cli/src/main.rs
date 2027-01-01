@@ -37,6 +37,9 @@ struct Cli {
     /// sha256tree, unguarded keccak256, 1-byte secp opcodes, modpow, revised cost model).
     #[arg(long, global = true, default_value = "mainnet")]
     target: String,
+    /// Bypass `.blue-cache` incremental artifact/proof cache and force fresh Z3 verification.
+    #[arg(long, global = true)]
+    no_cache: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -173,6 +176,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     set_active_target(ClvmTarget::parse(&cli.target)?);
+    let no_cache = cli.no_cache;
     match cli.command {
         Commands::Check { file } => cmd_check(&file),
         Commands::Fmt { path, check } => cmd_fmt(&path, check),
@@ -182,9 +186,9 @@ fn run(cli: Cli) -> Result<(), String> {
             json,
         } => cmd_lint(&path, deny_warnings, json),
         Commands::Test { path } => cmd_test(&path),
-        Commands::Verify { file, json } => cmd_verify(&file, json),
+        Commands::Verify { file, json } => cmd_verify(&file, json, no_cache),
         Commands::Vp { dir, json } => cmd_vp(&dir, json),
-        Commands::Build { file, out_dir, opt } => cmd_build(&file, &out_dir, opt),
+        Commands::Build { file, out_dir, opt } => cmd_build(&file, &out_dir, opt, no_cache),
         Commands::Inspect { file } => cmd_inspect(&file),
         Commands::Profile { file, opt } => cmd_profile(&file, opt),
         Commands::Migrate { rue_file, out } => cmd_migrate(&rue_file, out.as_deref()),
@@ -455,7 +459,7 @@ fn cmd_check(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_verify(file: &Path, emit_json: bool) -> Result<(), String> {
+fn cmd_verify(file: &Path, emit_json: bool, no_cache: bool) -> Result<(), String> {
     let t0 = Instant::now();
     let name = module_stem(file);
     let ast = load_module_with_imports(file)?;
@@ -467,8 +471,13 @@ fn cmd_verify(file: &Path, emit_json: bool) -> Result<(), String> {
             "ok": true,
             "compiler": format!("Blue/{COMPILER_VER}"),
             "module": name,
+            "noCache": no_cache,
             "modHash": format!("0x{}", compiled.mod_hash),
             "puzzleBytes": compiled.puzzle_bytes,
+            "symbolicMaxCost": compiled.symbolic_max_cost,
+            "verdictTier": compiled.translation_receipt.verdict_tier,
+            "axioms": compiled.translation_receipt.axioms,
+            "curriedPreconditions": compiled.curried_preconditions,
             "elapsedMs": elapsed_ms,
             "outcomes": compiled.z3_outcomes,
             "crashSubsumedGuards": compiled.crash_subsumed_guards,
@@ -479,7 +488,8 @@ fn cmd_verify(file: &Path, emit_json: bool) -> Result<(), String> {
     }
 
     println!(
-        "Z3 Formal Verification Report for `{name}` ({:.2} ms):",
+        "Z3 Formal Verification Report for `{name}`{} ({:.2} ms):",
+        if no_cache { " [--no-cache]" } else { "" },
         elapsed_ms
     );
     if compiled.z3_outcomes.is_empty() {
@@ -503,31 +513,42 @@ fn cmd_verify(file: &Path, emit_json: bool) -> Result<(), String> {
         compiled.crash_subsumed_guards.len()
     );
     println!(
-        "  E-Graph Translation Validation:         [VERIFIED] ({}, {} rules, sha256 {})",
+        "  Per-Puzzle Relational Translation:      [VERIFIED] ({}, {} obligations, tier={}, sha256 {})",
         compiled.translation_receipt.solver_backend,
-        compiled.translation_receipt.rules_verified.len(),
+        compiled.translation_receipt.obligations_checked,
+        compiled.translation_receipt.verdict_tier,
         &compiled.translation_receipt.smt2_query_sha256[..18]
     );
+    if !compiled.translation_receipt.axioms.is_empty() {
+        println!(
+            "  Trust Axioms Recorded:                  {:?}",
+            compiled.translation_receipt.axioms
+        );
+    }
     Ok(())
 }
 
-fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode) -> Result<(), String> {
+fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode, no_cache: bool) -> Result<(), String> {
     let t0 = Instant::now();
     let name = module_stem(file);
     let ast = load_module_with_imports(file)?;
     let canonical_ir = serde_json::to_vec(&ast).map_err(|e| e.to_string())?;
 
-    let mut store = IncrementalStore::open_resilient(".blue-cache");
+    let mut store = if no_cache {
+        IncrementalStore::in_memory()
+    } else {
+        IncrementalStore::open_resilient(".blue-cache")
+    };
     let target = active_target();
     let key = IncrementalStore::compute_key(
         &format!("blue-{COMPILER_VER}"),
         &format!("{}-{}", opt.tag(), target.tag()),
         &canonical_ir,
     );
-    let cache_hit = store.get(&key).is_some();
+    let cache_hit = !no_cache && store.get(&key).is_some();
 
     let compiled = compile_module(&name, &ast, opt.to_config())?;
-    if !cache_hit {
+    if !no_cache && !cache_hit {
         let proven: Vec<String> = compiled
             .z3_outcomes
             .iter()
@@ -811,7 +832,7 @@ fn cmd_bench(chia_dao_dir: &Path) -> Result<(), String> {
             ClvmExpr::Atom(b"tail_prog".to_vec()),
             ClvmExpr::Atom(b"tail_sol".to_vec()),
         ]);
-        let r_m = execute_puzzle(&rue_mint.curry(&[outputs.clone()]), &sol, None)?;
+        let r_m = execute_puzzle(&rue_mint.curry(std::slice::from_ref(&outputs)), &sol, None)?;
         let b_m = execute_puzzle(&blue_mint.curry(&[outputs]), &sol, None)?;
         assert_eq!(
             r_m.output, b_m.output,

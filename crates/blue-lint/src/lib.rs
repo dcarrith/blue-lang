@@ -127,6 +127,21 @@ pub fn lint_module(module: &Module) -> Vec<LintDiagnostic> {
                 });
             }
 
+            // BLUE-V001: Unverified dynamic division/modulo or negative slice in non-`#[total]` functions
+            let is_total_fn = (module.is_total || f.is_total) && !f.is_partial;
+            if !is_total_fn && !f.is_spec {
+                let mut non_zero_consts: BTreeSet<String> = BTreeSet::new();
+                non_zero_consts.insert("BPS_DENOMINATOR".into());
+                for it2 in &module.items {
+                    if let Item::Const(cd) = it2 {
+                        if matches!(cd.value, Expr::Int(v) if v != 0) {
+                            non_zero_consts.insert(cd.name.clone());
+                        }
+                    }
+                }
+                scan_unverified_trap_ops(&f.name, &f.body, f.span, &non_zero_consts, &mut diags);
+            }
+
             // BLUE-L004: Advisory note when a top-level puzzle iterates over an uncurried solution `List<T>` without `#[max_cost(N)]`
             if f.is_puzzle && f.max_cost.is_none() {
                 let sol_lists: BTreeSet<&str> = f
@@ -160,6 +175,7 @@ fn count_let_bindings(stmts: &[Stmt]) -> usize {
         .iter()
         .map(|s| match s {
             Stmt::Let { .. } => 1,
+            Stmt::LetStructDestructure { bindings, .. } => bindings.len(),
             Stmt::If {
                 then_branch,
                 else_branch,
@@ -179,6 +195,8 @@ fn count_let_bindings(stmts: &[Stmt]) -> usize {
 fn stmts_use_struct(stmts: &[Stmt], target: &str) -> bool {
     stmts.iter().any(|s| match s {
         Stmt::Let { value: e, .. }
+        | Stmt::LetStructDestructure { value: e, .. }
+        | Stmt::Prove { expr: e, .. }
         | Stmt::Emit { condition: e, .. }
         | Stmt::Assert { cond: e, .. }
         | Stmt::Return { value: Some(e), .. }
@@ -262,8 +280,12 @@ fn scan_stmts_caps_and_calls(
 ) {
     for s in stmts {
         match s {
-            Stmt::Let { value, span, .. } => {
+            Stmt::Let { value, span, .. }
+            | Stmt::LetStructDestructure { value, span, .. } => {
                 scan_expr_caps_and_calls(value, *span, caps, callees, diags);
+            }
+            Stmt::Prove { expr, span } => {
+                scan_expr_caps_and_calls(expr, *span, caps, callees, diags);
             }
             Stmt::Emit {
                 condition, span, ..
@@ -447,6 +469,161 @@ fn scan_expr_caps_and_calls(
         }
         _ => {}
     }
+}
+
+fn scan_unverified_trap_ops(
+    fn_name: &str,
+    stmts: &[Stmt],
+    fallback_span: Span,
+    non_zero_consts: &BTreeSet<String>,
+    diags: &mut Vec<LintDiagnostic>,
+) {
+    let mut guarded_nonzero: BTreeSet<String> = non_zero_consts.clone();
+    for s in stmts {
+        match s {
+            Stmt::Assert { cond, span, .. } => {
+                collect_nonzero_guards(cond, &mut guarded_nonzero);
+                scan_expr_trap_ops(fn_name, cond, *span, &guarded_nonzero, diags);
+            }
+            Stmt::Let { value: e, span, .. }
+            | Stmt::LetStructDestructure { value: e, span, .. }
+            | Stmt::Emit { condition: e, span }
+            | Stmt::Return {
+                value: Some(e),
+                span,
+            } => {
+                scan_expr_trap_ops(fn_name, e, *span, &guarded_nonzero, diags);
+            }
+            Stmt::Expr(e) => {
+                scan_expr_trap_ops(fn_name, e, fallback_span, &guarded_nonzero, diags);
+            }
+            Stmt::Consume { args, span, .. } => {
+                for a in args {
+                    scan_expr_trap_ops(fn_name, a, *span, &guarded_nonzero, diags);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                scan_expr_trap_ops(fn_name, cond, *span, &guarded_nonzero, diags);
+                let mut then_nz = guarded_nonzero.clone();
+                collect_nonzero_guards(cond, &mut then_nz);
+                scan_unverified_trap_ops(fn_name, then_branch, *span, &then_nz, diags);
+                if let Some(eb) = else_branch {
+                    scan_unverified_trap_ops(fn_name, eb, *span, &guarded_nonzero, diags);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_nonzero_guards(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Binary {
+            op: BinOp::LogAnd | BinOp::BitAnd,
+            left,
+            right,
+        } => {
+            collect_nonzero_guards(left, out);
+            collect_nonzero_guards(right, out);
+        }
+        Expr::Binary {
+            op: BinOp::Gt | BinOp::Ne,
+            left,
+            right,
+        } => {
+            if let (Expr::Ident(v), Expr::Int(0)) = (left.as_ref(), right.as_ref()) {
+                out.insert(v.clone());
+            }
+        }
+        Expr::Binary {
+            op: BinOp::Ge,
+            left,
+            right,
+        } => {
+            if let (Expr::Ident(v), Expr::Int(k)) = (left.as_ref(), right.as_ref()) {
+                if *k >= 1 {
+                    out.insert(v.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_obviously_nonzero(expr: &Expr, guarded_nonzero: &BTreeSet<String>) -> bool {
+    match expr {
+        Expr::Int(v) => *v != 0,
+        Expr::BigInt { bytes, .. } => !bytes.is_empty(),
+        Expr::Ident(id) => guarded_nonzero.contains(id),
+        Expr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => matches!(left.as_ref(), Expr::Int(v) if *v >= 1) && matches!(right.as_ref(), Expr::Binary { op: BinOp::Div, .. }),
+        _ => false,
+    }
+}
+
+fn scan_expr_trap_ops(
+    fn_name: &str,
+    expr: &Expr,
+    span: Span,
+    guarded_nonzero: &BTreeSet<String>,
+    diags: &mut Vec<LintDiagnostic>,
+) {
+    blue_syntax::walk::visit_expr(expr, &mut |e| match e {
+        Expr::Binary {
+            op: BinOp::Div | BinOp::Mod,
+            right,
+            ..
+        } => {
+            if !is_obviously_nonzero(right, guarded_nonzero) {
+                diags.push(LintDiagnostic {
+                    code: "BLUE-V001",
+                    severity: LintSeverity::Warning,
+                    line: span.line,
+                    col: span.col,
+                    message: format!(
+                        "unverified divisor in non-`#[total]` fn '{fn_name}' may fault (`(x)`) if zero"
+                    ),
+                    help: "annotate with `#[total]` and prove `requires { divisor != 0 }` in Z3 (or guard with `assert divisor != 0`)"
+                        .into(),
+                });
+            }
+        }
+        Expr::Call { callee, args } if callee == "divmod" && args.len() == 2 => {
+            if !is_obviously_nonzero(&args[1], guarded_nonzero) {
+                diags.push(LintDiagnostic {
+                    code: "BLUE-V001",
+                    severity: LintSeverity::Warning,
+                    line: span.line,
+                    col: span.col,
+                    message: format!(
+                        "unverified `divmod` divisor in non-`#[total]` fn '{fn_name}' may fault if zero"
+                    ),
+                    help: "annotate with `#[total]` and prove `requires { divisor != 0 }` in Z3".into(),
+                });
+            }
+        }
+        Expr::Index { index, .. } => {
+            if matches!(index.as_ref(), Expr::Int(v) if *v < 0) {
+                diags.push(LintDiagnostic {
+                    code: "BLUE-V001",
+                    severity: LintSeverity::Warning,
+                    line: span.line,
+                    col: span.col,
+                    message: format!("negative byte index in fn '{fn_name}'"),
+                    help: "annotate with `#[total]` to enforce Z3 byte-slice bounds verification".into(),
+                });
+            }
+        }
+        _ => {}
+    });
 }
 
 #[cfg(test)]

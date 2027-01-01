@@ -4,6 +4,7 @@
 //! Sort-Safe Deterministic E-Graph Superoptimizer Driver (`D7`).
 
 mod closures;
+mod vcgen;
 
 use blue_clvm::{
     curry_tree_hash, decode_clvm_int, execute_puzzle, op, path_first, path_rest,
@@ -14,7 +15,7 @@ use blue_egraph::{superoptimize_clvm, OptConfig};
 use blue_syntax::*;
 use blue_types::{check_module, CheckedModuleSummary};
 use blue_verify::{
-    ProofObligation, SmtExpr, SmtSort, TranslationProofReceipt, VerifyOutcome, Z3Solver,
+    SmtExpr, SmtSort, TranslationProofReceipt, VerifyOutcome, Z3Solver,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,7 +38,11 @@ pub struct CompiledModule {
     pub solution_params: Vec<Param>,
     pub needs: Vec<String>,
     pub fails: Vec<String>,
+    #[serde(default)]
+    pub curried_preconditions: Vec<String>,
     pub max_cost: Option<u64>,
+    #[serde(default)]
+    pub symbolic_max_cost: u64,
     pub z3_outcomes: Vec<VerifyOutcome>,
     pub crash_subsumed_guards: Vec<String>,
     pub lazy_ifs_lowered: usize,
@@ -140,12 +145,16 @@ fn builtin_condition_struct(name: &str) -> Option<StructDecl> {
         ty: Some(ty),
         fixed_value: None,
         is_rest_spread,
+        is_ghost: false,
+        ghost_invariant: None,
     };
     let fixed_op = |code: i128| StructField {
         name: "opcode".to_string(),
         ty: Some(TypeExpr::Named("Int".into())),
         fixed_value: Some(Expr::Int(code)),
         is_rest_spread: false,
+        is_ghost: false,
+        ghost_invariant: None,
     };
     let fields = match name {
         "SendMessage" => vec![
@@ -327,6 +336,7 @@ pub fn load_module_with_imports(file: &Path) -> Result<Module, String> {
     merged_items.extend(root.items);
 
     Ok(Module {
+        is_total: root.is_total,
         imports: Vec::new(),
         items: merged_items,
     })
@@ -412,12 +422,12 @@ pub fn compile_module(
         }
     }
 
-    // 3. Run Z3 Formal Verification over all `verify` invariant blocks (`D4` & `D7`)
+    // 3. Run Z3 Formal Verification over all `verify` blocks + Function-Level VCGen (`requires`/`ensures`/`ghost`/`prove!`/`#[total]`)
     let solver = Z3Solver::new();
     let mut z3_outcomes = Vec::new();
     for item in &module.items {
         if let Item::Verify(v) = item {
-            let ob = lower_verify_decl(v, &consts)?;
+            let ob = vcgen::lower_verify_decl_v014(v, module, &consts, &checked_summary.struct_defs)?;
             let outcome = solver.verify(&ob);
             if let VerifyOutcome::Counterexample { obligation, model } = &outcome {
                 return Err(format!(
@@ -427,6 +437,13 @@ pub fn compile_module(
             z3_outcomes.push(outcome);
         }
     }
+    let (fn_vc_outcomes, trust_axioms) = vcgen::verify_module_functions(
+        module,
+        &consts,
+        &checked_summary.struct_defs,
+        &solver,
+    )?;
+    z3_outcomes.extend(fn_vc_outcomes);
 
     // 4. Collect function table and locate primary `#[puzzle]` entrypoint (falling back to a sole `export fn` for library modules like `shrincs_lib`)
     let mut fns = BTreeMap::new();
@@ -434,6 +451,9 @@ pub fn compile_module(
     let mut exported_fns: Vec<FnDecl> = Vec::new();
     for item in &module.items {
         if let Item::Fn(f) = item {
+            if f.is_spec {
+                continue;
+            }
             fns.insert(f.name.clone(), f.clone());
             if f.is_puzzle {
                 puzzle_fn = Some(f.clone());
@@ -454,6 +474,10 @@ pub fn compile_module(
     // Closures: validate BLS point literals, then inline `let f = fn(..) => ..; f(x)` call sites.
     validate_bls_literals_in_module(module)?;
     let mut puzzle_fn = puzzle_fn;
+    let cost_puzzle_snapshot = puzzle_fn.clone();
+    let cost_fns_snapshot = fns.clone();
+    let curried_preconditions = vcgen::partition_puzzle_requires(&mut puzzle_fn);
+    fns.insert(puzzle_fn.name.clone(), puzzle_fn.clone());
     let mut lambda_inline_counter = 0usize;
     closures::inline_direct_lambda_calls(&mut puzzle_fn.body, &mut lambda_inline_counter);
     for f in fns.values_mut() {
@@ -485,13 +509,15 @@ pub fn compile_module(
         modes.push((true, true));
     }
 
-    let mut best_bundle: Option<(
+    type CandidateBundle = (
+        ClvmExpr,
         ClvmExpr,
         blue_egraph::SuperoptStats,
         Vec<String>,
         Vec<VerifyOutcome>,
         u64,
-    )> = None;
+    );
+    let mut best_bundle: Option<CandidateBundle> = None;
 
     for (use_q_curry, unroll_th) in modes {
         let mut cand_outcomes = z3_outcomes.clone();
@@ -522,24 +548,41 @@ pub fn compile_module(
             + (cand_pairs as u64) * opt_config.exec_weight
             + tie_penalty;
 
-        if best_bundle.as_ref().map_or(true, |b| score < b.4) {
-            best_bundle = Some((opt_cand, stats_cand, guards_cand, cand_outcomes, score));
+        if best_bundle.as_ref().is_none_or(|b| score < b.5) {
+            best_bundle = Some((
+                raw_cand,
+                opt_cand,
+                stats_cand,
+                guards_cand,
+                cand_outcomes,
+                score,
+            ));
         }
     }
 
-    let (opt_clvm, superopt_stats, crash_subsumed_guards, final_z3_outcomes, _) =
+    let (raw_clvm, opt_clvm, superopt_stats, crash_subsumed_guards, final_z3_outcomes, _) =
         best_bundle.unwrap();
 
     let clvm_bytes = opt_clvm.to_bytes()?;
     let puzzle_bytes = clvm_bytes.len();
 
-    // Enforce `#[max_cost(N)]` compile-time mempool byte-cost floor (`D11`)
+    // Enforce symbolic worst-case `#[max_cost(N)]` mempool ceiling (`D11` & `v0.14.0`)
+    let symbolic_max_cost = vcgen::compute_symbolic_max_cost(
+        &cost_puzzle_snapshot,
+        &cost_fns_snapshot,
+        &consts,
+        puzzle_bytes,
+        module.is_total,
+        opt_config.target,
+    )?;
     if let Some(ceiling) = puzzle_fn.max_cost {
         let min_byte_cost = (puzzle_bytes as u64) * COST_PER_BYTE;
-        if min_byte_cost > ceiling {
+        let worst_exec = symbolic_max_cost.saturating_sub(min_byte_cost);
+        if symbolic_max_cost > ceiling {
             return Err(format!(
-                "#[max_cost({ceiling})] violated on '{}': generator byte cost alone is {min_byte_cost} ({puzzle_bytes} B * {COST_PER_BYTE})",
-                puzzle_fn.name
+                "#[max_cost({ceiling})] violated on '{}': symbolic worst-case mempool cost is {symbolic_max_cost} (byte_cost={min_byte_cost} [{puzzle_bytes} B * {COST_PER_BYTE}] + worst_path_exec_cost={worst_exec} on target={})",
+                puzzle_fn.name,
+                opt_config.target.tag()
             ));
         }
     }
@@ -548,12 +591,15 @@ pub fn compile_module(
     let mod_hash = hex::encode(opt_clvm.sha256tree());
     let (atoms_count, pairs_count) = opt_clvm.count_nodes();
 
-    let translation_receipt = solver.prove_translation_validation(
+    let translation_receipt = solver.prove_relational_translation_validation(
         module_name,
         &mod_hash,
+        &raw_clvm,
+        &opt_clvm,
         superopt_stats.lazy_ifs_lowered_to_strict,
         superopt_stats.spine_reconstructions_fused,
         superopt_stats.const_prefixes_coalesced,
+        trust_axioms,
     )?;
 
     Ok(CompiledModule {
@@ -570,7 +616,9 @@ pub fn compile_module(
         solution_params,
         needs: puzzle_fn.needs.clone(),
         fails: puzzle_fn.fails.clone(),
+        curried_preconditions,
         max_cost: puzzle_fn.max_cost,
+        symbolic_max_cost,
         z3_outcomes: final_z3_outcomes,
         crash_subsumed_guards,
         lazy_ifs_lowered: superopt_stats.lazy_ifs_lowered_to_strict,
@@ -887,11 +935,12 @@ pub fn synthesize_direct_trace_inputs(
         fields: &[StructField],
         depth: usize,
     ) -> ClvmExpr {
-        if fields.is_empty() {
+        let runtime_fields: Vec<&StructField> = fields.iter().filter(|f| !f.is_ghost).collect();
+        if runtime_fields.is_empty() {
             return ClvmExpr::nil();
         }
-        let mut vals = Vec::with_capacity(fields.len());
-        for f in fields {
+        let mut vals = Vec::with_capacity(runtime_fields.len());
+        for f in &runtime_fields {
             let v = if let Some(fixed) = &f.fixed_value {
                 eval_const_expr(fixed, ctx.consts).unwrap_or_else(ClvmExpr::nil)
             } else if let Some(fty) = &f.ty {
@@ -901,7 +950,7 @@ pub fn synthesize_direct_trace_inputs(
             };
             vals.push(v);
         }
-        if fields.last().is_some_and(|f| f.is_rest_spread) && vals.len() >= 1 {
+        if runtime_fields.last().is_some_and(|f| f.is_rest_spread) && !vals.is_empty() {
             let tail = vals.pop().unwrap();
             ClvmExpr::improper_list(vals, tail)
         } else {
@@ -1185,120 +1234,6 @@ fn bool_clvm(b: bool) -> ClvmExpr {
 }
 
 // ============================================================================
-// Z3 `verify` Block Lowering
-// ============================================================================
-
-fn lower_verify_decl(
-    v: &VerifyDecl,
-    consts: &BTreeMap<String, ClvmExpr>,
-) -> Result<ProofObligation, String> {
-    let mut vars = Vec::new();
-    for p in &v.params {
-        let sort = match &p.ty {
-            TypeExpr::Named(n) if n == "Bool" => SmtSort::Bool,
-            TypeExpr::Named(n) if n == "Int" => SmtSort::Int,
-            _ => SmtSort::ClvmVal,
-        };
-        vars.push((p.name.clone(), sort));
-    }
-
-    let mut let_bindings: BTreeMap<String, SmtExpr> = BTreeMap::new();
-    let mut assumptions = Vec::new();
-    let mut goals = Vec::new();
-
-    for stmt in &v.body {
-        match stmt {
-            VerifyStmt::Let { name, value } => {
-                let s = expr_to_smt(value, consts, &let_bindings)?;
-                let_bindings.insert(name.clone(), s);
-            }
-            VerifyStmt::Assume(e) => {
-                assumptions.push(expr_to_smt(e, consts, &let_bindings)?);
-            }
-            VerifyStmt::Assert(e) => {
-                goals.push(expr_to_smt(e, consts, &let_bindings)?);
-            }
-        }
-    }
-
-    Ok(ProofObligation {
-        name: v.name.clone(),
-        vars,
-        assumptions,
-        goal: SmtExpr::And(goals),
-    })
-}
-
-fn expr_to_smt(
-    expr: &Expr,
-    consts: &BTreeMap<String, ClvmExpr>,
-    lets: &BTreeMap<String, SmtExpr>,
-) -> Result<SmtExpr, String> {
-    match expr {
-        Expr::Int(v) => Ok(SmtExpr::IntLit(*v)),
-        Expr::BigInt { text, .. } => Err(format!(
-            "integer literal {text} is wider than 128 bits, which `verify` blocks do not support yet"
-        )),
-        Expr::Bool(b) => Ok(SmtExpr::BoolLit(*b)),
-        Expr::Ident(name) => {
-            if let Some(bound) = lets.get(name) {
-                Ok(bound.clone())
-            } else if let Some(ClvmExpr::Atom(b)) = consts.get(name) {
-                Ok(SmtExpr::IntLit(decode_clvm_int(b)))
-            } else {
-                Ok(SmtExpr::Var(name.clone()))
-            }
-        }
-        Expr::Unary { op, expr: inner } => {
-            let s = expr_to_smt(inner, consts, lets)?;
-            match op {
-                UnaryOp::Neg => Ok(SmtExpr::Sub(Box::new(SmtExpr::IntLit(0)), Box::new(s))),
-                UnaryOp::Not => Ok(SmtExpr::Not(Box::new(s))),
-            }
-        }
-        Expr::Binary { op, left, right } => {
-            let l = Box::new(expr_to_smt(left, consts, lets)?);
-            let r = Box::new(expr_to_smt(right, consts, lets)?);
-            match op {
-                BinOp::Add => Ok(SmtExpr::Add(l, r)),
-                BinOp::Sub => Ok(SmtExpr::Sub(l, r)),
-                BinOp::Mul => Ok(SmtExpr::Mul(l, r)),
-                BinOp::Div => Ok(SmtExpr::Div(l, r)),
-                BinOp::Mod => Ok(SmtExpr::Mod(l, r)),
-                BinOp::Eq => Ok(SmtExpr::Eq(l, r)),
-                BinOp::Ne => Ok(SmtExpr::Ne(l, r)),
-                BinOp::Gt => Ok(SmtExpr::Gt(l, r)),
-                BinOp::Ge => Ok(SmtExpr::Ge(l, r)),
-                BinOp::Lt => Ok(SmtExpr::Lt(l, r)),
-                BinOp::Le => Ok(SmtExpr::Le(l, r)),
-                BinOp::BitAnd | BinOp::LogAnd => Ok(SmtExpr::And(vec![*l, *r])),
-                BinOp::BitOr | BinOp::LogOr => Ok(SmtExpr::Or(vec![*l, *r])),
-                _ => Err(format!("unsupported operator {op:?} in Z3 verify block")),
-            }
-        }
-        Expr::IfExpr {
-            cond,
-            then_expr,
-            else_expr,
-        } => Ok(SmtExpr::Ite(
-            Box::new(expr_to_smt(cond, consts, lets)?),
-            Box::new(expr_to_smt(then_expr, consts, lets)?),
-            Box::new(expr_to_smt(else_expr, consts, lets)?),
-        )),
-        Expr::IsType { expr: inner, ty } => {
-            let s = Box::new(expr_to_smt(inner, consts, lets)?);
-            match ty {
-                TypeExpr::Nil => Ok(SmtExpr::IsNil(s)),
-                _ => Ok(SmtExpr::IsPair(s)),
-            }
-        }
-        other => Err(format!(
-            "unsupported expression in Z3 verify block: {other:?}"
-        )),
-    }
-}
-
-// ============================================================================
 // HIR -> CLVM Lowerer (Destination-Passing `needs` + Identity Trampolines + Huffman Frames)
 // ============================================================================
 
@@ -1392,6 +1327,7 @@ impl<'a> ClvmLowerer<'a> {
     /// Inside `FUNC_BODY`:
     /// - `2` is `FUNC_BODY` itself (for recursive self-calls!)
     /// - `3` is `(param_0 . (param_1 . ...))` (`5` = `param_0`, `11` = `param_1`, `23` = `param_2`, ...)
+    ///
     /// Saving 19 serialized bytes (`228,000` mempool cost!) vs Rue's 26-byte spine reconstruction!
     fn lower_recursive_entrypoint(&mut self, rec_fn: &FnDecl) -> Result<ClvmExpr, String> {
         let mut env = BTreeMap::new();
@@ -1468,6 +1404,41 @@ impl<'a> ClvmLowerer<'a> {
         let rest = &stmts[1..];
 
         match first {
+            Stmt::Prove { .. } => {
+                // Zero-byte compile-time Z3 proof cut: discharged in VCGen, emits 0 CLVM bytes.
+                self.lower_stmts(fn_name, rest, env, rec_self, emitted_idempotent)
+            }
+
+            Stmt::LetStructDestructure {
+                struct_name,
+                bindings,
+                value,
+                span,
+                ..
+            } => {
+                let tmp_name = format!("__destruct_{}_{}", span.line, span.col);
+                let mut desugared = Vec::with_capacity(1 + bindings.len() + rest.len());
+                desugared.push(Stmt::Let {
+                    name: tmp_name.clone(),
+                    ty: Some(TypeExpr::Named(struct_name.clone())),
+                    value: value.clone(),
+                    span: *span,
+                });
+                for (field_name, alias) in bindings {
+                    desugared.push(Stmt::Let {
+                        name: alias.clone(),
+                        ty: None,
+                        value: Expr::Field {
+                            base: Box::new(Expr::Ident(tmp_name.clone())),
+                            field: field_name.clone(),
+                        },
+                        span: *span,
+                    });
+                }
+                desugared.extend_from_slice(rest);
+                self.lower_stmts(fn_name, &desugared, env, rec_self, emitted_idempotent)
+            }
+
             Stmt::Let {
                 name, ty, value, ..
             } => {
@@ -2514,7 +2485,38 @@ impl<'a> ClvmLowerer<'a> {
                     return Ok(self.project_rest(&b));
                 }
                 if field == "length" {
+                    let base_ty = self.infer_expr_type(base, env);
                     let b = self.lower_expr(fn_name, base, env, rec_self)?;
+                    if matches!(base_ty, Some(TypeExpr::List(_))) {
+                        // Proper-list element counter `(LEN_STEP . xs)` (`2 = LEN_STEP`, `3 = xs`, `7 = xs.rest`)
+                        // used when a `#[puzzle]` solution `requires { xs.length <= K }` lowers to an L1 guard!
+                        let step_call = ClvmExpr::call_op(
+                            op::ADD,
+                            [
+                                ClvmExpr::quote(ClvmExpr::int(1)),
+                                ClvmExpr::call_op(
+                                    op::APPLY,
+                                    [
+                                        ClvmExpr::path(2),
+                                        ClvmExpr::call_op(
+                                            op::CONS,
+                                            [ClvmExpr::path(2), ClvmExpr::path(7)],
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        );
+                        let len_body = make_lazy_if(ClvmExpr::path(3), step_call, ClvmExpr::nil());
+                        let tramp =
+                            ClvmExpr::call_op(op::APPLY, [ClvmExpr::path(2), ClvmExpr::path(1)]);
+                        return Ok(ClvmExpr::call_op(
+                            op::APPLY,
+                            [
+                                ClvmExpr::quote(tramp),
+                                ClvmExpr::call_op(op::CONS, [ClvmExpr::quote(len_body), b]),
+                            ],
+                        ));
+                    }
                     return Ok(ClvmExpr::call_op(op::STRLEN, [b]));
                 }
 
@@ -2537,6 +2539,14 @@ impl<'a> ClvmLowerer<'a> {
 
                 let mut cur = self.lower_expr(fn_name, base, env, rec_self)?;
                 for sf in &sdecl.fields {
+                    if sf.is_ghost {
+                        if sf.name == *field {
+                            return Err(format!(
+                                "cannot read ghost invariant field '.{field}' on struct '{struct_name}' at runtime"
+                            ));
+                        }
+                        continue;
+                    }
                     if sf.fixed_value.is_some() {
                         // Fixed default fields also occupy a list slot!
                         if sf.name == *field {
@@ -2971,12 +2981,32 @@ impl<'a> ClvmLowerer<'a> {
                         return self.lower_call(fn_name, cname, &plain_args, env, rec_self);
                     }
                 }
+                let has_trailing_spread = matches!(args.last(), Some(ListItem::Spread(_)));
                 let prog = self.lower_expr(fn_name, callee, env, rec_self)?;
                 let mut arg_env = ClvmExpr::nil();
                 for item in args.iter().rev() {
                     match item {
                         ListItem::Elem(e) => {
                             let v = self.lower_expr(fn_name, e, env, rec_self)?;
+                            if has_trailing_spread {
+                                if let (ClvmExpr::Atom(lb), ClvmExpr::Atom(rb)) = (&v, &arg_env) {
+                                    if !lb.is_empty() && !rb.is_empty() {
+                                        let lp = decode_clvm_int(lb);
+                                        let rp = decode_clvm_int(rb);
+                                        if lp >= 2 && rp >= 3 {
+                                            let l_msb = 1u128 << (127 - (lp as u128).leading_zeros());
+                                            let p = (lp as u128) - (l_msb >> 1);
+                                            if p >= 1
+                                                && path_first(p) == (lp as u128)
+                                                && path_rest(p) == (rp as u128)
+                                            {
+                                                arg_env = ClvmExpr::path(p);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             arg_env = ClvmExpr::call_op(op::CONS, [v, arg_env]);
                         }
                         ListItem::Spread(e) => {
@@ -3009,6 +3039,9 @@ impl<'a> ClvmLowerer<'a> {
         let mut elems = Vec::new();
         let mut tail = ClvmExpr::nil();
         for sf in &sdecl.fields {
+            if sf.is_ghost {
+                continue;
+            }
             let val_expr = if let Some(fixed) = &sf.fixed_value {
                 self.lower_expr(fn_name, fixed, env, rec_self)?
             } else if let Some(p) = provided.get(sf.name.as_str()) {
@@ -3088,12 +3121,18 @@ impl<'a> ClvmLowerer<'a> {
             exported: false,
             is_inline: false,
             is_puzzle: true,
+            is_spec: false,
+            is_total: false,
+            is_partial: false,
             abi: PuzzleAbi::ChiaStandard,
             name: format!("__closure_{fn_name}_{}", self.lambda_counter),
             params: lifted_params,
             ret_ty: ret_ty.cloned(),
             needs: Vec::new(),
             fails: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            decreases: None,
             max_cost: None,
             body: vec![Stmt::Return {
                 value: Some(body.clone()),
@@ -4307,20 +4346,21 @@ impl<'a> ClvmLowerer<'a> {
                     None
                 };
                 if let Some(sdecl) = maybe_sd {
-                    let has_fixed = sdecl.fields.iter().any(|f| f.fixed_value.is_some());
+                    let runtime_fields: Vec<&StructField> =
+                        sdecl.fields.iter().filter(|f| !f.is_ghost).collect();
+                    let has_fixed = runtime_fields.iter().any(|f| f.fixed_value.is_some());
                     if has_fixed {
                         // If `known_inner_ty` is a non-nil condition type (`Condition`, `CatCondition`, `NftCondition`, `ActionCondition`),
                         // Chia consensus & the type system guarantee `v` is a non-empty condition list `(opcode ...)`,
                         // so we can test fixed discriminants directly without redundant `(l ...)` pair guards!
                         let guaranteed_cond_list =
                             known_inner_ty.is_some_and(is_known_condition_type);
-                        let last_fixed_idx = sdecl
-                            .fields
+                        let last_fixed_idx = runtime_fields
                             .iter()
                             .rposition(|f| f.fixed_value.is_some())
                             .unwrap_or(0);
                         if guaranteed_cond_list && last_fixed_idx == 0 {
-                            let sf = &sdecl.fields[0];
+                            let sf = runtime_fields[0];
                             let slot = if sf.is_rest_spread {
                                 v.clone()
                             } else {
@@ -4340,7 +4380,7 @@ impl<'a> ClvmLowerer<'a> {
                         // (e.g. `CreateCoin` `opcode = 51`, `RunTail` `opcode = 51, puzzle_hash = nil, amount = -113`)!
                         let mut cur = v.clone();
                         let mut steps: Vec<(ClvmExpr, Option<ClvmExpr>)> = Vec::new();
-                        for (idx, sf) in sdecl.fields.iter().enumerate() {
+                        for (idx, sf) in runtime_fields.into_iter().enumerate() {
                             if idx > last_fixed_idx {
                                 break;
                             }
@@ -4649,11 +4689,10 @@ impl<'a> ClvmLowerer<'a> {
                 let builtin_sd;
                 let sdecl = if let Some(sd) = self.structs.get(&sname) {
                     sd
-                } else if let Some(bsd) = builtin_condition_struct(&sname) {
+                } else {
+                    let bsd = builtin_condition_struct(&sname)?;
                     builtin_sd = bsd;
                     &builtin_sd
-                } else {
-                    return None;
                 };
                 sdecl
                     .fields
@@ -4749,6 +4788,9 @@ impl<'a> ClvmLowerer<'a> {
                 let mut elem_hashes = Vec::new();
                 let mut tail_hash = h_nil;
                 for sf in &sdecl.fields {
+                    if sf.is_ghost {
+                        continue;
+                    }
                     let fh = if let Some(fixed) = &sf.fixed_value {
                         let Some(h) =
                             self.try_unroll_structural_tree_hash(fn_name, fixed, env, rec_self)?
@@ -4865,6 +4907,9 @@ impl<'a> ClvmLowerer<'a> {
                 let mut tail_hash =
                     ClvmExpr::call_op(op::SHA256, [ClvmExpr::quote(ClvmExpr::int(1))]);
                 for sf in &sdecl.fields {
+                    if sf.is_ghost {
+                        continue;
+                    }
                     let Some(fty) = &sf.ty else {
                         return None;
                     };
@@ -5481,11 +5526,10 @@ fn stmts_unconditionally_deref_field(var_name: &str, stmts: &[Stmt]) -> bool {
             | Stmt::Return {
                 value: Some(value), ..
             }
-            | Stmt::Expr(value) => {
-                if aliases.iter().any(|a| expr_derefs_field(a, value)) {
+            | Stmt::Expr(value)
+                if aliases.iter().any(|a| expr_derefs_field(a, value)) => {
                     return true;
                 }
-            }
             _ => {}
         }
     }
@@ -5945,6 +5989,23 @@ fn substitute_helper_in_stmts(stmts: &[Stmt], helper: &FnDecl) -> Vec<Stmt> {
                 span: *span,
             },
             Stmt::Expr(e) => Stmt::Expr(substitute_helper_in_expr(e, helper)),
+            Stmt::LetStructDestructure {
+                struct_name,
+                bindings,
+                allow_omitted,
+                value,
+                span,
+            } => Stmt::LetStructDestructure {
+                struct_name: struct_name.clone(),
+                bindings: bindings.clone(),
+                allow_omitted: *allow_omitted,
+                value: substitute_helper_in_expr(value, helper),
+                span: *span,
+            },
+            Stmt::Prove { expr, span } => Stmt::Prove {
+                expr: substitute_helper_in_expr(expr, helper),
+                span: *span,
+            },
         })
         .collect()
 }
@@ -5960,7 +6021,7 @@ fn substitute_helper_in_expr(expr: &Expr, helper: &FnDecl) -> Expr {
                 .collect();
             let mut rename_map = BTreeMap::new();
             let mut block_stmts = Vec::new();
-            for (p, arg_val) in helper.params.iter().zip(new_args.into_iter()) {
+            for (p, arg_val) in helper.params.iter().zip(new_args) {
                 let fresh = format!("__mut_{}_{}", helper.name, p.name);
                 rename_map.insert(p.name.clone(), fresh.clone());
                 block_stmts.push(Stmt::Let {
@@ -6154,6 +6215,29 @@ fn rename_vars_in_stmts(stmts: &[Stmt], map: &BTreeMap<String, String>) -> Vec<S
                 span: *span,
             }),
             Stmt::Expr(e) => out.push(Stmt::Expr(rename_vars_in_expr(e, &cur_map))),
+            Stmt::LetStructDestructure {
+                struct_name,
+                bindings,
+                allow_omitted,
+                value,
+                span,
+            } => {
+                let new_val = rename_vars_in_expr(value, &cur_map);
+                for (_, alias) in bindings {
+                    cur_map.remove(alias);
+                }
+                out.push(Stmt::LetStructDestructure {
+                    struct_name: struct_name.clone(),
+                    bindings: bindings.clone(),
+                    allow_omitted: *allow_omitted,
+                    value: new_val,
+                    span: *span,
+                });
+            }
+            Stmt::Prove { expr, span } => out.push(Stmt::Prove {
+                expr: rename_vars_in_expr(expr, &cur_map),
+                span: *span,
+            }),
         }
     }
     out
@@ -6312,6 +6396,8 @@ fn count_fn_calls_in_stmts(target: &str, stmts: &[Stmt]) -> usize {
         .iter()
         .map(|s| match s {
             Stmt::Let { value, .. }
+            | Stmt::LetStructDestructure { value, .. }
+            | Stmt::Prove { expr: value, .. }
             | Stmt::Emit {
                 condition: value, ..
             }
@@ -6451,6 +6537,15 @@ fn count_var_uses_in_stmts(var: &str, stmts: &[Stmt], weight: u64) -> u64 {
                     break;
                 }
             }
+            Stmt::LetStructDestructure {
+                bindings, value, ..
+            } => {
+                total += count_var_uses_in_expr(var, value, weight);
+                if bindings.iter().any(|(_, alias)| alias == var) {
+                    break;
+                }
+            }
+            Stmt::Prove { .. } => {}
             Stmt::Emit {
                 condition: value, ..
             }
@@ -6866,18 +6961,25 @@ pub fn run_module_tests(
             exported: true,
             is_inline: false,
             is_puzzle: true,
+            is_spec: false,
+            is_total: false,
+            is_partial: false,
             abi: PuzzleAbi::ChiaStandard,
             name: entry_name.clone(),
             params: Vec::new(),
             ret_ty: Some(TypeExpr::Named("Any".into())),
             needs: all_needs.into_iter().collect(),
             fails: all_fails.into_iter().collect(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            decreases: None,
             max_cost: None,
             body: test_decl.body.clone(),
             span: test_decl.span,
         }));
 
         let synth_mod = Module {
+            is_total: module.is_total,
             imports: Vec::new(),
             items: synth_items,
         };
@@ -7449,7 +7551,7 @@ mod tests {
             ClvmExpr::Atom(b"tail_sol".to_vec()),
         ]);
 
-        let rue_curried = rue_expr.curry(&[outputs.clone()]);
+        let rue_curried = rue_expr.curry(std::slice::from_ref(&outputs));
         let blue_curried = compiled.clvm_expr.curry(&[outputs]);
 
         let rue_metrics = execute_puzzle(&rue_curried, &solution, None).unwrap();

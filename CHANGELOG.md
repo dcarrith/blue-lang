@@ -5,6 +5,31 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2027-01-01
+
+### Added
+- **Bidirectional Static Type-Checker & Airtight Transitive Linearity (`blue-types`):**
+  - Full bidirectional type inference and checking across primitives, unions (`T | nil`), structs, tuples, lists, closures, struct destructuring (`let Struct { f1, f2 } = val;`), and flow-sensitive `is` type narrowing across `if`, `assert`, and `matches!` guards.
+  - Recursive linear containment enforcement (`type_contains_linear`): embedding a `linear struct` inside a non-linear `struct`, tuple, list, union, closure capture, or `as` cast is rejected at compile time (`LinearFieldContainmentError`, `LinearContainerError`, `LinearCastError`).
+- **Rattle-Grade Inline Function Contracts, `emitted.*` Observers, `spec fn`, Zero-Byte `ghost` Invariants & `prove!` Cut Lemmas (`blue-syntax`, `blue-fmt`, `blue-lsp`, `blue-hir`, `blue-verify`, `blue-codegen`):**
+  - Functions and `#[puzzle]` entrypoints accept `requires { ... }`, `ensures(ret) { ... }` / `ensures { ... }`, and `decreases <expr>` clauses.
+  - `ensures` clauses can inspect emitted consensus conditions via `emitted.created_mojos`, `emitted.count`, and `emitted.has(Condition { ... })`.
+  - `spec fn` declarations provide zero-runtime-byte mathematical specification helpers usable inside `verify`, `requires`, `ensures`, `invariant`, `decreases`, and `prove!(...)`.
+  - Structs support zero-runtime-byte `ghost` fields and `invariant { ... }` clauses verified by Z3 at every struct literal and spread update (`Struct { ...base, field: val }`) and erased completely before CLVM layout and `tree_hash` computation.
+  - `prove!(expr);` emits a localized Z3 proof obligation and injects `expr` as a cut lemma for subsequent proof obligations in the same scope without generating runtime CLVM bytecode.
+  - **Trust-Boundary Contract Semantics on `#[puzzle]`:** Preconditions referencing only `#[curried]` parameters emit `0` runtime bytes and export caller obligations into `<name>.abi.json` (`curriedPreconditions`); preconditions referencing untrusted `solution` parameters emit fail-closed on-chain L1 `(x)` guards (including a 15-byte proper-list length combinator for bounded `xs.length <= K` preconditions) and inject proven facts into function VCGen.
+  - Arbitrary-precision 256-bit `BigInt` SMT-LIB2 emission eliminates `i128` truncation in Z3 proof queries.
+- **Trap-Freedom (`#[total]` / `#![total]`), `decreases` Termination, `BLUE-V001` Lint & Symbolic Worst-Case `#[max_cost(N)]` (`blue-hir`, `blue-lint`):**
+  - `#![total]` (module-level, with `#[partial]` per-function opt-out) and `#[total]` prove absence of division/modulo by zero, negative or inverted `substr` slices, and unnarrowed union field projections, while requiring a non-negative strictly decreasing `decreases` measure on recursive functions.
+  - `BLUE-V001` lint flags deployable `#[puzzle]` modules that omit `#![total]` or `#[total]`.
+  - `#[max_cost(N)]` computes a target-aware (`mainnet` vs. `hf2`) symbolic worst-case execution + `12,000 * puzzle_bytes` mempool cost bound across all bounded control-flow paths (`symbolicWorstCaseMempoolCost`) alongside concrete sample profiling.
+- **Per-Puzzle Relational Z3 Translation Validation, AnTT Trust Tiers & Soundness Ledger (`blue-verify`, `blue-cli`, `docs/SOUNDNESS_LEDGER.md`):**
+  - Replaced fixed algebraic templates with `RelationalClvmDenoter`, proving `(eval raw_clvm env) == (eval opt_clvm env)` and exact fault-equivalence over `(EvalRes (EvalOk ClvmVal) (EvalTrap))` in decidable `QF_UFLIA + DT` for every compiled puzzle using Cone-of-Influence query slicing, hash-consed associative `+`/`concat` normalization, and inductive recursive `CONS`-frame invariants (`55 / 55` real-world puzzles verified).
+  - Added AnTT-style trust-tier reporting (`verified_clean` vs. `verified_with_axioms` with full `axioms[]` inventory for `assume`, `#[partial]`, `unchecked_cast`, or `--skip-verify`), `blue verify --no-cache` for cold proof re-verification, and [`docs/SOUNDNESS_LEDGER.md`](docs/SOUNDNESS_LEDGER.md).
+
+### Fixed
+- **Dominated-Prefix `known_pairs` Soundness Fix (`blue-egraph`, `blue-hir`):** Caught and fixed a circularity uncovered by per-puzzle Z3 relational translation validation on `chip0066_issuance_deadline`, where passing `guaranteed_evaluated_pairs(expr)` as `known_pairs` to `expr` itself allowed `(c (path_first P) (path_rest P)) ==> P` to erase a trailing parameter spine check before invoking a `Tail` closure. Restricted `known_pairs` to strictly dominated prefixes (`pairs_from_dominated_paths`) and forwarded `...spread` suffixes directly in `Expr::Invoke`.
+
 ## [0.13.0] - 2026-12-31
 
 ### Added

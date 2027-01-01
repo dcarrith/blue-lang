@@ -68,6 +68,48 @@ pub fn minimize_clvm_int(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+/// Decode minimal CLVM two's-complement integer bytes into `(is_negative, unsigned_decimal_digits)`.
+/// Used by SMT-LIB2 lowering so unbounded `BigInt` literals participate in Z3 & algebraic proofs.
+pub fn clvm_int_bytes_to_decimal(bytes: &[u8]) -> (bool, String) {
+    let clean = minimize_clvm_int(bytes.to_vec());
+    if clean.is_empty() {
+        return (false, "0".to_string());
+    }
+    let is_neg = clean[0] & 0x80 != 0;
+    let mag = if is_neg {
+        negate_clvm_int(&clean)
+    } else {
+        clean
+    };
+    const BASE: u64 = 1_000_000_000;
+    let mut limbs: Vec<u32> = vec![0];
+    for &b in &mag {
+        let mut carry = b as u64;
+        for limb in &mut limbs {
+            let v = (*limb as u64) * 256 + carry;
+            *limb = (v % BASE) as u32;
+            carry = v / BASE;
+        }
+        while carry > 0 {
+            limbs.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+    }
+    while limbs.len() > 1 && *limbs.last().unwrap() == 0 {
+        limbs.pop();
+    }
+    let mut out = String::new();
+    if let Some((&top, rest)) = limbs.split_last() {
+        out.push_str(&top.to_string());
+        for &limb in rest.iter().rev() {
+            out.push_str(&format!("{limb:09}"));
+        }
+    } else {
+        out.push('0');
+    }
+    (is_neg, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,16 +123,20 @@ mod tests {
         assert_eq!(encode_int_literal("128", 10, true).unwrap(), vec![0x80]);
         assert_eq!(encode_int_literal("129", 10, true).unwrap(), vec![0xff, 0x7f]);
         // BLS12-381 scalar field order r
-        let r = encode_int_literal(
-            "52435875175126190479447740508185965837690552500527637822603658699938581184513",
-            10,
-            false,
-        )
-        .unwrap();
+        let r_dec = "52435875175126190479447740508185965837690552500527637822603658699938581184513";
+        let r = encode_int_literal(r_dec, 10, false).unwrap();
         assert_eq!(
             hex::encode(&r),
             "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001"
         );
         assert_eq!(negate_clvm_int(&negate_clvm_int(&r)), r);
+        assert_eq!(clvm_int_bytes_to_decimal(&[]), (false, "0".to_string()));
+        assert_eq!(clvm_int_bytes_to_decimal(&[0xff]), (true, "1".to_string()));
+        assert_eq!(clvm_int_bytes_to_decimal(&[0x80]), (true, "128".to_string()));
+        assert_eq!(clvm_int_bytes_to_decimal(&r), (false, r_dec.to_string()));
+        assert_eq!(
+            clvm_int_bytes_to_decimal(&negate_clvm_int(&r)),
+            (true, r_dec.to_string())
+        );
     }
 }

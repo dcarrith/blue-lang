@@ -135,3 +135,26 @@ All map/set structures use `BTreeMap` and `BTreeSet` (zero randomized `HashMap` 
 ### BLS values and integers
 - `PublicKey` / `Signature` literals are validated by running `(point_add (q . LIT))` / `(g2_add (q . LIT))` on `clvmr` at compile time.
 - Integer literals that overflow `i128` are encoded straight to minimal two's-complement atoms (`blue_syntax::bigint`). Constant folding never pushes them (or any operand wider than 15 bytes) through `i128`; only byte-exact `==` / `!=` fold, and arithmetic is left to the unbounded CLVM runtime.
+
+---
+
+## 8. Soundness Foundation, Function Contracts & Per-Puzzle Relational Translation Validation (`0.14.0`)
+
+### Bidirectional Static Typing & Airtight Linear Containment (`blue-types`)
+- `blue-types` executes a two-phase bidirectional type pass across all `const`, `struct` (including `ghost` fields and `invariant` clauses), `spec fn`, `fn`, `verify`, and `test` items. Flow-sensitive `x is Variant` narrowing refines `T | nil` and structural unions inside `if` branches, after `assert x is T, Tag;`, and inside `matches!(...)` guards.
+- `type_contains_linear` transitively inspects structs, tuples, lists, unions, closure captures, and `as` casts so `linear struct` capabilities (`SingletonLineage`, `MojoBalance`, `TailMeltAuth`, or user-defined linear tokens) can never be laundered into non-linear containers or duplicated via field projection.
+
+### Function VCGen, Trust-Boundary Lowering & Zero-Byte Ghost State (`blue-hir/src/vcgen.rs`)
+- **Trust-Boundary `#[puzzle]` Semantics:** Curried puzzle parameters (`#[curried]`) are fixed into `mod_hash` by the coin creator, so `requires` clauses referencing only curried parameters emit `0` on-chain bytes and export machine-readable caller preconditions into `<name>.abi.json` (`curriedPreconditions`). Preconditions referencing untrusted `solution` inputs automatically lower to fail-closed L1 `(x)` guards at puzzle entry (including a 15-byte proper-list length counter when bounding `xs.length <= K`) and become proven assumptions for downstream function VCGen.
+- **Modular Callee Summaries & `emitted.*` Observers:** Internal calls verify callee `requires` at each call site and assume callee `ensures` (including `emitted.created_mojos`, `emitted.count`, and `emitted.has(...)` condition accumulators) without re-inlining the callee body.
+- **Zero-Byte `ghost` Fields, Struct Invariants & `prove!` Cuts:** `ghost` struct fields exist strictly in `blue-types` and `vcgen.rs`: every struct literal and spread update generates an SMT obligation for `invariant { ... }`, and `blue-hir` strips all `ghost` fields prior to CLVM tuple packing and `tree_hash` unrolling (`0` runtime bytes, identical `mod_hash`). `prove!(P);` verifies `P` at that program point and asserts `P` as a cut lemma for subsequent proof obligations in scope.
+
+### Totality (`#[total]` / `#![total]`), Termination (`decreases`) & Symbolic `#[max_cost(N)]`
+- Functions under `#[total]` or `#![total]` (unless opted out with `#[partial]`) emit Z3 proof obligations ensuring every `/`, `%`, `divmod` divisor is non-zero, every `substr` range satisfies `0 <= start <= end <= strlen(s)`, and every union field projection is dominated by an `is` narrowing guard. Recursive total functions must carry a `decreases M` measure for which Z3 proves `M >= 0` at entry and `M_callee < M_caller` at every recursive call.
+- `#[max_cost(N)]` evaluates a target-aware (`mainnet` vs. `hf2`) symbolic worst-case execution cost upper bound across all loop-bounded paths (`12,000 * puzzle_bytes + symbolic_exec_max <= N`) in addition to concrete sample profiling.
+
+### Per-Puzzle Z3 Relational CLVM Translation Validation (`RelationalClvmDenoter` in `blue-verify`)
+- Every compiled puzzle runs a genuine per-puzzle SMT proof over `(EvalRes (EvalOk ClvmVal) (EvalTrap))` in decidable `QF_UFLIA + DT` proving `(not (= raw_res opt_res))` is `unsat` across arbitrary untrusted `SymEnv` inputs—guaranteeing both value-equivalence and exact trap-equivalence between unoptimized `raw_clvm` and superoptimized `opt_clvm`.
+- `RelationalClvmDenoter` models scope-aware lazy-if, open-let, and open-loop recursive trampolines, projects inductive `CONS`-frame backbone invariants across recursive self-calls, hash-conses intermediate SMT definitions (`def_memo`), normalizes associative `+` and `concat` guard sets (`add_memo`, `concat_memo`), and applies backward topological Cone-of-Influence query slicing (`build_sliced_query_smt`) so multi-kilobyte puzzles verify in `< 65 ms`.
+- Every verification report and `.abi.json` classifies the module into an AnTT-inspired trust tier (`verified_clean` when `axioms` is empty, or `verified_with_axioms` listing every `assume`, `#[partial]`, `unchecked_cast`, or `--skip-verify` reliance). See [`docs/SOUNDNESS_LEDGER.md`](SOUNDNESS_LEDGER.md) for the full soundness contract and TCB inventory.
+
