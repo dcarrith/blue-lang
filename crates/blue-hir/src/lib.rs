@@ -28,6 +28,7 @@ pub struct CompiledModule {
     pub module_name: String,
     pub puzzle_fn_name: String,
     pub abi: PuzzleAbi,
+    #[serde(skip, default = "ClvmExpr::nil")]
     pub clvm_expr: ClvmExpr,
     pub clvm_hex: String,
     pub puzzle_bytes: usize,
@@ -404,6 +405,27 @@ pub fn compile_module(
     module: &Module,
     opt_config: OptConfig,
 ) -> Result<CompiledModule, String> {
+    compile_module_with_mode(module_name, module, opt_config, true)
+}
+
+/// Compile a module with full static type/effect/linearity checks, `D4` crash-subsumption,
+/// and e-graph superoptimization (producing bit-for-bit identical CLVM bytecode and `mod_hash`),
+/// skipping function VCGen and per-puzzle relational translation validation (for fast `--target hf2`
+/// byte-savings hints and interactive execution tracing).
+pub fn compile_module_bytecode_only(
+    module_name: &str,
+    module: &Module,
+    opt_config: OptConfig,
+) -> Result<CompiledModule, String> {
+    compile_module_with_mode(module_name, module, opt_config, false)
+}
+
+fn compile_module_with_mode(
+    module_name: &str,
+    module: &Module,
+    opt_config: OptConfig,
+    run_full_proofs: bool,
+) -> Result<CompiledModule, String> {
     // 1. Static Type, `needs`/`fails` Effect, & Linear Capability Check (`D5`)
     let checked_summary = check_module(module).map_err(|errs| errs.join("\n"))?;
 
@@ -431,10 +453,20 @@ pub fn compile_module(
     // 3. Run Z3 Formal Verification over all `verify` blocks + Function-Level VCGen (`requires`/`ensures`/`ghost`/`prove!`/`#[total]`)
     let solver = Z3Solver::new();
     let mut z3_outcomes = Vec::new();
-    for item in &module.items {
-        if let Item::Verify(v) = item {
-            let ob = vcgen::lower_verify_decl_v014(v, module, &consts, &checked_summary.struct_defs)?;
-            let outcome = solver.verify(&ob);
+    let mut trust_axioms = Vec::new();
+    if run_full_proofs {
+        let mut verify_obs = Vec::new();
+        for item in &module.items {
+            if let Item::Verify(v) = item {
+                verify_obs.push(vcgen::lower_verify_decl_v014(
+                    v,
+                    module,
+                    &consts,
+                    &checked_summary.struct_defs,
+                )?);
+            }
+        }
+        for outcome in solver.verify_batch(&verify_obs) {
             if let VerifyOutcome::Counterexample { obligation, model } = &outcome {
                 return Err(format!(
                     "Z3 Formal Verification FAILED for '{obligation}':\nCounterexample:\n{model}"
@@ -442,14 +474,15 @@ pub fn compile_module(
             }
             z3_outcomes.push(outcome);
         }
+        let (fn_vc_outcomes, fn_axioms) = vcgen::verify_module_functions(
+            module,
+            &consts,
+            &checked_summary.struct_defs,
+            &solver,
+        )?;
+        z3_outcomes.extend(fn_vc_outcomes);
+        trust_axioms = fn_axioms;
     }
-    let (fn_vc_outcomes, trust_axioms) = vcgen::verify_module_functions(
-        module,
-        &consts,
-        &checked_summary.struct_defs,
-        &solver,
-    )?;
-    z3_outcomes.extend(fn_vc_outcomes);
 
     // 4. Collect function table and locate primary `#[puzzle]` entrypoint (falling back to a sole `export fn` for library modules like `shrincs_lib`)
     let mut fns = BTreeMap::new();
@@ -597,16 +630,26 @@ pub fn compile_module(
     let mod_hash = hex::encode(opt_clvm.sha256tree());
     let (atoms_count, pairs_count) = opt_clvm.count_nodes();
 
-    let translation_receipt = solver.prove_relational_translation_validation(
-        module_name,
-        &mod_hash,
-        &raw_clvm,
-        &opt_clvm,
-        superopt_stats.lazy_ifs_lowered_to_strict,
-        superopt_stats.spine_reconstructions_fused,
-        superopt_stats.const_prefixes_coalesced,
-        trust_axioms,
-    )?;
+    let translation_receipt = if run_full_proofs {
+        solver.prove_relational_translation_validation(
+            module_name,
+            &mod_hash,
+            &raw_clvm,
+            &opt_clvm,
+            superopt_stats.lazy_ifs_lowered_to_strict,
+            superopt_stats.spine_reconstructions_fused,
+            superopt_stats.const_prefixes_coalesced,
+            trust_axioms,
+        )?
+    } else {
+        solver.prove_translation_validation(
+            module_name,
+            &mod_hash,
+            superopt_stats.lazy_ifs_lowered_to_strict,
+            superopt_stats.spine_reconstructions_fused,
+            superopt_stats.const_prefixes_coalesced,
+        )?
+    };
 
     Ok(CompiledModule {
         module_name: module_name.to_string(),

@@ -19,6 +19,10 @@ pub struct CachedArtifact {
     pub puzzle_bytes: usize,
     pub verified_invariants: Vec<String>,
     pub erased_guards: usize,
+    #[serde(default)]
+    pub compiled_json: Option<String>,
+    #[serde(default)]
+    pub hf2_bytes: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -137,6 +141,8 @@ mod tests {
             puzzle_bytes: 1,
             verified_invariants: vec!["inv".to_string()],
             erased_guards: 0,
+            compiled_json: None,
+            hf2_bytes: None,
         }
     }
 

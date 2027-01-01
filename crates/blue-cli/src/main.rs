@@ -8,8 +8,8 @@ use blue_codegen::{generate_chip0043_abi, generate_rust_driver, generate_ts_driv
 use blue_egraph::OptConfig;
 use blue_fmt::format_source;
 use blue_hir::{
-    compile_module, load_module_with_imports, run_module_tests, synthesize_direct_trace_inputs,
-    verify_protocol_directory,
+    compile_module, compile_module_bytecode_only, load_module_with_imports, run_module_tests,
+    synthesize_direct_trace_inputs, verify_protocol_directory, CompiledModule,
 };
 use blue_lint::{lint_module_scoped, LintSeverity};
 use blue_migrate::migrate_rue_to_blue;
@@ -469,7 +469,57 @@ fn cmd_verify(file: &Path, emit_json: bool, no_cache: bool) -> Result<(), String
     let t0 = Instant::now();
     let name = module_stem(file);
     let ast = load_module_with_imports(file)?;
-    let compiled = compile_module(&name, &ast, OptConfig::default())?;
+    let canonical_ir = serde_json::to_vec(&ast).map_err(|e| e.to_string())?;
+    let mut store = if no_cache {
+        IncrementalStore::in_memory()
+    } else {
+        IncrementalStore::open_resilient(".blue-cache")
+    };
+    let target = active_target();
+    let key = IncrementalStore::compute_key(
+        &format!("blue-{COMPILER_VER}"),
+        &format!("mempool-{}", target.tag()),
+        &canonical_ir,
+    );
+    let cached_cm: Option<CompiledModule> = if no_cache {
+        None
+    } else {
+        store
+            .get(&key)
+            .and_then(|hit| hit.compiled_json)
+            .and_then(|cj| serde_json::from_str::<CompiledModule>(&cj).ok())
+            .and_then(|mut cm| {
+                cm.clvm_expr = ClvmExpr::from_hex(&cm.clvm_hex).ok()?;
+                Some(cm)
+            })
+    };
+    let compiled = if let Some(cm) = cached_cm {
+        cm
+    } else {
+        let cm = compile_module(&name, &ast, OptConfig::default())?;
+        if !no_cache {
+            let proven: Vec<String> = cm
+                .z3_outcomes
+                .iter()
+                .filter_map(|o| match o {
+                    VerifyOutcome::Proven { obligation } => Some(obligation.clone()),
+                    _ => None,
+                })
+                .collect();
+            let _ = store.put(CachedArtifact {
+                content_hash: key,
+                module_name: name.clone(),
+                mod_hash: cm.mod_hash.clone(),
+                clvm_hex: cm.clvm_hex.clone(),
+                puzzle_bytes: cm.puzzle_bytes,
+                verified_invariants: proven,
+                erased_guards: cm.crash_subsumed_guards.len(),
+                compiled_json: serde_json::to_string(&cm).ok(),
+                hf2_bytes: None,
+            });
+        }
+        cm
+    };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     if emit_json {
@@ -551,28 +601,54 @@ fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode, no_cache: bool) -> Resul
         &format!("{}-{}", opt.tag(), target.tag()),
         &canonical_ir,
     );
-    let cache_hit = !no_cache && store.get(&key).is_some();
+    let existing_hit = if no_cache { None } else { store.get(&key) };
+    let cached_cm: Option<CompiledModule> = existing_hit
+        .as_ref()
+        .and_then(|hit| hit.compiled_json.as_deref())
+        .and_then(|cj| serde_json::from_str::<CompiledModule>(cj).ok())
+        .and_then(|mut cm| {
+            cm.clvm_expr = ClvmExpr::from_hex(&cm.clvm_hex).ok()?;
+            Some(cm)
+        });
+    let cache_hit = cached_cm.is_some();
 
-    let compiled = compile_module(&name, &ast, opt.to_config())?;
-    if !no_cache && !cache_hit {
-        let proven: Vec<String> = compiled
-            .z3_outcomes
-            .iter()
-            .filter_map(|o| match o {
-                VerifyOutcome::Proven { obligation } => Some(obligation.clone()),
-                _ => None,
-            })
-            .collect();
-        store.put(CachedArtifact {
-            content_hash: key.clone(),
-            module_name: name.clone(),
-            mod_hash: compiled.mod_hash.clone(),
-            clvm_hex: compiled.clvm_hex.clone(),
-            puzzle_bytes: compiled.puzzle_bytes,
-            verified_invariants: proven,
-            erased_guards: compiled.crash_subsumed_guards.len(),
-        })?;
-    }
+    let (compiled, cached_hf2_bytes) = if let Some(cm) = cached_cm {
+        (cm, existing_hit.and_then(|h| h.hf2_bytes))
+    } else {
+        let cm = compile_module(&name, &ast, opt.to_config())?;
+        let hf2_b = if target == ClvmTarget::Mainnet {
+            set_active_target(ClvmTarget::Hf2);
+            let res = compile_module_bytecode_only(&name, &ast, opt.to_config())
+                .ok()
+                .map(|m| m.puzzle_bytes);
+            set_active_target(ClvmTarget::Mainnet);
+            res
+        } else {
+            None
+        };
+        if !no_cache {
+            let proven: Vec<String> = cm
+                .z3_outcomes
+                .iter()
+                .filter_map(|o| match o {
+                    VerifyOutcome::Proven { obligation } => Some(obligation.clone()),
+                    _ => None,
+                })
+                .collect();
+            store.put(CachedArtifact {
+                content_hash: key.clone(),
+                module_name: name.clone(),
+                mod_hash: cm.mod_hash.clone(),
+                clvm_hex: cm.clvm_hex.clone(),
+                puzzle_bytes: cm.puzzle_bytes,
+                verified_invariants: proven,
+                erased_guards: cm.crash_subsumed_guards.len(),
+                compiled_json: serde_json::to_string(&cm).ok(),
+                hf2_bytes: hf2_b,
+            })?;
+        }
+        (cm, hf2_b)
+    };
 
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("create out-dir {}: {e}", out_dir.display()))?;
@@ -609,16 +685,20 @@ fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode, no_cache: bool) -> Resul
         elapsed_ms
     );
     if target == ClvmTarget::Mainnet {
-        // Savings lint: what the same source compiles to once hard fork 2 activates.
-        set_active_target(ClvmTarget::Hf2);
-        let hf2 = compile_module(&name, &ast, opt.to_config());
-        set_active_target(ClvmTarget::Mainnet);
-        if let Ok(hf2) = hf2 {
-            let saved = compiled.puzzle_bytes as i64 - hf2.puzzle_bytes as i64;
+        let hf2_b = cached_hf2_bytes.or_else(|| {
+            set_active_target(ClvmTarget::Hf2);
+            let res = compile_module_bytecode_only(&name, &ast, opt.to_config())
+                .ok()
+                .map(|m| m.puzzle_bytes);
+            set_active_target(ClvmTarget::Mainnet);
+            res
+        });
+        if let Some(hf2_puzzle_bytes) = hf2_b {
+            let saved = compiled.puzzle_bytes as i64 - hf2_puzzle_bytes as i64;
             if saved > 0 {
                 println!(
                     "  hint: --target hf2 would compile this to {} B (-{saved} B, -{} mempool cost per spend)",
-                    hf2.puzzle_bytes,
+                    hf2_puzzle_bytes,
                     saved * COST_PER_BYTE as i64
                 );
             }
@@ -754,6 +834,8 @@ fn cmd_bench(chia_dao_dir: &Path) -> Result<(), String> {
             puzzle_bytes: cm.puzzle_bytes,
             verified_invariants: Vec::new(),
             erased_guards: cm.crash_subsumed_guards.len(),
+            compiled_json: None,
+            hf2_bytes: None,
         })?;
         compiled_map.insert(m.to_string(), (ast, cm));
     }
@@ -1089,7 +1171,7 @@ fn cmd_trace(
     if let Some(src_file) = file {
         let name = module_stem(src_file);
         let ast = load_module_with_imports(src_file)?;
-        let compiled = compile_module(&name, &ast, OptConfig::default())?;
+        let compiled = compile_module_bytecode_only(&name, &ast, OptConfig::default())?;
         let (curried_args, synth_sol) = synthesize_direct_trace_inputs(&ast, &compiled);
         let puzzle = if curried_args.is_empty() {
             compiled.clvm_expr.clone()

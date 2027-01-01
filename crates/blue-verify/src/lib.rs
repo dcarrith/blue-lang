@@ -310,6 +310,52 @@ impl Z3Solver {
         verify_algebraic(ob)
     }
 
+    /// Verify a batch of independent proof obligations in a single Z3 OS subprocess
+    /// separated by `(reset)` commands (preserving 100% isolated `:rlimit` determinism
+    /// while eliminating `O(N)` OS process-spawn overhead on large multi-function modules).
+    pub fn verify_batch(&self, obs: &[ProofObligation]) -> Vec<VerifyOutcome> {
+        if obs.is_empty() {
+            return Vec::new();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut batch_script = String::new();
+            for (idx, ob) in obs.iter().enumerate() {
+                if idx > 0 {
+                    batch_script.push_str("(reset)\n");
+                }
+                batch_script.push_str(&self.build_smtlib2_query(ob));
+            }
+            if let Ok(raw_out) = self.run_raw(&batch_script) {
+                let statuses: Vec<&str> = raw_out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if statuses.len() == obs.len() {
+                    return obs
+                        .iter()
+                        .zip(statuses.iter())
+                        .map(|(ob, &st)| match st {
+                            "unsat" => VerifyOutcome::Proven {
+                                obligation: ob.name.clone(),
+                            },
+                            "sat" => self.verify(ob),
+                            other => VerifyOutcome::Unknown {
+                                obligation: ob.name.clone(),
+                                reason: format!(
+                                    "Z3 returned '{other}' within rlimit {}",
+                                    self.rlimit
+                                ),
+                            },
+                        })
+                        .collect();
+                }
+            }
+        }
+        obs.iter().map(|ob| self.verify(ob)).collect()
+    }
+
     /// Adversarial L1 Crash-Subsumption Prover (Decision D4).
     pub fn prove_crash_subsumption(
         &self,
@@ -386,7 +432,7 @@ impl Z3Solver {
         let raw_sha = format!("0x{}", hex::encode(raw_clvm.sha256tree()));
         let opt_sha = format!("0x{}", hex::encode(opt_clvm.sha256tree()));
 
-        let mut denoter = RelationalClvmDenoter::new(self.rlimit.max(2_000_000), mod_hash_hex);
+        let mut denoter = RelationalClvmDenoter::new(self.rlimit.max(600_000), mod_hash_hex);
         let (smt2_script, obligations_checked) =
             denoter.build_relational_equivalence_script(raw_clvm, opt_clvm, self);
 

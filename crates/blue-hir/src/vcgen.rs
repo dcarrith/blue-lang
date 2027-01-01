@@ -204,9 +204,7 @@ struct FnVerifyEnv<'a> {
     fn_decl: &'a FnDecl,
     check_totality: bool,
     entry_decreases: Option<SmtExpr>,
-    solver: &'a Z3Solver,
-    outcomes: &'a mut Vec<VerifyOutcome>,
-    axioms: &'a mut Vec<String>,
+    pending_obligations: &'a mut Vec<ProofObligation>,
 }
 
 /// Run function-level Z3 VCGen (`requires`/`ensures`/`emitted.*`/`ghost`/`prove!`) and `#[total]` / `decreases`
@@ -243,7 +241,7 @@ pub fn verify_module_functions(
         fresh_counter: 0,
     };
 
-    let mut outcomes = Vec::new();
+    let mut pending_obligations = Vec::new();
 
     for it in &module.items {
         let Item::Fn(f) = it else {
@@ -292,9 +290,7 @@ pub fn verify_module_functions(
             fn_decl: f,
             check_totality,
             entry_decreases,
-            solver,
-            outcomes: &mut outcomes,
-            axioms: &mut axioms,
+            pending_obligations: &mut pending_obligations,
         };
 
         let open_paths = ctx.walk_stmts(&f.body, init_state, &mut fenv)?;
@@ -307,6 +303,21 @@ pub fn verify_module_functions(
                     .insert("result".to_string(), SymVal::Scalar(SmtExpr::IntLit(0)));
                 ctx.verify_ensures_on_exit(&mut fall_state, &mut fenv)?;
             }
+        }
+    }
+
+    let outcomes = solver.verify_batch(&pending_obligations);
+    for outcome in &outcomes {
+        match outcome {
+            VerifyOutcome::Counterexample { obligation, model } => {
+                return Err(format!(
+                    "Z3 Formal Verification FAILED for '{obligation}':\nCounterexample:\n{model}"
+                ));
+            }
+            VerifyOutcome::Unknown { obligation, .. } => {
+                axioms.push(format!("solver:rlimit_unknown({obligation})"));
+            }
+            VerifyOutcome::Proven { .. } => {}
         }
     }
 
@@ -526,20 +537,7 @@ impl<'a> VcModuleCtx<'a> {
             assumptions: bool_assumptions,
             goal: bool_goal,
         };
-        let outcome = fenv.solver.verify(&ob);
-        match &outcome {
-            VerifyOutcome::Counterexample { obligation, model } => {
-                return Err(format!(
-                    "Z3 Formal Verification FAILED for '{obligation}':\nCounterexample:\n{model}"
-                ));
-            }
-            VerifyOutcome::Unknown { obligation, .. } => {
-                fenv.axioms
-                    .push(format!("solver:rlimit_unknown({obligation})"));
-            }
-            VerifyOutcome::Proven { .. } => {}
-        }
-        fenv.outcomes.push(outcome);
+        fenv.pending_obligations.push(ob);
         Ok(())
     }
 

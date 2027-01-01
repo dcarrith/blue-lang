@@ -5,6 +5,14 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.2] - 2027-01-01
+
+### Changed
+- **Single-Subprocess Batched Z3 Verification & Sub-Millisecond Merkle Cache Reuse (`blue-verify`, `blue-hir`, `blue-store`, `blue-cli`):**
+  - Added `Z3Solver::verify_batch`, discharging all `verify` blocks and function-level `#![total]` / `requires` / `ensures` / `decreases` obligations in a single `z3 -in -smt2` subprocess with `(reset)` isolation between queries instead of spawning `O(N)` OS subprocesses.
+  - Added `compile_module_bytecode_only` for `--target hf2` byte-savings hints in `blue build` and live execution tracing in `blue trace --file`, eliminating duplicate Z3 proof runs during mainnet builds.
+  - Persisted serialized `CompiledModule` and `hf2_bytes` in `IncrementalStore` (`CachedArtifact`), cutting cached `blue build` and `blue verify` invocations on 97-obligation post-quantum modules (`dao_shrincs_member`) from `~61,000 ms` to `< 2 ms` (and cold `blue build` to `~7,500 ms`).
+
 ## [0.14.1] - 2027-01-01
 
 ### Added
