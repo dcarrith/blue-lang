@@ -1,0 +1,139 @@
+// pqc_hybrid_precommit_vault.blue
+// ===========================================================================
+// Reference Quantum-Safe 2-Phase Precommit + 2-of-2 Hybrid (BLS12-381 + SHRINCS)
+// Chia Covenant in Blue (`v0.17.0`).
+//
+// Mitigates both long-lived curried-key exposure and mempool quantum front-running:
+//   1. 2-of-2 Hybrid Authorization: Every spend requires BOTH a classical
+//      BLS12-381 `AggSigMe` signature AND a pure-SHA-256 post-quantum `SHRINCS`
+//      (`FXMSS/WOTS+C` stateful or `SLH-DSA` stateless `Bytes48`) signature.
+//   2. 2-Phase SHA-256 Precommit + Relative Block Timelock: Withdrawals must
+//      first stage `precommit_spend_hash(recipient_ph, payout, salt)` (Mode 1)
+//      and wait `delay_blocks` (`AssertHeightRelative`, Mode 2), while Mode 3
+//      cancels any staged precommit and rotates `next_shrincs_pk`.
+// ===========================================================================
+
+#![total]
+#![pqc_strict]
+
+import std::pqc::*;
+
+inline const ZERO_COMMIT: Bytes32 = 0x0000000000000000000000000000000000000000000000000000000000000000;
+
+verify vault_mojo_conservation(my_amount: Int, payout: Int, change: Int) {
+    assume my_amount > 0;
+    assume payout > 0 && payout <= my_amount;
+    assume change == my_amount - payout;
+    assert change >= 0 && payout + change == my_amount;
+}
+
+inline fn vault_puzzle_hash(
+    mod_hash: Bytes32,
+    bls_pk: PublicKey,
+    pqc_pk: Bytes48,
+    delay: Int,
+    commit: Bytes32,
+) -> Bytes32 {
+    return curry_tree_hash(
+        mod_hash,
+        [
+            tree_hash_atom(mod_hash),
+            tree_hash_atom(bls_pk as Bytes),
+            tree_hash_atom(pqc_pk as Bytes),
+            tree_hash_atom(delay),
+            tree_hash_atom(commit),
+        ],
+    );
+}
+
+#[puzzle]
+export fn pqc_hybrid_precommit_vault(
+    #[curried] vault_mod_hash: Bytes32,
+    #[curried] bls_pk: PublicKey,
+    #[curried] shrincs_pk: Bytes48,
+    #[curried] delay_blocks: Int,
+    #[curried] pending_commit: Bytes32,
+    mode: Int,
+    my_coin_id: Bytes32,
+    my_amount: Int,
+    target_hash_or_ph: Bytes32,
+    payout: Int,
+    salt: Bytes32,
+    next_shrincs_pk: Bytes48,
+    shrincs_sig: Bytes,
+)
+  needs {
+    Coin.AssertCoinId,
+    Coin.AssertAmount,
+    Sig.AggSigMe,
+    Time.Assert,
+    Ledger.CreateCoin
+  }
+  fails {
+    NonPositiveBalance,
+    MalformedSolutionAtoms,
+    AlreadyStagedOrEmpty,
+    NoPendingPrecommit,
+    InvalidPayoutAmount,
+    PrecommitHashMismatch,
+    UnknownVaultMode,
+    BadShrincsInputs,
+    BadStatefulSigLength,
+    BadWotsChecksum,
+    BadStatelessSigLength,
+    RootMismatch
+  }
+  requires { delay_blocks >= 6 && delay_blocks <= 50000 }
+  ensures {
+    emitted.created_mojos == my_amount && emitted.has(AssertMyCoinId { coin_id: my_coin_id }) && emitted.has(AssertMyAmount { amount: my_amount });
+  } {
+    assert my_amount > 0, NonPositiveBalance;
+    assert (my_coin_id as Bytes).length == 32 & (target_hash_or_ph as Bytes).length == 32 & (salt as Bytes).length == 32 & (next_shrincs_pk as Bytes).length == 48, MalformedSolutionAtoms;
+    let action_digest = sha256(
+        "BLUE-PQC-VAULT-v1" + my_coin_id + tree_hash_atom(mode) + target_hash_or_ph + tree_hash_atom(payout) + salt + next_shrincs_pk as Bytes,
+    );
+    shrincs_verify(shrincs_pk, action_digest, shrincs_sig);
+    emit AssertMyCoinId { coin_id: my_coin_id };
+    emit AssertMyAmount { amount: my_amount };
+    emit AggSigMe { public_key: bls_pk, message: action_digest };
+    if mode == 1 {
+        assert pending_commit == ZERO_COMMIT & target_hash_or_ph != ZERO_COMMIT, AlreadyStagedOrEmpty;
+        let staged_ph = vault_puzzle_hash(
+            vault_mod_hash,
+            bls_pk,
+            next_shrincs_pk,
+            delay_blocks,
+            target_hash_or_ph,
+        );
+        emit CreateCoin { puzzle_hash: staged_ph, amount: my_amount, memos: nil };
+    } else if mode == 2 {
+        assert pending_commit != ZERO_COMMIT, NoPendingPrecommit;
+        assert payout > 0 & payout <= my_amount, InvalidPayoutAmount;
+        let expected_commit = precommit_spend_hash(target_hash_or_ph, payout, salt);
+        assert expected_commit == pending_commit, PrecommitHashMismatch;
+        emit AssertHeightRelative { height: delay_blocks };
+        emit CreateCoin { puzzle_hash: target_hash_or_ph, amount: payout, memos: nil };
+        let change = my_amount - payout;
+        if change > 0 {
+            let idle_ph = vault_puzzle_hash(
+                vault_mod_hash,
+                bls_pk,
+                next_shrincs_pk,
+                delay_blocks,
+                ZERO_COMMIT,
+            );
+            emit CreateCoin { puzzle_hash: idle_ph, amount: change, memos: nil };
+        }
+    } else if mode == 3 {
+        let rotated_ph = vault_puzzle_hash(
+            vault_mod_hash,
+            bls_pk,
+            next_shrincs_pk,
+            delay_blocks,
+            ZERO_COMMIT,
+        );
+        emit CreateCoin { puzzle_hash: rotated_ph, amount: my_amount, memos: nil };
+    } else {
+        fail UnknownVaultMode;
+    }
+}

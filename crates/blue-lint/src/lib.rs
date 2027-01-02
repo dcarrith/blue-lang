@@ -23,9 +23,9 @@ pub struct LintDiagnostic {
 }
 
 /// Lint a parsed (or import-resolved) Blue `Module` for consensus security, capability least-privilege,
-/// Kraft Depth-6 path cliffs, and redundant CLVM opcodes.
+/// Kraft Depth-6 path cliffs, and redundant CLVM opcodes (plus PQC hygiene when `#![pqc_strict]` is set).
 pub fn lint_module(module: &Module) -> Vec<LintDiagnostic> {
-    lint_module_scoped(module, None)
+    lint_module_with_options(module, None, module.is_pqc_strict)
 }
 
 /// Lint a module while restricting reported per-function diagnostics to `only_fns` when imported
@@ -34,6 +34,16 @@ pub fn lint_module_scoped(
     module: &Module,
     only_fns: Option<&BTreeSet<String>>,
 ) -> Vec<LintDiagnostic> {
+    lint_module_with_options(module, only_fns, module.is_pqc_strict)
+}
+
+/// Lint a module with optional function scoping and opt-in post-quantum hygiene (`--pqc` or `#![pqc_strict]`).
+pub fn lint_module_with_options(
+    module: &Module,
+    only_fns: Option<&BTreeSet<String>>,
+    pqc_mode: bool,
+) -> Vec<LintDiagnostic> {
+    let enforce_pqc = pqc_mode || module.is_pqc_strict;
     let mut diags = Vec::new();
 
     // Build function map for transitive capability/call reachability
@@ -212,6 +222,17 @@ pub fn lint_module_scoped(
                 if !var_len_sol_bytes.is_empty() {
                     scan_ambiguous_hash_concat(&f.name, &f.body, f.span, &var_len_sol_bytes, &mut diags);
                 }
+            }
+
+            // BLUE-PQC001..003: Opt-in Post-Quantum Hygiene (`blue lint --pqc` or `#![pqc_strict]`)
+            if enforce_pqc && f.is_puzzle {
+                scan_pqc_hygiene_for_puzzle(
+                    f,
+                    &fn_map,
+                    &call_graph,
+                    direct_caps.get(&f.name),
+                    &mut diags,
+                );
             }
         }
     }
@@ -744,6 +765,159 @@ fn scan_ambiguous_hash_concat(
             }
         }
     });
+}
+
+fn type_has_ecc_pubkey(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(n) => matches!(n.as_str(), "PublicKey" | "R1PublicKey" | "K1PublicKey"),
+        TypeExpr::List(inner) => type_has_ecc_pubkey(inner),
+        TypeExpr::Tuple(items) | TypeExpr::Union(items) => items.iter().any(type_has_ecc_pubkey),
+        TypeExpr::Fn { params, ret } => {
+            params.iter().any(|p| type_has_ecc_pubkey(&p.ty)) || type_has_ecc_pubkey(ret)
+        }
+        TypeExpr::Nil | TypeExpr::Unit => false,
+    }
+}
+
+fn type_has_256bit_ecdsa(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(n) => matches!(
+            n.as_str(),
+            "R1PublicKey" | "K1PublicKey" | "R1Signature" | "K1Signature"
+        ),
+        TypeExpr::List(inner) => type_has_256bit_ecdsa(inner),
+        TypeExpr::Tuple(items) | TypeExpr::Union(items) => items.iter().any(type_has_256bit_ecdsa),
+        TypeExpr::Fn { params, ret } => {
+            params.iter().any(|p| type_has_256bit_ecdsa(&p.ty)) || type_has_256bit_ecdsa(ret)
+        }
+        TypeExpr::Nil | TypeExpr::Unit => false,
+    }
+}
+
+fn scan_pqc_hygiene_for_puzzle(
+    f: &FnDecl,
+    fn_map: &BTreeMap<String, &FnDecl>,
+    call_graph: &BTreeMap<String, BTreeSet<String>>,
+    used_caps_opt: Option<&BTreeSet<String>>,
+    diags: &mut Vec<LintDiagnostic>,
+) {
+    let mut reachable = BTreeSet::new();
+    let mut stack = vec![f.name.clone()];
+    while let Some(cur) = stack.pop() {
+        if reachable.insert(cur.clone()) {
+            if let Some(callees) = call_graph.get(&cur) {
+                for c in callees {
+                    if !reachable.contains(c) {
+                        stack.push(c.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut uses_pqc_hash_sig = false;
+    let mut uses_256bit_ecdsa = f.params.iter().any(|p| type_has_256bit_ecdsa(&p.ty));
+    let mut uses_any_ecc_sig = used_caps_opt.is_some_and(|caps| {
+        caps.contains("Sig.AggSigMe") || caps.contains("Sig.AggSigUnsafe")
+    });
+    let mut has_relative_timelock = false;
+
+    for rname in &reachable {
+        if rname == "shrincs_verify" || rname.ends_with("__shrincs_verify") {
+            uses_pqc_hash_sig = true;
+        }
+        if matches!(rname.as_str(), "secp256r1_verify" | "secp256k1_verify") {
+            uses_256bit_ecdsa = true;
+            uses_any_ecc_sig = true;
+        }
+        if matches!(rname.as_str(), "bls_verify" | "bls_pairing_identity") {
+            uses_any_ecc_sig = true;
+        }
+        if let Some(rf) = fn_map.get(rname) {
+            if rf.params.iter().any(|p| type_has_256bit_ecdsa(&p.ty)) {
+                uses_256bit_ecdsa = true;
+            }
+            blue_syntax::walk::visit_stmts(&rf.body, &mut |e| match e {
+                Expr::Call { callee, args } => {
+                    if callee == "clvm_verify"
+                        && matches!(
+                            args.get(1),
+                            Some(Expr::Str(s)) if s == "shrincs"
+                        )
+                    {
+                        uses_pqc_hash_sig = true;
+                    }
+                    if callee == "clvm_verify"
+                        && matches!(
+                            args.get(1),
+                            Some(Expr::Bytes(b)) if b.as_slice() == b"shrincs"
+                        )
+                    {
+                        uses_pqc_hash_sig = true;
+                    }
+                }
+                Expr::StructInit { name, .. } => {
+                    if name.starts_with("AggSig") {
+                        uses_any_ecc_sig = true;
+                    }
+                    if matches!(name.as_str(), "AssertHeightRelative" | "AssertSecondsRelative") {
+                        has_relative_timelock = true;
+                    }
+                }
+                _ => {}
+            });
+        }
+    }
+
+    let any_curry = f.params.iter().any(|p| p.is_curried);
+    let curries_ecc_pk = any_curry
+        && f.params
+            .iter()
+            .any(|p| p.is_curried && type_has_ecc_pubkey(&p.ty));
+    let emits_create_coin = used_caps_opt.is_some_and(|c| c.contains("Ledger.CreateCoin"))
+        || stmts_use_struct(&f.body, "CreateCoin");
+
+    if curries_ecc_pk && emits_create_coin && !uses_pqc_hash_sig {
+        diags.push(LintDiagnostic {
+            code: "BLUE-PQC001",
+            severity: LintSeverity::Warning,
+            line: f.span.line,
+            col: f.span.col,
+            message: format!(
+                "puzzle '{}' curries a static elliptic-curve public key in a coin-creating covenant without a post-quantum `shrincs_verify` guard",
+                f.name
+            ),
+            help: "pair the curried key with `import std::pqc::shrincs_verify;` (`Bytes48` SHRINCS root) or rotate one-time UTXO puzzle hashes so public keys are never reused across spends".into(),
+        });
+    }
+
+    if uses_256bit_ecdsa && !uses_pqc_hash_sig {
+        diags.push(LintDiagnostic {
+            code: "BLUE-PQC002",
+            severity: LintSeverity::Warning,
+            line: f.span.line,
+            col: f.span.col,
+            message: format!(
+                "puzzle '{}' relies on standalone ~256-bit ECDSA (`R1PublicKey` P-256 or `K1PublicKey` secp256k1) without a post-quantum hash co-signer",
+                f.name
+            ),
+            help: "require a `2-of-2` hybrid `shrincs_verify(pqc_pk, msg_hash, pqc_sig)` check alongside ECDSA per post-quantum transition guidance".into(),
+        });
+    }
+
+    if curries_ecc_pk && uses_any_ecc_sig && !uses_pqc_hash_sig && !has_relative_timelock {
+        diags.push(LintDiagnostic {
+            code: "BLUE-PQC003",
+            severity: LintSeverity::Warning,
+            line: f.span.line,
+            col: f.span.col,
+            message: format!(
+                "puzzle '{}' authorizes curried-ECC spends in a single mempool step without `shrincs_verify` or an N-block `SHA-256` precommit timelock",
+                f.name
+            ),
+            help: "require `shrincs_verify` or gate withdrawals behind a 2-phase `std::pqc::precommit_spend_hash` + `AssertHeightRelative` timelock against mempool quantum front-running".into(),
+        });
+    }
 }
 
 #[cfg(test)]

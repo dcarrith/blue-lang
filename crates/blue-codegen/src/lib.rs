@@ -71,6 +71,10 @@ pub fn generate_rust_driver(cm: &CompiledModule) -> String {
         cm.target.tag()
     ));
     out.push_str(&format!(
+        "pub const QUANTUM_POSTURE: &str = \"{}\";\n",
+        cm.quantum_posture
+    ));
+    out.push_str(&format!(
         "pub const MOD_HASH_HEX: &str = \"0x{}\";\n",
         cm.mod_hash
     ));
@@ -210,6 +214,13 @@ pub fn generate_rust_driver(cm: &CompiledModule) -> String {
     ));
     out.push_str("    }\n");
     out.push_str("}\n");
+
+    if cm.uses_shrincs {
+        out.push_str("\n/// Post-quantum `SHRINCS` (`FXMSS/WOTS+C` + `SLH-DSA`) off-chain signing helpers (`std::pqc`).\n");
+        out.push_str("pub mod shrincs {\n");
+        out.push_str("    pub use blue_clvm::shrincs::{derive_stateful_public_key, sign_stateful, verify_shrincs_raw};\n");
+        out.push_str("}\n");
+    }
     out
 }
 
@@ -233,6 +244,10 @@ pub fn generate_ts_driver(cm: &CompiledModule) -> String {
     out.push_str(&format!(
         "export const PUZZLE_HEX = \"{}\" as const;\n",
         cm.clvm_hex
+    ));
+    out.push_str(&format!(
+        "export const QUANTUM_POSTURE = \"{}\" as const;\n",
+        cm.quantum_posture
     ));
 
     let needs_ts: Vec<String> = cm.needs.iter().map(|s| format!("\"{s}\"")).collect();
@@ -359,8 +374,182 @@ pub fn generate_ts_driver(cm: &CompiledModule) -> String {
     out.push_str("  emit(node);\n");
     out.push_str("  return buf.slice(0, off);\n");
     out.push_str("}\n");
+
+    if cm.uses_shrincs {
+        out.push_str(TS_SHRINCS_HELPER_BLOCK);
+    }
     out
 }
+
+const TS_SHRINCS_HELPER_BLOCK: &str = r#"
+// Zero-dependency pure-SHA-256 `SHRINCS` (`FXMSS/WOTS+C`) stateful keygen & signer (`std::pqc`).
+const SHRINCS_K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+]);
+
+export function sha256Bytes(chunks: ReadonlyArray<Uint8Array>): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const padLen = ((total + 9 + 63) >> 6) << 6;
+  const msg = new Uint8Array(padLen);
+  let off = 0;
+  for (const c of chunks) { msg.set(c, off); off += c.length; }
+  msg[total] = 0x80;
+  const dv = new DataView(msg.buffer);
+  const bits = total * 8;
+  dv.setUint32(padLen - 8, Math.floor(bits / 0x100000000), false);
+  dv.setUint32(padLen - 4, bits >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
+  for (let b = 0; b < padLen; b += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(b + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, bb = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHRINCS_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & bb) ^ (a & c) ^ (bb & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = bb; bb = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + bb) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  const out = new Uint8Array(32);
+  const odv = new DataView(out.buffer);
+  [h0, h1, h2, h3, h4, h5, h6, h7].forEach((v, i) => odv.setUint32(i * 4, v, false));
+  return out;
+}
+
+export function shrincsSignStateful(
+  masterSeed32: Uint8Array,
+  depth: number,
+  leafIndex: number,
+  messageHash32: Uint8Array,
+): { readonly publicKey48: Uint8Array; readonly signature: Uint8Array } {
+  if (masterSeed32.byteLength !== 32 || messageHash32.byteLength !== 32) {
+    throw new RangeError("masterSeed32 and messageHash32 must be 32 bytes");
+  }
+  if (!Number.isInteger(depth) || depth < 1 || depth > 12) {
+    throw new RangeError("stateful SHRINCS depth must be between 1 and 12");
+  }
+  const numLeaves = 1 << depth;
+  if (!Number.isInteger(leafIndex) || leafIndex < 0 || leafIndex >= numLeaves) {
+    throw new RangeError("SHRINCS leafIndex out of tree bounds");
+  }
+  const enc = (s: string): Uint8Array => Uint8Array.from(s, (ch) => ch.charCodeAt(0));
+  const z48 = new Uint8Array(48);
+  const z12 = new Uint8Array(12);
+  const u32be = (v: number): Uint8Array => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, v >>> 0, false);
+    return b;
+  };
+  const u64be = (v: number): Uint8Array => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setUint32(4, v >>> 0, false);
+    return b;
+  };
+  const prefix = (h: number, idx: number, t: number): Uint8Array => {
+    const p = new Uint8Array(10);
+    p[0] = h & 0xff;
+    p.set(u64be(idx), 1);
+    p[9] = t & 0xff;
+    return p;
+  };
+  const address = (p10: Uint8Array, w1: number, w2: number, w3: number): Uint8Array => {
+    const a = new Uint8Array(22);
+    a.set(p10, 0); a.set(u32be(w1), 10); a.set(u32be(w2), 14); a.set(u32be(w3), 18);
+    return a;
+  };
+  const thash = (seed: Uint8Array, addr22: Uint8Array, data: Uint8Array): Uint8Array =>
+    sha256Bytes([seed, z48, addr22, data]).slice(0, 16);
+  const nibble = (d: Uint8Array, i: number): number =>
+    (i & 1) === 0 ? (d[i >> 1] >>> 4) & 0x0f : d[i >> 1] & 0x0f;
+  const height = 255 - depth;
+  const pkSeedDigest = sha256Bytes([enc("BLUE-SHRINCS-PK-SEED-v1"), masterSeed32]);
+  const pubSeed = pkSeedDigest.slice(0, 16);
+  const slRoot = pkSeedDigest.slice(16, 32);
+  const skChain = (idx: number, chain: number): Uint8Array =>
+    sha256Bytes([enc("BLUE-SHRINCS-FXMSS-SK-v1"), masterSeed32, Uint8Array.of(height), u64be(idx), u32be(chain)]).slice(0, 16);
+  const chainStep = (p10: Uint8Array, chain: number, s0: number, s1: number, node: Uint8Array): Uint8Array => {
+    let cur = node;
+    for (let s = s0; s < s1; s++) cur = thash(pubSeed, address(p10, 0, chain, s), cur);
+    return cur;
+  };
+  const levels: Uint8Array[][] = [];
+  const leaves: Uint8Array[] = [];
+  for (let idx = 0; idx < numLeaves; idx++) {
+    const p16 = prefix(height, idx, 16);
+    const tips = new Uint8Array(512);
+    for (let i = 0; i < 32; i++) tips.set(chainStep(p16, i, 0, 15, skChain(idx, i)), i * 16);
+    const la = new Uint8Array(22); la.set(prefix(height, idx, 17), 0); la.set(z12, 10);
+    leaves.push(thash(pubSeed, la, tips));
+  }
+  levels.push(leaves);
+  for (let d = 0; d < depth; d++) {
+    const prev = levels[d];
+    const next: Uint8Array[] = [];
+    for (let p = 0; p < prev.length / 2; p++) {
+      const pair = new Uint8Array(32); pair.set(prev[p * 2], 0); pair.set(prev[p * 2 + 1], 16);
+      const na = new Uint8Array(22); na.set(prefix(height + d + 1, p, 18), 0); na.set(z12, 10);
+      next.push(thash(pubSeed, na, pair));
+    }
+    levels.push(next);
+  }
+  const sfRoot = levels[depth][0];
+  const publicKey48 = new Uint8Array(48);
+  publicKey48.set(pubSeed, 0); publicKey48.set(slRoot, 16); publicKey48.set(sfRoot, 32);
+  const r = sha256Bytes([enc("BLUE-SHRINCS-RAND-v1"), masterSeed32, u32be(leafIndex), messageHash32]).slice(0, 16);
+  const leafBytes = new Uint8Array(9); leafBytes[0] = height; leafBytes.set(u64be(leafIndex), 1);
+  const inner = sha256Bytes([r, pubSeed, sfRoot, leafBytes, new Uint8Array(2), slRoot, messageHash32]);
+  const digest = sha256Bytes([r, pubSeed, inner, leafBytes]);
+  const p22 = prefix(height, leafIndex, 22);
+  const z4 = new Uint8Array(4);
+  let ctrBytes = new Uint8Array(2);
+  let digits = new Uint8Array(16);
+  for (let ctr = 0; ctr <= 0xffff; ctr++) {
+    ctrBytes = Uint8Array.of((ctr >>> 8) & 0xff, ctr & 0xff);
+    digits = sha256Bytes([pubSeed, z48, p22, digest, z4, ctrBytes]).slice(0, 16);
+    let sum = 0;
+    for (let i = 0; i < 32; i++) sum += nibble(digits, i);
+    if (sum === 240) break;
+  }
+  const idxSize = (depth + 7) >> 3;
+  const idxBe = u64be(leafIndex).slice(8 - idxSize);
+  const signature = new Uint8Array(17 + idxSize + 514 + depth * 16);
+  signature[0] = height;
+  signature.set(r, 1);
+  signature.set(idxBe, 17);
+  const start = 17 + idxSize;
+  signature.set(ctrBytes, start);
+  const p16 = prefix(height, leafIndex, 16);
+  for (let i = 0; i < 32; i++) {
+    signature.set(chainStep(p16, i, 0, nibble(digits, i), skChain(leafIndex, i)), start + 2 + i * 16);
+  }
+  let curIdx = leafIndex;
+  for (let d = 0; d < depth; d++) {
+    signature.set(levels[d][curIdx ^ 1], start + 514 + d * 16);
+    curIdx >>= 1;
+  }
+  return { publicKey48, signature };
+}
+"#;
 
 fn map_type_to_ts(ty: &TypeExpr) -> String {
     match ty {
@@ -412,6 +601,7 @@ struct Chip0043AbiManifest {
     module: String,
     entrypoint: String,
     abi_layout: &'static str,
+    quantum_posture: String,
     mod_hash: String,
     puzzle_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -464,6 +654,7 @@ struct AbiVerification {
 struct AbiClearSigning {
     standard: &'static str,
     agent_protocol: &'static str,
+    quantum_posture: String,
     delegates_arbitrary_conditions: bool,
     display_intent: String,
     permitted_ledger_actions: Vec<String>,
@@ -515,6 +706,7 @@ pub fn generate_chip0043_abi(cm: &CompiledModule) -> Result<String, String> {
             PuzzleAbi::ChiaStandard => "chia_standard",
             PuzzleAbi::PackedHuffman => "packed_huffman_depth6",
         },
+        quantum_posture: cm.quantum_posture.clone(),
         mod_hash: format!("0x{}", cm.mod_hash),
         puzzle_bytes: cm.puzzle_bytes,
         max_cost_ceiling: cm.max_cost,
@@ -564,6 +756,7 @@ pub fn generate_chip0043_abi(cm: &CompiledModule) -> Result<String, String> {
         chip0043_clear_signing: AbiClearSigning {
             standard: "CHIP-0043",
             agent_protocol: "SEP-2640",
+            quantum_posture: cm.quantum_posture.clone(),
             delegates_arbitrary_conditions: cm.delegates_arbitrary_conditions,
             display_intent: format!(
                 "Execute verified Blue puzzle '{}' (target {}, mod_hash 0x{}..) requiring capabilities [{}]{}",

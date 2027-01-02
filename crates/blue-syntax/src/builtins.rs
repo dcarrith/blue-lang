@@ -322,6 +322,14 @@ pub const BUILTINS: &[BuiltinSpec] = &[
         3,
         None,
     ),
+    hf2_only(spec(
+        "clvm_verify",
+        "fn clvm_verify(cost: Int, index: Bytes | Int | nil, ...args: Any)",
+        &["cost: Int", "index: Bytes | Int | nil", "...args: Any"],
+        "CHIP-0068 CLVM leaf verify operator (opcode 37, --target hf2). Charges canonical u64 cost >= 500 and runs check index (returning nil or faulting).",
+        2,
+        None,
+    )),
 ];
 
 /// Look up a builtin by name.

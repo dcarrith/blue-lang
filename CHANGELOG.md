@@ -5,6 +5,21 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2027-01-02
+
+### Added
+- **Built-In Post-Quantum `std::pqc` Standard Library, Native `SHRINCS` Signers & Reference Quantum-Safe Covenant (`blue-syntax`, `blue-clvm`, `blue-hir`, `blue-codegen`):**
+  - Embedded `#![total]` `std::pqc` (`import std::pqc::*;` / `import std::pqc::shrincs_verify;` across `blue-cli`, `blue-lsp`, and filesystem-free in-browser `blue-wasm`) providing `shrincs_verify(public_key: Bytes48, message_hash: Bytes32, signature: Bytes)` (stateful `FXMSS/WOTS+C` `height < 255` + stateless `SLH-DSA` `height == 255` pure-`SHA-256` signatures, pinned to Bram Cohen's `bramcohen/chialisp-shrincs` `285fd6f`) and `precommit_spend_hash(recipient_ph: Bytes32, amount: Int, salt: Bytes32) -> Bytes32`.
+  - Added `blue_clvm::shrincs` (`verify_shrincs_raw`, `derive_stateful_public_key`, `sign_stateful`) and dual-target `SHRINCS` off-chain signing helpers in `<module>.driver.rs` and zero-dependency `<module>.driver.ts`.
+  - Added deterministic `quantum_posture` (`"pqc_hash_only"` | `"pqc_hybrid"` | `"ecc_precommit_shielded"` | `"ecc_ephemeral_utxo"` | `"ecc_reused_pubkey_exposed"`) to `<module>.abi.json`, `.driver.rs`, and `.driver.ts`.
+  - Added [`examples/pqc/pqc_hybrid_precommit_vault.blue`](examples/pqc/pqc_hybrid_precommit_vault.blue) (`#![total]`, `#![pqc_strict]`): a Z3-verified 2-phase `SHA-256` Precommit + `AssertHeightRelative` Timelock + `2-of-2` Classical (`BLS12-381` `AggSigMe`) & Post-Quantum (`SHRINCS` `Bytes48`) covenant with `emitted.created_mojos == my_amount` balance conservation proven across all spend modes.
+- **`CHIP-0068` Runtime CLVM `verify` Operator (`opcode 37`, `--target hf2`; `blue-syntax`, `blue-clvm`, `blue-hir`, `blue-egraph`, `blue-verify`, `blue-migrate`):**
+  - Registered `--target hf2` builtin `clvm_verify(cost: Int, index: Bytes | Int | nil, ...args: Any)` (`opcode 37`, `MIN_COST = 500`, canonical non-negative `u64` cost encoding, atom `index` check, strict `NO_UNKNOWN_OPS` mempool mode vs. soft-fork forward-compatibility mode, `"sha256"` and `"shrincs"` HF2 check indices, and Time-Warp `TracingChiaDialect` causal provenance; attributed to **Richard Kiss**, [`Chia-Network/chips#235`](https://github.com/Chia-Network/chips/pull/235)).
+  - Added contextual parser disambiguation so top-level `verify theorem(...) { ... }` remains exclusively for `0`-byte compile-time Z3 theorems while expression-level `verify(cost, index, ...)` inside function bodies and migrated Chialisp `(verify cost index ...)` lower cleanly to `clvm_verify(...)`.
+  - Added `#![total]` Z3 proof obligation `500 <= cost <= 18_446_744_073_709_551_615` (`chip0068_verify_cost_in_u64_range`) and `#[max_cost(N)]` symbolic cost integration.
+- **Opt-In Post-Quantum Hygiene Linter (`blue lint --pqc` & `#![pqc_strict]`; `blue-lint`, `blue-cli`, `blue-fmt`, `blue-lsp`):**
+  - Added `#![pqc_strict]` module attribute (formatted idempotently by `blue fmt` and offered in `blue-lsp` completions) and CLI `blue lint --pqc` enforcing `BLUE-PQC001` (curried ECC public-key reuse in coin-creating covenants without `shrincs_verify`), `BLUE-PQC002` (standalone ~256-bit `R1PublicKey` P-256 or `K1PublicKey` `secp256k1` without `shrincs_verify`), and `BLUE-PQC003` (curried-ECC spends without `shrincs_verify` or an N-block `SHA-256` precommit timelock) while preserving `0` warnings on default `blue lint` across all 55 classical CHIP/DAO/dApp benchmark modules.
+
 ## [0.16.0] - 2027-01-02
 
 ### Added

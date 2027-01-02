@@ -24,4 +24,5 @@ serde_json.workspace = true
 
 [dev-dependencies]
 blue-codegen = { path = "../blue-codegen" }
+blue-fmt = { path = "../blue-fmt" }
 blue-lint = { path = "../blue-lint" }

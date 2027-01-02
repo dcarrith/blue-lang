@@ -91,7 +91,7 @@ pub fn check_formatted(src: &str) -> Result<bool, String> {
 fn format_module(m: &Module, comments: &mut CommentCursor<'_>, out: &mut String) {
     let first_item_line = m.items.first().map(item_line).unwrap_or(usize::MAX);
 
-    if m.is_total || !m.imports.is_empty() {
+    if m.is_total || m.is_pqc_strict || !m.imports.is_empty() {
         // Flush file-header banner comments appearing before the first import/item
         let import_cut = first_item_line.saturating_sub(1);
         let mut header_end = 0usize;
@@ -114,9 +114,12 @@ fn format_module(m: &Module, comments: &mut CommentCursor<'_>, out: &mut String)
         }
         if m.is_total {
             out.push_str("#![total]\n");
-            if !m.imports.is_empty() || !m.items.is_empty() {
-                out.push('\n');
-            }
+        }
+        if m.is_pqc_strict {
+            out.push_str("#![pqc_strict]\n");
+        }
+        if (m.is_total || m.is_pqc_strict) && (!m.imports.is_empty() || !m.items.is_empty()) {
+            out.push('\n');
         }
         for imp in &m.imports {
             out.push_str(&format!("import {imp};\n"));
@@ -927,6 +930,7 @@ fn strip_spans_module(m: &Module) -> Module {
     let strip_stmts = |stmts: &[Stmt]| -> Vec<Stmt> { strip_spans_stmts(stmts) };
     Module {
         is_total: m.is_total,
+        is_pqc_strict: m.is_pqc_strict,
         imports: m.imports.clone(),
         items: m
             .items

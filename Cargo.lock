@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "blue-cli"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-clvm",
  "blue-codegen",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "blue-clvm"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "clvmr",
  "hex",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "blue-codegen"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-clvm",
  "blue-hir",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "blue-egraph"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-clvm",
  "serde",
@@ -171,18 +171,19 @@ dependencies = [
 
 [[package]]
 name = "blue-fmt"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-syntax",
 ]
 
 [[package]]
 name = "blue-hir"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-clvm",
  "blue-codegen",
  "blue-egraph",
+ "blue-fmt",
  "blue-lint",
  "blue-store",
  "blue-syntax",
@@ -196,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "blue-lint"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-syntax",
  "blue-types",
@@ -205,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "blue-lsp"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-clvm",
  "blue-egraph",
@@ -221,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "blue-migrate"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-clvm",
  "blue-egraph",
@@ -235,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "blue-store"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "hex",
  "serde",
@@ -245,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "blue-syntax"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "hex",
  "serde",
@@ -253,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "blue-types"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-syntax",
  "serde",
@@ -261,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "blue-verify"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-clvm",
  "hex",
@@ -271,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "blue-wasm"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blue-clvm",
  "blue-codegen",

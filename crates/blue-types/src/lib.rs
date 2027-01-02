@@ -702,6 +702,15 @@ impl ModuleTypeEnv {
 }
 
 pub fn check_module(module: &Module) -> Result<CheckedModuleSummary, Vec<String>> {
+    let expanded_storage;
+    let module = match blue_syntax::expand_std_imports(module) {
+        Ok(Some(m)) => {
+            expanded_storage = m;
+            &expanded_storage
+        }
+        Ok(None) => module,
+        Err(err) => return Err(vec![err]),
+    };
     let mut errors = Vec::new();
     let mut linear_structs: BTreeSet<String> = [
         "SingletonLineage".to_string(),

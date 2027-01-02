@@ -1011,6 +1011,23 @@ fn analyze_builtin_call(
             }
             t("Int")
         }
+        "clvm_verify" => {
+            if let Some(a0) = args.get_mut(0) {
+                let _ = analyze_expr(fn_name, a0, Some(&t("Int")), env, vc, fn_param_types, fn_ret_types);
+            }
+            if let Some(a1) = args.get_mut(1) {
+                let exp_idx = if matches!(a1, Expr::Int(_) | Expr::BigInt { .. }) {
+                    t("Int")
+                } else {
+                    t("Bytes")
+                };
+                let _ = analyze_expr(fn_name, a1, Some(&exp_idx), env, vc, fn_param_types, fn_ret_types);
+            }
+            for a in args.iter_mut().skip(2) {
+                let _ = analyze_expr(fn_name, a, None, env, vc, fn_param_types, fn_ret_types);
+            }
+            TypeExpr::Unit
+        }
         "keccak256_verify" => {
             if let Some(a0) = args.get_mut(0) {
                 let _ = analyze_expr(fn_name, a0, Some(&t("Bytes")), env, vc, fn_param_types, fn_ret_types);
@@ -1976,6 +1993,23 @@ fn coerce_builtin_call(
                 let _ = coerce_expr(a, Some(&t("Int")), env, fn_sigs);
             }
             t("Int")
+        }
+        "clvm_verify" => {
+            if let Some(a0) = args.get_mut(0) {
+                let _ = coerce_expr(a0, Some(&t("Int")), env, fn_sigs);
+            }
+            if let Some(a1) = args.get_mut(1) {
+                let exp_idx = if matches!(a1, Expr::Int(_) | Expr::BigInt { .. }) {
+                    t("Int")
+                } else {
+                    t("Bytes")
+                };
+                let _ = coerce_expr(a1, Some(&exp_idx), env, fn_sigs);
+            }
+            for a in args.iter_mut().skip(2) {
+                let _ = coerce_expr(a, None, env, fn_sigs);
+            }
+            TypeExpr::Unit
         }
         "keccak256_verify" => {
             if let Some(a0) = args.get_mut(0) {

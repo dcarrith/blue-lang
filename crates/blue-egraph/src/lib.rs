@@ -353,6 +353,7 @@ fn pair_op_exec_cost(head: &ClvmExpr) -> u64 {
             op::EQ => 117,
             op::ADD | op::SUB | op::GT => 90,
             op::SHA256 => 450,
+            op::VERIFY => 500,
             op::COINID => 800,
             op::MOD => 90,
             op::SHA256TREE => 700,

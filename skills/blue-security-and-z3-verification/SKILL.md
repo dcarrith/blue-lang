@@ -1,7 +1,7 @@
 ---
 name: blue-security-and-z3-verification
-description: Formally verify Chia smart coins in Blue using Z3 (:rlimit 500000) function contracts (requires/ensures/emitted.*/spec fn/ghost/prove!), #[total]/decreases trap-freedom, per-puzzle relational CLVM translation validation, AnTT trust tiers, Blood capability effects (needs/fails), transitive linear UTXO handles, and blue vp protocol closure.
-version: 0.14.0
+description: Formally verify Chia smart coins in Blue using Z3 (:rlimit 500000) function contracts (requires/ensures/emitted.*/spec fn/ghost/prove!), #[total]/decreases trap-freedom, CHIP-0068 clvm_verify, std::pqc SHRINCS post-quantum covenants, blue lint --pqc, per-puzzle relational CLVM translation validation, AnTT trust tiers, Blood capability effects (needs/fails), transitive linear UTXO handles, and blue vp protocol closure.
+version: 0.17.0
 ---
 
 # Security & Z3 Formal Verification in Blue (`blue-security-and-z3-verification`)
@@ -90,3 +90,10 @@ export fn singleton_controller(
 ## 4. Multi-Puzzle SpendBundle Protocol Verification (`blue vp`)
 
 For protocols spanning multiple interacting coins (DAOs, Action Layers, Slots, CAT Makers), run `blue vp <dir>` (or `blue vp <dir> --json`) to verify that every CHIP-0025 `SendMessage` (`66`) mode bit (`0x00..0x3f`) pairs cleanly with a `ReceiveMessage` (`67`) consumer and all Z3 obligations hold (`Protocol Verdict: SOUND`).
+
+## 5. Post-Quantum Smart-Coin Hygiene (`std::pqc`, `#![pqc_strict]` & `CHIP-0068` `clvm_verify`)
+
+- **Embedded `std::pqc` Standard Library:** Import `import std::pqc::*;` in any `.blue` file (or in-browser `verify.proven.blue` session) to use `#![total]` `shrincs_verify(public_key: Bytes48, message_hash: Bytes32, signature: Bytes)` (`FXMSS/WOTS+C` stateful `height < 255` + `SLH-DSA` stateless `height == 255` pure-`SHA-256` signatures) and `precommit_spend_hash(recipient_ph: Bytes32, amount: Int, salt: Bytes32) -> Bytes32`.
+- **2-Phase Precommit + `2-of-2` Hybrid Covenants:** Long-lived stateful vaults (`examples/pqc/pqc_hybrid_precommit_vault.blue`) pair `BLS12-381` `AggSigMe` with `shrincs_verify` (`quantum_posture: "pqc_hybrid"` in `<module>.abi.json`) and gate withdrawals behind a 2-phase `SHA-256` precommit + `AssertHeightRelative` timelock, neutralizing both cross-spend key reuse and mempool quantum front-running.
+- **Quantum Hygiene Linter (`blue lint --pqc` / `#![pqc_strict]`):** Enforces `BLUE-PQC001` (no unguarded curried ECC public-key reuse across coin-creating spends), `BLUE-PQC002` (no standalone ~256-bit `R1PublicKey` P-256 or `K1PublicKey` `secp256k1` without `shrincs_verify`), and `BLUE-PQC003` (curried-ECC spends require `shrincs_verify` or an N-block `SHA-256` precommit timelock).
+- **`CHIP-0068` Runtime CLVM `verify` Operator (`opcode 37`, `--target hf2`):** Top-level `verify theorem(...) { ... }` remains a `0`-byte compile-time Z3 theorem, while `clvm_verify(cost, index, ...args)` (and contextual `verify(cost, index, ...)` inside function bodies) emits `CHIP-0068` `opcode 37` on `--target hf2`, proving `500 <= cost <= 18_446_744_073_709_551_615` under `#![total]` and integrating `cost` into `#[max_cost(N)]`.

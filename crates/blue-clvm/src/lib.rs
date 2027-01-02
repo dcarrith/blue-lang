@@ -2,10 +2,14 @@
 //! `sha256tree` (`mod_hash`) computation, standard Chia currying, and `clvmr`
 //! consensus execution & mempool cost profiler.
 
+pub mod shrincs;
+
+pub use clvmr::chia_dialect::ClvmFlags;
 use clvmr::allocator::{Allocator, NodePtr, SExp};
-use clvmr::chia_dialect::{ChiaDialect, ClvmFlags};
+use clvmr::chia_dialect::ChiaDialect;
 use clvmr::cost::Cost;
 use clvmr::dialect::{Dialect, OperatorSet};
+use clvmr::error::EvalErr;
 use clvmr::reduction::{Reduction, Response};
 use clvmr::run_program::run_program;
 use clvmr::serde::{node_from_bytes, node_to_bytes};
@@ -52,6 +56,8 @@ pub mod op {
     pub const ANY: u8 = 33; // any
     pub const ALL: u8 = 34; // all
     pub const SOFTFORK: u8 = 36; // softfork
+    pub const VERIFY: u8 = 37; // verify (CHIP-0068 leaf check operator, hard fork 2)
+    pub const VERIFY_MIN_COST: u64 = 500;
     pub const POINT_ADD: u8 = 29; // point_add / g1_add (BLS12-381 G1)
     pub const PUBKEY_FOR_EXP: u8 = 30; // pubkey_for_exp (G1 generator * scalar)
     pub const COINID: u8 = 48; // coinid (CHIP-0011 softfork / standard-cl-26)
@@ -168,6 +174,7 @@ pub fn opcode_name(opcode: u8) -> Option<&'static str> {
         op::ANY => "any",
         op::ALL => "all",
         op::SOFTFORK => "softfork",
+        op::VERIFY => "verify",
         op::COINID => "coinid",
         op::G1_SUBTRACT => "g1_subtract",
         op::G1_MULTIPLY => "g1_multiply",
@@ -447,7 +454,7 @@ impl ClvmExpr {
                 if is_op_head
                     && b.len() == 1
                     && opcode_name(b[0]).is_some()
-                    && (!in_quote || b[0] <= op::SOFTFORK) =>
+                    && (!in_quote || b[0] <= op::VERIFY) =>
             {
                 opcode_name(b[0]).unwrap_or_default().to_string()
             }
@@ -827,26 +834,258 @@ pub struct SpendMetrics {
     pub output: ClvmExpr,
 }
 
+/// Decode a canonical non-negative `u64` CLVM atom per `CHIP-0068` (`clvm_rs#896`):
+/// - Must be an atom (not a pair).
+/// - Negative values (`bytes[0] & 0x80 != 0`) fault.
+/// - Non-canonical leading zeros (`[0x00]` instead of `[]`, or `[0x00, b, ...]` where `b & 0x80 == 0`) fault.
+/// - Magnitude must fit in `<= 8` bytes (`0..=u64::MAX`).
+fn decode_chip0068_canonical_u64(
+    allocator: &Allocator,
+    node: NodePtr,
+    op_ptr: NodePtr,
+) -> Result<u64, EvalErr> {
+    let SExp::Atom = allocator.sexp(node) else {
+        return Err(EvalErr::InvalidOpArg(
+            op_ptr,
+            "verify cost must be an atom".to_string(),
+        ));
+    };
+    let atom = allocator.atom(node);
+    let b = atom.as_ref();
+    if b.is_empty() {
+        return Ok(0);
+    }
+    if (b[0] & 0x80) != 0 {
+        return Err(EvalErr::InvalidOpArg(
+            op_ptr,
+            "verify cost must not be negative".to_string(),
+        ));
+    }
+    if b.len() == 1 && b[0] == 0 {
+        return Err(EvalErr::InvalidOpArg(
+            op_ptr,
+            "verify cost is not canonical".to_string(),
+        ));
+    }
+    if b.len() >= 2 && b[0] == 0 && (b[1] & 0x80) == 0 {
+        return Err(EvalErr::InvalidOpArg(
+            op_ptr,
+            "verify cost is not canonical".to_string(),
+        ));
+    }
+    let mag = if b[0] == 0 { &b[1..] } else { b };
+    if mag.len() > 8 {
+        return Err(EvalErr::InvalidOpArg(
+            op_ptr,
+            "verify cost exceeds u64::MAX".to_string(),
+        ));
+    }
+    let mut buf = [0u8; 8];
+    buf[8 - mag.len()..].copy_from_slice(mag);
+    Ok(u64::from_be_bytes(buf))
+}
+
+/// Evaluate `CHIP-0068` `(verify COST INDEX ARG ...)` (`opcode 37`, enabled on `ClvmTarget::Hf2`).
+fn eval_chip0068_verify(
+    allocator: &mut Allocator,
+    op_ptr: NodePtr,
+    args: NodePtr,
+    max_cost: Cost,
+    flags: ClvmFlags,
+) -> Response {
+    let mut arg_ptrs = Vec::new();
+    let mut cursor = args;
+    while let SExp::Pair(head, tail) = allocator.sexp(cursor) {
+        arg_ptrs.push(head);
+        cursor = tail;
+    }
+    if arg_ptrs.len() < 2 {
+        return Err(EvalErr::InvalidOpArg(
+            op_ptr,
+            "verify takes at least 2 arguments".to_string(),
+        ));
+    }
+
+    let cost = decode_chip0068_canonical_u64(allocator, arg_ptrs[0], op_ptr)?;
+    if cost < op::VERIFY_MIN_COST {
+        return Err(EvalErr::InvalidOpArg(
+            op_ptr,
+            format!("verify cost must be >= {}", op::VERIFY_MIN_COST),
+        ));
+    }
+    if cost > max_cost {
+        return Err(EvalErr::CostExceeded);
+    }
+
+    let SExp::Atom = allocator.sexp(arg_ptrs[1]) else {
+        return Err(EvalErr::InvalidOpArg(
+            op_ptr,
+            "verify index must be an atom".to_string(),
+        ));
+    };
+    let index_bytes = allocator.atom(arg_ptrs[1]).as_ref().to_vec();
+
+    match index_bytes.as_slice() {
+        b"sha256" => {
+            if arg_ptrs.len() != 4 {
+                return Err(EvalErr::InvalidOpArg(
+                    op_ptr,
+                    "verify 'sha256' expects (verify cost \"sha256\" preimage expected32)"
+                        .to_string(),
+                ));
+            }
+            let (SExp::Atom, SExp::Atom) =
+                (allocator.sexp(arg_ptrs[2]), allocator.sexp(arg_ptrs[3]))
+            else {
+                return Err(EvalErr::InvalidOpArg(
+                    op_ptr,
+                    "verify 'sha256' arguments must be atoms".to_string(),
+                ));
+            };
+            let preimage = allocator.atom(arg_ptrs[2]);
+            let expected = allocator.atom(arg_ptrs[3]);
+            let digest = Sha256::digest(preimage.as_ref());
+            if digest.as_slice() != expected.as_ref() {
+                return Err(EvalErr::InvalidOpArg(
+                    op_ptr,
+                    "verify 'sha256' digest mismatch".to_string(),
+                ));
+            }
+        }
+        b"shrincs" => {
+            if arg_ptrs.len() != 5 {
+                return Err(EvalErr::InvalidOpArg(
+                    op_ptr,
+                    "verify 'shrincs' expects (verify cost \"shrincs\" pubkey48 msg32 sig)"
+                        .to_string(),
+                ));
+            }
+            let (SExp::Atom, SExp::Atom, SExp::Atom) = (
+                allocator.sexp(arg_ptrs[2]),
+                allocator.sexp(arg_ptrs[3]),
+                allocator.sexp(arg_ptrs[4]),
+            ) else {
+                return Err(EvalErr::InvalidOpArg(
+                    op_ptr,
+                    "verify 'shrincs' arguments must be atoms".to_string(),
+                ));
+            };
+            let pk = allocator.atom(arg_ptrs[2]).as_ref().to_vec();
+            let msg = allocator.atom(arg_ptrs[3]).as_ref().to_vec();
+            let sig = allocator.atom(arg_ptrs[4]).as_ref().to_vec();
+            if let Err(reason) = shrincs::verify_shrincs_raw(&pk, &msg, &sig) {
+                return Err(EvalErr::InvalidOpArg(
+                    op_ptr,
+                    format!("verify 'shrincs' failed: {reason}"),
+                ));
+            }
+        }
+        _ => {
+            if flags.contains(ClvmFlags::NO_UNKNOWN_OPS) {
+                return Err(EvalErr::Unimplemented(op_ptr));
+            }
+        }
+    }
+
+    Ok(Reduction(cost, allocator.nil()))
+}
+
+struct BlueChiaDialect {
+    inner: ChiaDialect,
+    target: ClvmTarget,
+}
+
+impl BlueChiaDialect {
+    fn new(target: ClvmTarget, flags: ClvmFlags) -> Self {
+        Self {
+            inner: ChiaDialect::new(flags),
+            target,
+        }
+    }
+}
+
+impl Dialect for BlueChiaDialect {
+    fn quote_kw(&self) -> u32 {
+        self.inner.quote_kw()
+    }
+
+    fn apply_kw(&self) -> u32 {
+        self.inner.apply_kw()
+    }
+
+    fn softfork_kw(&self) -> u32 {
+        self.inner.softfork_kw()
+    }
+
+    fn softfork_extension(&self, ext: u32) -> OperatorSet {
+        self.inner.softfork_extension(ext)
+    }
+
+    fn flags(&self) -> ClvmFlags {
+        self.inner.flags()
+    }
+
+    fn gc_candidate(&self, allocator: &Allocator, op: NodePtr) -> bool {
+        self.inner.gc_candidate(allocator, op)
+    }
+
+    fn allow_unknown_ops(&self) -> bool {
+        self.inner.allow_unknown_ops()
+    }
+
+    fn op(
+        &self,
+        allocator: &mut Allocator,
+        op: NodePtr,
+        args: NodePtr,
+        max_cost: Cost,
+        extensions: OperatorSet,
+    ) -> Response {
+        if self.target == ClvmTarget::Hf2
+            && extensions == OperatorSet::Default
+            && matches!(allocator.sexp(op), SExp::Atom)
+            && allocator.atom(op).as_ref() == [op::VERIFY]
+        {
+            return eval_chip0068_verify(allocator, op, args, max_cost, self.inner.flags());
+        }
+        self.inner.op(allocator, op, args, max_cost, extensions)
+    }
+}
+
 /// Execute `puzzle` (optionally curried beforehand) against `solution` using Chia's
-/// consensus `ChiaDialect` (`clvmr 0.22.0`) and return exact execution and mempool costs.
+/// consensus `ChiaDialect` (`clvmr 0.22.0` + `CHIP-0068` on `ClvmTarget::Hf2`) and return exact execution and mempool costs.
 pub fn execute_puzzle(
     puzzle: &ClvmExpr,
     solution: &ClvmExpr,
     unroll_base_puzzle_bytes: Option<usize>,
 ) -> Result<SpendMetrics, String> {
+    let target = active_target();
+    execute_puzzle_with_target_and_flags(
+        puzzle,
+        solution,
+        unroll_base_puzzle_bytes,
+        target,
+        target.flags(),
+        MAX_BLOCK_COST as Cost,
+    )
+}
+
+/// Execute `puzzle` against `solution` with explicit `ClvmTarget`, `ClvmFlags`, and `max_cost` budget.
+pub fn execute_puzzle_with_target_and_flags(
+    puzzle: &ClvmExpr,
+    solution: &ClvmExpr,
+    unroll_base_puzzle_bytes: Option<usize>,
+    target: ClvmTarget,
+    flags: ClvmFlags,
+    max_cost: Cost,
+) -> Result<SpendMetrics, String> {
     let mut allocator = Allocator::new();
     let puzzle_ptr = puzzle.to_node_ptr(&mut allocator)?;
     let sol_ptr = solution.to_node_ptr(&mut allocator)?;
 
-    let dialect = ChiaDialect::new(active_target().flags());
-    let reduction = run_program(
-        &mut allocator,
-        &dialect,
-        puzzle_ptr,
-        sol_ptr,
-        MAX_BLOCK_COST as Cost,
-    )
-    .map_err(|e| format!("CLVM execution raised/failed: {e:?}"))?;
+    let dialect = BlueChiaDialect::new(target, flags);
+    let reduction = run_program(&mut allocator, &dialect, puzzle_ptr, sol_ptr, max_cost)
+        .map_err(|e| format!("CLVM execution raised/failed: {e:?}"))?;
 
     let puzzle_bytes = unroll_base_puzzle_bytes.unwrap_or_else(|| puzzle.serialized_len());
     let sol_bytes = solution.serialized_len();
@@ -1080,7 +1319,7 @@ struct TraceState {
 }
 
 struct TracingChiaDialect {
-    inner: ChiaDialect,
+    inner: BlueChiaDialect,
     state: RefCell<TraceState>,
 }
 
@@ -1257,8 +1496,9 @@ fn trace_puzzle_execution_internal(
     let mut solution_paths = HashMap::new();
     index_solution_subtrees(&allocator, sol_ptr, 1, 0, &mut solution_paths);
 
+    let target = active_target();
     let tracer = TracingChiaDialect {
-        inner: ChiaDialect::new(active_target().flags()),
+        inner: BlueChiaDialect::new(target, target.flags()),
         state: RefCell::new(TraceState {
             cumulative_op_cost: 0,
             steps: Vec::new(),

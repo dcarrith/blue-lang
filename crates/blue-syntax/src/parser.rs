@@ -96,6 +96,7 @@ impl Parser {
 
     fn parse_module(&mut self) -> Result<Module, String> {
         let mut is_total = false;
+        let mut is_pqc_strict = false;
         let mut imports = Vec::new();
         let mut items = Vec::new();
 
@@ -104,6 +105,7 @@ impl Parser {
             let attr = self.expect_ident()?;
             match attr.as_str() {
                 "total" => is_total = true,
+                "pqc_strict" => is_pqc_strict = true,
                 other => {
                     return Err(format!(
                         "unknown inner module attribute `#![{other}]` at {}:{}",
@@ -124,6 +126,9 @@ impl Parser {
                         TokenKind::ColonColon => path.push_str("::"),
                         TokenKind::Star => path.push('*'),
                         TokenKind::Dot => path.push('.'),
+                        TokenKind::LBrace => path.push('{'),
+                        TokenKind::RBrace => path.push('}'),
+                        TokenKind::Comma => path.push(','),
                         _ => {}
                     }
                 }
@@ -136,6 +141,7 @@ impl Parser {
 
         Ok(Module {
             is_total,
+            is_pqc_strict,
             imports,
             items,
         })
@@ -1254,6 +1260,30 @@ impl Parser {
                     params,
                     ret_ty,
                     body: Box::new(body),
+                })
+            }
+            TokenKind::Verify if self.peek() == &TokenKind::LParen => {
+                // Contextual disambiguation (CHIP-0068): top-level `verify name(...) { ... }`
+                // is a 0-byte Z3 theorem (`Item::Verify`), whereas expression-level `verify(cost, index, ...)`
+                // lowers directly to `clvm_verify(cost, index, ...)` (opcode 37 on `--target hf2`).
+                self.advance(); // eat `(`
+                let items = self.parse_call_arg_items()?;
+                self.expect(&TokenKind::RParen)?;
+                if items.iter().any(|i| matches!(i, ListItem::Spread(_))) {
+                    return Err(format!(
+                        "CHIP-0068 `verify(cost, index, ...)` does not support spread arguments at {}:{}",
+                        tok.span.line, tok.span.col
+                    ));
+                }
+                let args = items
+                    .into_iter()
+                    .map(|i| match i {
+                        ListItem::Elem(e) | ListItem::Spread(e) => e,
+                    })
+                    .collect();
+                Ok(Expr::Call {
+                    callee: "clvm_verify".to_string(),
+                    args,
                 })
             }
             TokenKind::Ident(mut name) => {

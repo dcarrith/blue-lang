@@ -18,6 +18,8 @@ pub struct Span {
 pub struct Module {
     #[serde(default)]
     pub is_total: bool,
+    #[serde(default)]
+    pub is_pqc_strict: bool,
     pub imports: Vec<String>,
     pub items: Vec<Item>,
 }

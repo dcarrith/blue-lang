@@ -11,7 +11,7 @@ use blue_hir::{
     compile_module, compile_module_bytecode_only, load_module_with_imports, run_module_tests,
     synthesize_direct_trace_inputs, verify_protocol_directory, CompiledModule,
 };
-use blue_lint::{lint_module_scoped, LintSeverity};
+use blue_lint::{lint_module_with_options, LintSeverity};
 use blue_migrate::{
     migrate_file_to_blue, MigrateOptions, MigrationReport, SourceDialect,
 };
@@ -91,13 +91,16 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Run Chia consensus security, least-authority capability, and mempool-cliff lints.
+    /// Run Chia consensus security, least-authority capability, mempool-cliff, and optional `--pqc` quantum hygiene lints.
     Lint {
         path: PathBuf,
         #[arg(long)]
         deny_warnings: bool,
         #[arg(long)]
         json: bool,
+        /// Enforce post-quantum smart-coin hygiene (`BLUE-PQC001..003`: static ECC key reuse, standalone P-256/secp256k1, and precommit timelocks).
+        #[arg(long)]
+        pqc: bool,
     },
     /// Execute inline `test` blocks directly on `clvmr 0.22.0` (`ChiaDialect`).
     Test { path: PathBuf },
@@ -202,7 +205,8 @@ fn run(cli: Cli) -> Result<(), String> {
             path,
             deny_warnings,
             json,
-        } => cmd_lint(&path, deny_warnings, json),
+            pqc,
+        } => cmd_lint(&path, deny_warnings, json, pqc),
         Commands::Test { path } => cmd_test(&path),
         Commands::Verify { file, json } => cmd_verify(&file, json, no_cache),
         Commands::Vp { dir, json } => cmd_vp(&dir, json),
@@ -293,7 +297,7 @@ fn cmd_fmt(path: &Path, check_only: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_lint(path: &Path, deny_warnings: bool, emit_json: bool) -> Result<(), String> {
+fn cmd_lint(path: &Path, deny_warnings: bool, emit_json: bool, pqc: bool) -> Result<(), String> {
     let files = collect_blue_files(path)?;
     let mut total_warnings = 0usize;
     let mut all_json = Vec::new();
@@ -335,7 +339,7 @@ fn cmd_lint(path: &Path, deny_warnings: bool, emit_json: bool) -> Result<(), Str
                 _ => {}
             }
         }
-        let diags = lint_module_scoped(&combined_for_caps, Some(&own_fn_names));
+        let diags = lint_module_with_options(&combined_for_caps, Some(&own_fn_names), pqc);
 
         for d in &diags {
             if d.severity == LintSeverity::Warning {

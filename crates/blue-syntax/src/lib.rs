@@ -3,12 +3,14 @@ pub mod bigint;
 pub mod builtins;
 pub mod lexer;
 pub mod parser;
+pub mod stdlib;
 pub mod walk;
 
 pub use ast::*;
 pub use builtins::{lookup_builtin, BuiltinAvailability, BuiltinSpec, BUILTINS};
 pub use lexer::{tokenize, tokenize_with_comments, Comment, Token, TokenKind};
 pub use parser::Parser;
+pub use stdlib::{expand_std_imports, parse_std_import_spec, STD_PQC_SOURCE};
 
 #[cfg(test)]
 mod tests {

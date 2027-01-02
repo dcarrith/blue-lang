@@ -199,6 +199,7 @@ pub fn lift_expanded_chialisp(
 
     Ok(Module {
         is_total: false,
+        is_pqc_strict: false,
         imports: expanded.external_imports.clone(),
         items,
     })
@@ -966,6 +967,16 @@ fn try_lift_void_verifier_stmts(
             }
             Ok(Some(vec![Stmt::Expr(Expr::Call {
                 callee: v.to_string(),
+                args: largs,
+            })]))
+        }
+        Some("verify") if args.len() >= 2 => {
+            let mut largs = Vec::with_capacity(args.len());
+            for a in args {
+                largs.push(lift_expr(a, scope)?);
+            }
+            Ok(Some(vec![Stmt::Expr(Expr::Call {
+                callee: "clvm_verify".to_string(),
                 args: largs,
             })]))
         }
@@ -1808,6 +1819,17 @@ fn lift_operator_or_call(
             }
             Ok(Expr::Call {
                 callee: "concat".to_string(),
+                args: largs,
+            })
+        }
+
+        "verify" if pos_args.len() >= 2 => {
+            let mut largs = Vec::with_capacity(pos_args.len());
+            for a in &pos_args {
+                largs.push(lift_expr(a, scope)?);
+            }
+            Ok(Expr::Call {
+                callee: "clvm_verify".to_string(),
                 args: largs,
             })
         }

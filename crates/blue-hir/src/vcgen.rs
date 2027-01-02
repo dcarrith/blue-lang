@@ -1489,7 +1489,26 @@ impl<'a> VcModuleCtx<'a> {
                     arg_vals.push(self.check_and_eval_expr(a, line, state, fenv)?);
                 }
 
-                // Builtin totality checks (`divmod`, `substr`)
+                // Builtin totality checks (`divmod`, `substr`, `clvm_verify`)
+                if fenv.check_totality && callee == "clvm_verify" && arg_vals.len() >= 2 {
+                    let cost_smt = arg_vals[0].as_smt()?;
+                    let goal = SmtExpr::And(vec![
+                        SmtExpr::Ge(Box::new(cost_smt.clone()), Box::new(SmtExpr::IntLit(500))),
+                        SmtExpr::Le(
+                            Box::new(cost_smt),
+                            Box::new(SmtExpr::IntLit(18_446_744_073_709_551_615)),
+                        ),
+                    ]);
+                    self.discharge(
+                        format!(
+                            "{}::line_{line}::chip0068_verify_cost_in_u64_range",
+                            fenv.fn_decl.name
+                        ),
+                        state,
+                        goal,
+                        fenv,
+                    )?;
+                }
                 if fenv.check_totality && callee == "divmod" && arg_vals.len() == 2 {
                     let denom = arg_vals[1].as_smt()?;
                     self.discharge(
@@ -3791,6 +3810,34 @@ impl<'a> CostBoundCtx<'a> {
                         ClvmTarget::Mainnet => 1_400,
                     },
                     "coinid" => 800,
+                    "clvm_verify" => {
+                        if let Some(c_expr) = args.first() {
+                            if let Some(k) = eval_nonneg_const(c_expr, self.consts) {
+                                k
+                            } else if let Some(bkey) = bound_target_key(c_expr) {
+                                if let Some(&k) = self.upper_bounds.get(&bkey) {
+                                    k
+                                } else if self.has_max_cost {
+                                    return Err(format!(
+                                        "#[max_cost] error in fn '{fn_name}': dynamic clvm_verify(cost, ...) requires an upper bound on '{}' (`requires {{ {} <= K }}` or `assert {} <= K;`)",
+                                        render_contract_expr_compact(c_expr),
+                                        render_contract_expr_compact(c_expr),
+                                        render_contract_expr_compact(c_expr),
+                                    ));
+                                } else {
+                                    500
+                                }
+                            } else if self.has_max_cost {
+                                return Err(format!(
+                                    "#[max_cost] error in fn '{fn_name}': dynamic clvm_verify(cost, ...) requires a constant or upper-bounded cost expression"
+                                ));
+                            } else {
+                                500
+                            }
+                        } else {
+                            500
+                        }
+                    }
                     "modpow" => 3_500,
                     "divmod" => 980,
                     "substr" | "concat" | "strlen" | "gt_bytes" => 260,

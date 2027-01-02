@@ -32,6 +32,10 @@ pub struct CompiledModule {
     pub target: ClvmTarget,
     #[serde(default)]
     pub delegates_arbitrary_conditions: bool,
+    #[serde(default)]
+    pub quantum_posture: String,
+    #[serde(default)]
+    pub uses_shrincs: bool,
     #[serde(skip, default = "ClvmExpr::nil")]
     pub clvm_expr: ClvmExpr,
     pub clvm_hex: String,
@@ -631,8 +635,12 @@ enum ImportSelector {
 pub fn load_module_with_imports(file: &Path) -> Result<Module, String> {
     let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
     let src = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-    let root = Parser::parse_source(&src)
+    let raw_root = Parser::parse_source(&src)
         .map_err(|e| format!("parse error in {}: {e}", file.display()))?;
+    let root = match blue_syntax::expand_std_imports(&raw_root)? {
+        Some(expanded) => expanded,
+        None => raw_root,
+    };
     if root.imports.is_empty() {
         return Ok(root);
     }
@@ -670,6 +678,7 @@ pub fn load_module_with_imports(file: &Path) -> Result<Module, String> {
 
     Ok(Module {
         is_total: root.is_total,
+        is_pqc_strict: root.is_pqc_strict,
         imports: Vec::new(),
         items: merged_items,
     })
@@ -752,8 +761,12 @@ fn resolve_imports_for_module(
             active_chain.insert(key.clone());
             let src = fs::read_to_string(&candidate)
                 .map_err(|e| format!("read imported {}: {e}", candidate.display()))?;
-            let parsed = Parser::parse_source(&src)
+            let raw_parsed = Parser::parse_source(&src)
                 .map_err(|e| format!("parse error in imported {}: {e}", candidate.display()))?;
+            let parsed = match blue_syntax::expand_std_imports(&raw_parsed)? {
+                Some(expanded) => expanded,
+                None => raw_parsed,
+            };
             let mut mod_items = if !parsed.imports.is_empty() {
                 resolve_imports_for_module(base_dir, &parsed.imports, active_chain, cache)?
             } else {
@@ -848,6 +861,14 @@ fn resolve_imports_for_module(
 /// Fast VCGen totality & contract check for a module without running full CLVM codegen or E-Graph saturation.
 /// Used by `blue-migrate` to automatically promote migrated modules or functions to `#![total]` / `#[total]`.
 pub fn check_module_totality(module: &Module) -> Result<(), String> {
+    let std_storage;
+    let module = match blue_syntax::expand_std_imports(module)? {
+        Some(expanded) => {
+            std_storage = expanded;
+            &std_storage
+        }
+        None => module,
+    };
     let checked_summary = check_module(module).map_err(|errs| errs.join("\n"))?;
     let mut consts = builtin_constants();
     let mut byte_consts = builtin_byte_const_set();
@@ -906,6 +927,14 @@ fn compile_module_with_mode(
     opt_config: OptConfig,
     run_full_proofs: bool,
 ) -> Result<CompiledModule, String> {
+    let std_storage;
+    let module = match blue_syntax::expand_std_imports(module)? {
+        Some(expanded) => {
+            std_storage = expanded;
+            &std_storage
+        }
+        None => module,
+    };
     // 1. Static Type, `needs`/`fails` Effect, & Linear Capability Check (`D5`)
     let checked_summary = check_module(module).map_err(|errs| errs.join("\n"))?;
 
@@ -1154,6 +1183,8 @@ fn compile_module_with_mode(
     };
 
     let delegates_arbitrary_conditions = puzzle_has_dynamic_delegation(&puzzle_fn);
+    let (quantum_posture, uses_shrincs) =
+        classify_module_quantum_posture(module, &puzzle_fn, &curried_params, &solution_params);
 
     Ok(CompiledModule {
         module_name: module_name.to_string(),
@@ -1161,6 +1192,8 @@ fn compile_module_with_mode(
         abi: puzzle_fn.abi,
         target: opt_config.target,
         delegates_arbitrary_conditions,
+        quantum_posture,
+        uses_shrincs,
         clvm_expr: opt_clvm,
         clvm_hex,
         puzzle_bytes,
@@ -1958,6 +1991,156 @@ fn type_contains_callable_program(ty: &TypeExpr) -> bool {
         }
         TypeExpr::Nil | TypeExpr::Unit => false,
     }
+}
+
+fn type_contains_ecc_key(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(n) => matches!(
+            n.as_str(),
+            "PublicKey" | "R1PublicKey" | "K1PublicKey" | "Signature" | "R1Signature" | "K1Signature"
+        ),
+        TypeExpr::List(inner) => type_contains_ecc_key(inner),
+        TypeExpr::Tuple(items) | TypeExpr::Union(items) => items.iter().any(type_contains_ecc_key),
+        TypeExpr::Fn { params, ret } => {
+            params.iter().any(|p| type_contains_ecc_key(&p.ty)) || type_contains_ecc_key(ret)
+        }
+        TypeExpr::Nil | TypeExpr::Unit => false,
+    }
+}
+
+fn type_contains_ecc_pubkey(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(n) => matches!(n.as_str(), "PublicKey" | "R1PublicKey" | "K1PublicKey"),
+        TypeExpr::List(inner) => type_contains_ecc_pubkey(inner),
+        TypeExpr::Tuple(items) | TypeExpr::Union(items) => {
+            items.iter().any(type_contains_ecc_pubkey)
+        }
+        TypeExpr::Fn { params, ret } => {
+            params.iter().any(|p| type_contains_ecc_pubkey(&p.ty)) || type_contains_ecc_pubkey(ret)
+        }
+        TypeExpr::Nil | TypeExpr::Unit => false,
+    }
+}
+
+fn classify_module_quantum_posture(
+    module: &Module,
+    puzzle_fn: &FnDecl,
+    curried_params: &[Param],
+    solution_params: &[Param],
+) -> (String, bool) {
+    let mut fn_map: BTreeMap<&str, &FnDecl> = BTreeMap::new();
+    for it in &module.items {
+        if let Item::Fn(f) = it {
+            fn_map.insert(f.name.as_str(), f);
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![puzzle_fn.name.clone()];
+    let mut uses_shrincs = false;
+    let mut uses_ecc_calls = puzzle_fn
+        .needs
+        .iter()
+        .any(|n| n == "Sig.AggSigMe" || n == "Sig.AggSigUnsafe");
+    let mut uses_time_assert = puzzle_fn.needs.iter().any(|n| n == "Time.Assert");
+    let mut emits_create_coin = puzzle_fn.needs.iter().any(|n| n == "Ledger.CreateCoin");
+
+    while let Some(fname) = queue.pop() {
+        if !visited.insert(fname.clone()) {
+            continue;
+        }
+        let Some(fdecl) = fn_map.get(fname.as_str()) else {
+            continue;
+        };
+        if fdecl
+            .needs
+            .iter()
+            .any(|n| n == "Sig.AggSigMe" || n == "Sig.AggSigUnsafe")
+        {
+            uses_ecc_calls = true;
+        }
+        if fdecl.needs.iter().any(|n| n == "Time.Assert") {
+            uses_time_assert = true;
+        }
+        if fdecl.needs.iter().any(|n| n == "Ledger.CreateCoin") {
+            emits_create_coin = true;
+        }
+        blue_syntax::walk::visit_stmts(&fdecl.body, &mut |e| match e {
+            Expr::Call { callee, args } => {
+                if callee == "shrincs_verify"
+                    || callee.ends_with("__shrincs_verify")
+                    || (callee == "clvm_verify"
+                        && matches!(
+                            args.get(1),
+                            Some(Expr::Str(s)) if s == "shrincs"
+                        ))
+                    || (callee == "clvm_verify"
+                        && matches!(
+                            args.get(1),
+                            Some(Expr::Bytes(b)) if b.as_slice() == b"shrincs"
+                        ))
+                {
+                    uses_shrincs = true;
+                }
+                if matches!(
+                    callee.as_str(),
+                    "bls_verify"
+                        | "bls_pairing_identity"
+                        | "secp256k1_verify"
+                        | "secp256r1_verify"
+                        | "point_add"
+                        | "g1_add"
+                        | "pubkey_for_exp"
+                        | "g1_subtract"
+                        | "g1_multiply"
+                        | "g1_negate"
+                        | "g1_map"
+                        | "g2_add"
+                        | "g2_subtract"
+                        | "g2_multiply"
+                        | "g2_negate"
+                        | "g2_map"
+                ) {
+                    uses_ecc_calls = true;
+                }
+                if fn_map.contains_key(callee.as_str()) && !visited.contains(callee) {
+                    queue.push(callee.clone());
+                }
+            }
+            Expr::StructInit { name, .. } => {
+                if name.starts_with("AggSig") {
+                    uses_ecc_calls = true;
+                }
+                if matches!(name.as_str(), "AssertHeightRelative" | "AssertSecondsRelative") {
+                    uses_time_assert = true;
+                }
+                if matches!(name.as_str(), "CreateCoin" | "ReserveCreateCoin") {
+                    emits_create_coin = true;
+                }
+            }
+            _ => {}
+        });
+    }
+
+    let curries_ecc_pk = curried_params
+        .iter()
+        .any(|p| type_contains_ecc_pubkey(&p.ty));
+    let sol_ecc = solution_params.iter().any(|p| type_contains_ecc_key(&p.ty));
+    let uses_ecc = uses_ecc_calls || curries_ecc_pk || sol_ecc;
+
+    let posture = if !uses_ecc {
+        "pqc_hash_only"
+    } else if uses_shrincs {
+        "pqc_hybrid"
+    } else if uses_time_assert {
+        "ecc_precommit_shielded"
+    } else if curries_ecc_pk && emits_create_coin {
+        "ecc_reused_pubkey_exposed"
+    } else {
+        "ecc_ephemeral_utxo"
+    };
+
+    (posture.to_string(), uses_shrincs)
 }
 
 fn puzzle_has_dynamic_delegation(puzzle_fn: &FnDecl) -> bool {
@@ -7656,6 +7839,7 @@ fn direct_opcode_builtin(name: &str) -> Option<(u8, TypeExpr)> {
         "g2_map" => (op::G2_MAP, t("Signature")),
         "bls_pairing_identity" => (op::BLS_PAIRING_IDENTITY, TypeExpr::Unit),
         "bls_verify" => (op::BLS_VERIFY, TypeExpr::Unit),
+        "clvm_verify" => (op::VERIFY, TypeExpr::Unit),
         "modpow" => (op::MODPOW, t("Int")),
         "lognot" => (op::LOGNOT, t("Int")),
         "strlen" => (op::STRLEN, t("Int")),
@@ -9103,7 +9287,8 @@ pub fn run_module_tests(
 
         let synth_mod = Module {
             is_total: module.is_total,
-            imports: Vec::new(),
+            is_pqc_strict: module.is_pqc_strict,
+            imports: module.imports.clone(),
             items: synth_items,
         };
         let compiled = compile_module(

@@ -1529,6 +1529,21 @@ impl RelationalClvmDenoter {
                         format!("(=> (is-EvalOk {res}) (not (is-ClvmPair (res-val {res}))))"),
                     );
                 }
+                if hb == &[op::VERIFY] {
+                    if evaled.len() < 2 {
+                        return "EvalTrap".to_string();
+                    }
+                    let mut guards: Vec<String> = evaled
+                        .iter()
+                        .map(|r| format!("(is-EvalTrap {r})"))
+                        .collect();
+                    guards.push(format!("(is-ClvmPair (res-val {}))", evaled[0]));
+                    guards.push(format!("(is-ClvmPair (res-val {}))", evaled[1]));
+                    return self.bind_res(format!(
+                        "(ite (or {}) EvalTrap {res})",
+                        guards.join(" ")
+                    ));
+                }
                 if is_atom_requiring_generic_op(hb) {
                     let bads: Vec<String> = evaled
                         .iter()

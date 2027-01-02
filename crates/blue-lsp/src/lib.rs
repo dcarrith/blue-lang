@@ -558,6 +558,14 @@ impl BlueLanguageServer {
                 "Enforces compile-time Z3 proofs of non-zero division/modulo, slice bounds, and `decreases` recursive termination.",
             ));
             items.push(make_completion(
+                "pqc_strict",
+                20,
+                "#![pqc_strict] post-quantum hygiene enforcement",
+                "pqc_strict",
+                1,
+                "Enables `BLUE-PQC001..003` static elliptic-curve key reuse, standalone P-256/secp256k1, and precommit timelock lints.",
+            ));
+            items.push(make_completion(
                 "partial",
                 20,
                 "#[partial] opt-out from #![total]",
