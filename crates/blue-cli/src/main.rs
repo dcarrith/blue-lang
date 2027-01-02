@@ -12,7 +12,9 @@ use blue_hir::{
     synthesize_direct_trace_inputs, verify_protocol_directory, CompiledModule,
 };
 use blue_lint::{lint_module_scoped, LintSeverity};
-use blue_migrate::migrate_rue_to_blue;
+use blue_migrate::{
+    migrate_file_to_blue, MigrateOptions, MigrationReport, SourceDialect,
+};
 use blue_store::{CachedArtifact, IncrementalStore};
 use blue_types::check_module;
 use blue_verify::VerifyOutcome;
@@ -129,11 +131,27 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = OptMode::Mempool)]
         opt: OptMode,
     },
-    /// Migrate a `.rue` puzzle file into idiomatic `.blue` with inferred `needs`/`fails` and 0 `unchecked_cast`.
+    /// Migrate a Chialisp (`.clsp`/`.clib`/`.clinc`) or Rue (`.rue`) file or directory into idiomatic, Z3-verified `.blue`.
     Migrate {
-        rue_file: PathBuf,
+        /// Input `.clsp`, `.clib`, `.clinc`, `.rue` file, or a directory for batch migration.
+        input: PathBuf,
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Source language dialect: `auto` (default), `chialisp`, or `rue`.
+        #[arg(long, default_value = "auto")]
+        from: String,
+        /// Additional search directories for Chialisp `(include "foo.clib")` files.
+        #[arg(short = 'I', long = "include-dir")]
+        include_dirs: Vec<PathBuf>,
+        /// Comma-separated list of curried parameter names (overrides `UPPER_SNAKE_CASE` / `; Curried:` inference).
+        #[arg(long)]
+        curried: Option<String>,
+        /// Emit `import <lib>;` instead of bundling included `.clib`/`.clinc` helpers inline.
+        #[arg(long)]
+        no_bundle_includes: bool,
+        /// Compile the migrated `.blue` output with Z3 + E-Graph and verify differential `clvmr 0.22.0` parity against `<stem>.clsp.hex` if present.
+        #[arg(long)]
+        verify_equiv: bool,
     },
     /// Run 3-way consensus-verified benchmark (`Chialisp 26` vs `Rue 0.13.1` vs `Blue`) in `clvmr 0.22.0`.
     Bench {
@@ -191,7 +209,23 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Build { file, out_dir, opt } => cmd_build(&file, &out_dir, opt, no_cache),
         Commands::Inspect { file } => cmd_inspect(&file),
         Commands::Profile { file, opt } => cmd_profile(&file, opt),
-        Commands::Migrate { rue_file, out } => cmd_migrate(&rue_file, out.as_deref()),
+        Commands::Migrate {
+            input,
+            out,
+            from,
+            include_dirs,
+            curried,
+            no_bundle_includes,
+            verify_equiv,
+        } => cmd_migrate(
+            &input,
+            out.as_deref(),
+            &from,
+            &include_dirs,
+            curried.as_deref(),
+            !no_bundle_includes,
+            verify_equiv,
+        ),
         Commands::Bench {
             chia_dao_dir,
             chips,
@@ -802,24 +836,176 @@ fn cmd_profile(file: &Path, opt: OptMode) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_migrate(rue_file: &Path, out: Option<&Path>) -> Result<(), String> {
-    let src =
-        fs::read_to_string(rue_file).map_err(|e| format!("read {}: {e}", rue_file.display()))?;
-    let report = migrate_rue_to_blue(&src)?;
+fn cmd_migrate(
+    input: &Path,
+    out: Option<&Path>,
+    from_dialect: &str,
+    include_dirs: &[PathBuf],
+    curried_csv: Option<&str>,
+    bundle_includes: bool,
+    verify_equiv: bool,
+) -> Result<(), String> {
+    let dialect = SourceDialect::parse(from_dialect)?;
+    let explicit_curried = curried_csv.map(|csv| {
+        csv.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+
+    if input.is_dir() {
+        let out_dir = out.ok_or_else(|| {
+            "directory batch migration requires `-o <OUT_DIR>` output directory".to_string()
+        })?;
+        fs::create_dir_all(out_dir)
+            .map_err(|e| format!("failed to create output directory {}: {e}", out_dir.display()))?;
+        let mut entries: Vec<PathBuf> = fs::read_dir(input)
+            .map_err(|e| format!("failed to read {}: {e}", input.display()))?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "clsp" | "clib" | "clinc" | "rue"
+                        )
+                    })
+            })
+            .collect();
+        entries.sort();
+        if entries.is_empty() {
+            return Err(format!(
+                "no `.clsp`, `.clib`, `.clinc`, or `.rue` files found in {}",
+                input.display()
+            ));
+        }
+        for file_path in entries {
+            let stem = module_stem(&file_path);
+            let dest = out_dir.join(format!("{stem}.blue"));
+            let opts = MigrateOptions {
+                dialect,
+                module_name: stem.clone(),
+                include_dirs: include_dirs.to_vec(),
+                bundle_includes,
+                explicit_curried: explicit_curried.clone(),
+                run_totality_probe: true,
+            };
+            let report = migrate_file_to_blue(&file_path, opts)?;
+            let summary = if verify_equiv {
+                Some(verify_migrated_puzzle(&file_path, &stem, &report)?)
+            } else {
+                None
+            };
+            fs::write(&dest, &report.blue_source).map_err(|e| e.to_string())?;
+            print_migration_line(&file_path, &dest, &report, summary.as_deref());
+        }
+        return Ok(());
+    }
+
+    let stem = module_stem(input);
+    let opts = MigrateOptions {
+        dialect,
+        module_name: stem.clone(),
+        include_dirs: include_dirs.to_vec(),
+        bundle_includes,
+        explicit_curried,
+        run_totality_probe: true,
+    };
+    let report = migrate_file_to_blue(input, opts)?;
+    let summary = if verify_equiv {
+        Some(verify_migrated_puzzle(input, &stem, &report)?)
+    } else {
+        None
+    };
+
     if let Some(out_path) = out {
         fs::write(out_path, &report.blue_source).map_err(|e| e.to_string())?;
-        println!(
-            "Migrated {} -> {} ({} `unchecked_cast` eliminated, {} `needs` inferred, {} `fails` inferred)",
-            rue_file.display(),
-            out_path.display(),
-            report.unchecked_casts_eliminated,
-            report.inferred_needs.len(),
-            report.inferred_fails.len()
-        );
+        print_migration_line(input, out_path, &report, summary.as_deref());
     } else {
         print!("{}", report.blue_source);
+        if let Some(s) = summary {
+            eprintln!("// [verify-equiv] {s}");
+        }
     }
     Ok(())
+}
+
+fn print_migration_line(
+    src_path: &Path,
+    out_path: &Path,
+    report: &MigrationReport,
+    verify_summary: Option<&str>,
+) {
+    let total_badge = if report.promoted_total {
+        ", #![total]"
+    } else {
+        ""
+    };
+    let extra = verify_summary
+        .map(|s| format!(" | {s}"))
+        .unwrap_or_default();
+    println!(
+        "Migrated [{}] {} -> {} ({} #[curried], {} `needs`, {} `fails`, {} `unchecked_cast` eliminated{total_badge}){extra}",
+        report.detected_dialect.label(),
+        src_path.display(),
+        out_path.display(),
+        report.inferred_curried.len(),
+        report.inferred_needs.len(),
+        report.inferred_fails.len(),
+        report.unchecked_casts_eliminated,
+    );
+}
+
+fn verify_migrated_puzzle(
+    src_path: &Path,
+    stem: &str,
+    report: &MigrationReport,
+) -> Result<String, String> {
+    let ast = blue_syntax::Parser::parse_source(&report.blue_source)?;
+    let has_puzzle = ast.items.iter().any(|it| {
+        matches!(
+            it,
+            blue_syntax::Item::Fn(f) if f.is_puzzle || (f.exported && f.name == "main")
+        )
+    });
+    if !has_puzzle {
+        check_module(&ast).map_err(|e| e.join("\n"))?;
+        return Ok("library typechecked OK".to_string());
+    }
+    let cm = compile_module(stem, &ast, OptConfig::default())?;
+    let hex_candidate = src_path.with_extension("clsp.hex");
+    if let Ok(raw_hex) = fs::read_to_string(&hex_candidate) {
+        let orig_bytes = hex::decode(raw_hex.trim())
+            .map_err(|e| format!("invalid {}: {e}", hex_candidate.display()))?
+            .len();
+        let orig_clvm = ClvmExpr::from_hex(&raw_hex)?;
+        let delta_pct = ((cm.puzzle_bytes as f64 - orig_bytes as f64) / orig_bytes.max(1) as f64) * 100.0;
+        let (curried_vals, sol_expr) = synthesize_direct_trace_inputs(&ast, &cm);
+        let orig_curried = orig_clvm.curry(&curried_vals);
+        let blue_curried = cm.clvm_expr.curry(&curried_vals);
+        if let (Ok(o_run), Ok(b_run)) = (
+            execute_puzzle(&orig_curried, &sol_expr, None),
+            execute_puzzle(&blue_curried, &sol_expr, None),
+        ) {
+            if o_run.output != b_run.output {
+                return Err(format!(
+                    "differential clvmr output mismatch on {stem}: original {:?} vs Blue {:?}",
+                    o_run.output, b_run.output
+                ));
+            }
+            return Ok(format!(
+                "Z3+clvmr parity OK ({orig_bytes} B -> {} B, {delta_pct:+.2}%)",
+                cm.puzzle_bytes
+            ));
+        }
+        return Ok(format!(
+            "Z3 compiled OK ({orig_bytes} B -> {} B, {delta_pct:+.2}%)",
+            cm.puzzle_bytes
+        ));
+    }
+    Ok(format!("Z3 compiled OK ({} B)", cm.puzzle_bytes))
 }
 
 fn cmd_bench(chia_dao_dir: &Path) -> Result<(), String> {

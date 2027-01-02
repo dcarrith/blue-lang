@@ -20,9 +20,9 @@ Blue fuses **Blood's** core language innovations—explicit typed effects (`need
 
 ## Verified Benchmark Results (`chia-dao-v1` Golden Corpus, `clvmr 0.22.0`)
 
-Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, `262` Z3 contract & totality obligations proven across all 16 DAO modules, and live SpendBundles verified on Chia `testnet11`), **Blue `0.15.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%`** and **Chialisp 26 `27,369 B`, `-24.60%`**, `18,285 B` on `--target hf2`, `36 / 36` `verified_clean` relational Z3 translation proofs, and all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, `14` Z3 obligations proven including zero-byte `ghost` `Bag` invariants, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks** and **`467` proven Z3 obligations (`0` `BLUE-V001` / `BLUE-S001` lint warnings) across all `55` `#![total]` puzzles** — all interactively executable and inspectable backwards via the **Reverse-Causality Time-Warp** engine at [`https://benchmark.proven.blue`](https://benchmark.proven.blue).
+Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, `262` Z3 contract & totality obligations proven across all 16 DAO modules, and live SpendBundles verified on Chia `testnet11`), **Blue `0.16.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%`** and **Chialisp 26 `27,369 B`, `-24.60%`**, `18,285 B` on `--target hf2`, `36 / 36` `verified_clean` relational Z3 translation proofs, and all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, `14` Z3 obligations proven including zero-byte `ghost` `Bag` invariants, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks** and **`467` proven Z3 obligations (`0` `BLUE-V001` / `BLUE-S001` lint warnings) across all `55` `#![total]` puzzles** — all interactively executable and inspectable backwards via the **Reverse-Causality Time-Warp** engine at [`https://benchmark.proven.blue`](https://benchmark.proven.blue).
 
-| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.15.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
+| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.16.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | [`dao_mint_eve`](examples/chia_dao_v1/dao_mint_eve.blue) | `273 B` | `192 B` | **`166 B`** | **`-39.19%`** | **`-13.54%`** |
 | [`dao_vault_payout`](examples/chia_dao_v1/dao_vault_payout.blue) | `417 B` | `288 B` | **`236 B`** | **`-43.41%`** | **`-18.06%`** |
@@ -45,6 +45,11 @@ Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `
   - Content-Addressed Incremental Store Hit: **`0.16 ms`** across all 3 modules (`< 0.1 ms` per module).
 
 ---
+
+## New in `0.16.0`
+
+- **First-Class Native Chialisp (`.clsp` / `.clib` / `.clinc`) to Blue Migration (`blue migrate`):** 4-stage compiler pipeline (`chialisp_reader` -> `chialisp_expand` -> `chialisp_lift` -> `chialisp_typeinfer`) upgrading classic Chialisp and `*standard-cl-26*` contracts (including `.clib`/`.clinc` includes, custom `defmacro`s, `#(...)` balanced trees, `&rest`, `(lambda ...)`, all 32 Chia condition opcodes, `-42` `ReserveCreateCoin`, CAT2 `-113` `RunTailCondition`, EIP-712 `softfork` `keccak256_verify`, and reverse-ordered `puzzle-hash-of-curried-function`) into canonically formatted, capability-typed, Z3-verified `.blue` modules with automatic `#[curried]`, Chia-domain Hindley-Milner type inference, `decreases` termination measures, `#![total]` promotion, directory batch migration, and `--verify-equiv` differential `clvmr 0.22.0` parity verification across `52 / 52` real-world Chialisp contracts.
+- **All 32 Built-In Chia Condition Structs & `lognot` Intrinsic:** Added `AggSigParent`..`AggSigParentPuzzle` (`43..48`), `AssertConcurrentSpend` (`64`), `AssertConcurrentPuzzle` (`65`), `Softfork` (`90`), and `lognot(x)` (`opcode 27`).
 
 ## New in `0.15.0`
 
@@ -97,8 +102,9 @@ cargo run -p blue-cli -- profile examples/chia_dao_v1/dao_vault_payout.blue
 # 6. Inspect CLVM LISP disassembly and superoptimizer telemetry
 cargo run -p blue-cli -- inspect examples/chia_dao_v1/dao_vault_payout.blue
 
-# 7. Migrate an existing Rue 0.13.x puzzle into idiomatic Blue
-cargo run -p blue-cli -- migrate /path/to/puzzle.rue -o migrated.blue
+# 7. Migrate an existing native Chialisp (.clsp / .clib / .clinc) or Rue 0.13.x (.rue) puzzle (or directory) into idiomatic Blue
+cargo run -p blue-cli -- migrate /path/to/puzzle.clsp -o migrated.blue --verify-equiv
+cargo run -p blue-cli -- migrate /path/to/puzzle.rue -o migrated.blue --verify-equiv
 
 # 8. Canonically format, lint, run inline clvmr tests, and verify multi-puzzle SpendBundle protocols
 cargo run -p blue-cli -- fmt --check examples/chia_dao_v1
@@ -130,11 +136,11 @@ cargo run --release -p blue-cli -- trace --puzzle-hex <PUZZLE_HEX> --solution-he
 | [`crates/blue-clvm`](crates/blue-clvm) | Closed-form `O(1)` path composition, Kraft-invariant Depth-6 Length-Limited Huffman packer, `sha256tree` `mod_hash`, standard `curry`, `clvmr 0.22.0` `ChiaDialect` profiler, and `TracingChiaDialect` Reverse-Causality Time-Warp stepper. |
 | [`crates/blue-store`](crates/blue-store) | Domain-separated `SHA-256` content-addressed Merkle compilation & Z3 proof certificate store (`.blue-cache/`). |
 | [`crates/blue-codegen`](crates/blue-codegen) | Unified Dual-Target Driver & Clear-Signing Codegen: `<name>.driver.rs`, `<name>.driver.ts` (zero-dependency), and `<name>.abi.json` (`SEP-2640` & `CHIP-0043` with Z3 translation proof receipts). |
-| [`crates/blue-migrate`](crates/blue-migrate) | Automated `.rue` → `.blue` AST-to-AST source migrator (`blue migrate`), inferring `needs`/`fails`, `#[curried]`, and upgrading `unchecked_cast` to Z3 crash-subsumed guards. |
+| [`crates/blue-migrate`](crates/blue-migrate) | Automated 4-stage Chialisp (`.clsp` / `.clib` / `.clinc`) & Rue (`.rue`) → `.blue` source migrator (`blue migrate`), inferring Chia-domain types, `#[curried]`, `needs`/`fails`, `decreases`, `#![total]`, and upgrading `unchecked_cast` to Z3 crash-subsumed guards. |
 | [`crates/blue-fmt`](crates/blue-fmt) | Lossless comment-preserving canonical `.blue` code formatter (`blue fmt` / `blue fmt --check`) with fail-closed AST round-trip verification. |
 | [`crates/blue-lint`](crates/blue-lint) | Chia consensus security, least-authority `needs` hygiene, replay-anchor, and Kraft Depth-6 mempool-cliff linter (`blue lint`). |
 | [`crates/blue-lsp`](crates/blue-lsp) | Language Server Protocol (`LSP 3.17`) server (`blue-lsp`) providing real-time diagnostics, context-aware auto-suggestions (`textDocument/completion`), active parameter hints (`signatureHelp`), quick-fix code actions, semantic tokens, Z3/mempool cost hovers, formatting, and symbol navigation for [`editors/oh-my-pi`](editors/oh-my-pi) (`oh-my-pi` / `omp`), [`editors/vim`](editors/vim) (`vi`, `Vim` & `Neovim`), and [`editors/vscode`](editors/vscode) (VS Code, Antigravity & Cursor). |
-| [`crates/blue-wasm`](crates/blue-wasm) | WebAssembly (`wasm32-unknown-unknown`) in-browser compiler, `clvmr 0.22.0` profiler, Reverse-Causality Time-Warp tracer (`trace_execution`), formatter, linter, test runner, and Rue migrator powering `verify.proven.blue` and `benchmark.proven.blue`. |
+| [`crates/blue-wasm`](crates/blue-wasm) | WebAssembly (`wasm32-unknown-unknown`) in-browser compiler, `clvmr 0.22.0` profiler, Reverse-Causality Time-Warp tracer (`trace_execution`), formatter, linter, test runner, and Chialisp & Rue migrator (`migrate_source`) powering `verify.proven.blue` and `benchmark.proven.blue`. |
 | [`crates/blue-cli`](crates/blue-cli) | `blue` CLI binary (`check`, `fmt`, `lint`, `test`, `verify`, `vp`, `build`, `inspect`, `profile`, `migrate`, `bench`, `trace`). |
 
 ---
@@ -143,7 +149,7 @@ cargo run --release -p blue-cli -- trace --puzzle-hex <PUZZLE_HEX> --solution-he
 
 | Editor / IDE | Package | Setup & Capabilities |
 | :--- | :--- | :--- |
-| **`oh-my-pi` (`omp`)** | [`editors/oh-my-pi`](editors/oh-my-pi) | `bash editors/oh-my-pi/install.sh` — Registers `blue-lsp` in `~/.omp/agent/lsp.json` (auto-suggestions, hovers, code actions, semantic tokens, and post-hashline-edit diagnostics), installs 6 native `omp` tools (`blue_check`, `blue_verify_z3`, `blue_profile_mempool`, `blue_test`, `blue_format`, `blue_migrate_rue`), Tree-sitter `highlights.scm` + `ast-grep` rules, the `proven-blue` TUI theme, and all 5 `SEP-2640` `SKILL.md` playbooks. |
+| **`oh-my-pi` (`omp`)** | [`editors/oh-my-pi`](editors/oh-my-pi) | `bash editors/oh-my-pi/install.sh` — Registers `blue-lsp` in `~/.omp/agent/lsp.json` (auto-suggestions, hovers, code actions, semantic tokens, and post-hashline-edit diagnostics), installs 7 native `omp` tools (`blue_check`, `blue_verify_z3`, `blue_profile_mempool`, `blue_test`, `blue_format`, `blue_migrate_contract`, `blue_migrate_rue`), Tree-sitter `highlights.scm` + `ast-grep` rules, the `proven-blue` TUI theme, and all 5 `SEP-2640` `SKILL.md` playbooks. |
 | **`vi`, `Vim` & `Neovim`** | [`editors/vim`](editors/vim) | `bash editors/vim/install.sh` — Zero-plugin `syntax/blue.vim`, `indent/blue.vim`, `<C-x><C-o>` `omnifunc` auto-suggestions (`autoload/blue.vim`), `:make` Quickfix (`compiler/blue.vim`), Universal Ctags (`Ctrl-]` in classic `vi`), and `require("blue_nvim").setup()` native Neovim `blue-lsp` integration. |
 | **VS Code / Antigravity / Cursor** | [`editors/vscode`](editors/vscode) | TextMate grammar (`blue.tmLanguage.json`), bracket/comment configuration, and automatic `blue-lsp` client activation on `.blue` workspaces. |
 

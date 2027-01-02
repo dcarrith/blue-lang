@@ -182,16 +182,59 @@ export default function registerBlueOhMyPiExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
-    name: 'blue_migrate_rue',
-    label: 'Rue to Blue AST Migrator',
+    name: 'blue_migrate_contract',
+    label: 'Chialisp & Rue to Blue Migrator',
     description:
-      'Migrate a legacy .rue smart-coin module to idiomatic .blue, eliminating unchecked_cast::<T> and inferring Blood needs/fails capability headers.',
+      'Migrate a native Chialisp (.clsp, .clib, .clinc) or Rue (.rue) smart-coin file or directory to idiomatic, Z3-verified .blue with inferred #[curried], Chia-domain types, Blood needs/fails capabilities, and optional clvmr 0.22.0 parity verification.',
     parameters: {
       type: 'object',
       properties: {
         path: {
           type: 'string',
-          description: 'Path to the input .rue source file.'
+          description: 'Path to the input .clsp, .clib, .clinc, .rue file, or directory.'
+        },
+        out: {
+          type: 'string',
+          description: 'Optional output .blue file or directory path.'
+        },
+        from: {
+          type: 'string',
+          enum: ['auto', 'chialisp', 'rue'],
+          description: 'Source dialect (default: auto).'
+        },
+        verify_equiv: {
+          type: 'boolean',
+          description: 'Compile with Z3 + E-Graph and verify clvmr 0.22.0 parity against sibling .clsp.hex if present.'
+        }
+      },
+      required: ['path']
+    },
+    async execute(args) {
+      const cliArgs = ['migrate', String(args.path || '')];
+      if (typeof args.out === 'string' && args.out.trim()) {
+        cliArgs.push('-o', args.out.trim());
+      }
+      if (typeof args.from === 'string' && args.from.trim()) {
+        cliArgs.push('--from', args.from.trim());
+      }
+      if (args.verify_equiv === true) {
+        cliArgs.push('--verify-equiv');
+      }
+      return runBlueCli(cliArgs);
+    }
+  });
+
+  pi.registerTool({
+    name: 'blue_migrate_rue',
+    label: 'Chialisp & Rue to Blue AST Migrator (Legacy Alias)',
+    description:
+      'Migrate a .clsp, .clib, or .rue smart-coin module to idiomatic .blue, eliminating unchecked_cast::<T> and inferring Blood needs/fails capability headers.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Path to the input .clsp, .clib, or .rue source file.'
         }
       },
       required: ['path']

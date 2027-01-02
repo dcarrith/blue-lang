@@ -1119,7 +1119,10 @@ impl Parser {
                     expr: Box::new(inner),
                 })
             }
-            TokenKind::LBrace => self.parse_block_expr(),
+            TokenKind::LBrace => {
+                self.pos -= 1;
+                self.parse_block_expr()
+            }
             TokenKind::LParen => {
                 let first = self.parse_expr(0)?;
                 if self.eat(&TokenKind::Comma) {

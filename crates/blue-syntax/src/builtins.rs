@@ -122,6 +122,14 @@ pub const BUILTINS: &[BuiltinSpec] = &[
         2,
         Some(2),
     ),
+    spec(
+        "lognot",
+        "fn lognot(value: Int) -> Int",
+        &["value: Int"],
+        "Bitwise two's-complement NOT (-1 - value) (opcode 27).",
+        1,
+        Some(1),
+    ),
     hf2_only(spec(
         "modpow",
         "fn modpow(base: Int, exponent: Int, modulus: Int) -> Int",

@@ -1,6 +1,6 @@
 [package]
 name = "blue-migrate"
-description = "Automated AST-to-AST source migrator upgrading Rue smart contracts into capability-typed, Z3-verified Blue modules."
+description = "Automated 4-stage Chialisp (.clsp/.clib/.clinc) and Rue (.rue) source migrator upgrading Chia smart contracts into capability-typed, canonically formatted, Z3-verified Blue modules."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,12 +11,13 @@ homepage.workspace = true
 documentation.workspace = true
 
 [dependencies]
+blue-clvm = { path = "../blue-clvm" }
+blue-fmt = { path = "../blue-fmt" }
+blue-hir = { path = "../blue-hir" }
 blue-syntax = { path = "../blue-syntax" }
 blue-types = { path = "../blue-types" }
 hex.workspace = true
 
 [dev-dependencies]
-blue-clvm = { path = "../blue-clvm" }
 blue-egraph = { path = "../blue-egraph" }
-blue-fmt = { path = "../blue-fmt" }
-blue-hir = { path = "../blue-hir" }
+serde_json.workspace = true

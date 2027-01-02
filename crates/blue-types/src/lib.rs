@@ -44,8 +44,16 @@ pub fn condition_capability(struct_name: &str) -> Option<&'static str> {
         "AssertPuzzleAnnouncement" => Some("Announce.AssertPuzzle"),
         "ReceiveMessage" => Some("Msg.Receive"),
         "SendMessage" => Some("Msg.Send"),
-        "AggSigMe" => Some("Sig.AggSigMe"),
+        "AssertConcurrentSpend" | "AssertConcurrentPuzzle" => Some("Coin.AssertConcurrent"),
+        "AggSigMe"
+        | "AggSigParent"
+        | "AggSigPuzzle"
+        | "AggSigAmount"
+        | "AggSigPuzzleAmount"
+        | "AggSigParentAmount"
+        | "AggSigParentPuzzle" => Some("Sig.AggSigMe"),
         "AggSigUnsafe" => Some("Sig.AggSigUnsafe"),
+        "Softfork" => Some("Ledger.Softfork"),
         "AssertMyBirthSeconds"
         | "AssertMyBirthHeight"
         | "AssertSecondsRelative"
@@ -184,24 +192,26 @@ fn builtin_struct_defs() -> BTreeMap<String, StructDecl> {
             make_field("sender", TypeExpr::Named("Any".into()), true),
         ],
     );
-    add(
-        "AggSigMe",
-        false,
-        vec![
-            make_fixed_op(50),
-            make_field("public_key", TypeExpr::Named("PublicKey".into()), false),
-            make_field("message", TypeExpr::Named("Bytes".into()), false),
-        ],
-    );
-    add(
-        "AggSigUnsafe",
-        false,
-        vec![
-            make_fixed_op(49),
-            make_field("public_key", TypeExpr::Named("PublicKey".into()), false),
-            make_field("message", TypeExpr::Named("Bytes".into()), false),
-        ],
-    );
+    for (cname, code) in [
+        ("AggSigParent", 43),
+        ("AggSigPuzzle", 44),
+        ("AggSigAmount", 45),
+        ("AggSigPuzzleAmount", 46),
+        ("AggSigParentAmount", 47),
+        ("AggSigParentPuzzle", 48),
+        ("AggSigUnsafe", 49),
+        ("AggSigMe", 50),
+    ] {
+        add(
+            cname,
+            false,
+            vec![
+                make_fixed_op(code),
+                make_field("public_key", TypeExpr::Named("PublicKey".into()), false),
+                make_field("message", TypeExpr::Named("Bytes".into()), false),
+            ],
+        );
+    }
     for (cname, code, fname) in [
         ("CreateCoinAnnouncement", 60, "message"),
         ("CreatePuzzleAnnouncement", 62, "message"),
@@ -218,6 +228,8 @@ fn builtin_struct_defs() -> BTreeMap<String, StructDecl> {
     for (cname, code, fname) in [
         ("AssertCoinAnnouncement", 61, "id"),
         ("AssertPuzzleAnnouncement", 63, "id"),
+        ("AssertConcurrentSpend", 64, "coin_id"),
+        ("AssertConcurrentPuzzle", 65, "puzzle_hash"),
         ("AssertMyCoinId", 70, "coin_id"),
         ("AssertMyParentId", 71, "parent_id"),
         ("AssertMyPuzzleHash", 72, "puzzle_hash"),
@@ -260,6 +272,15 @@ fn builtin_struct_defs() -> BTreeMap<String, StructDecl> {
         false,
         vec![
             make_fixed_op(1),
+            make_field("rest", TypeExpr::Named("Any".into()), true),
+        ],
+    );
+    add(
+        "Softfork",
+        false,
+        vec![
+            make_fixed_op(90),
+            make_field("cost", TypeExpr::Named("Int".into()), false),
             make_field("rest", TypeExpr::Named("Any".into()), true),
         ],
     );
@@ -660,12 +681,6 @@ impl ModuleTypeEnv {
         if ra == rb {
             return ra;
         }
-        if self.is_assignable(&ra, &rb) && !matches!(rb, TypeExpr::Named(ref n) if n == "Any") {
-            return rb;
-        }
-        if self.is_assignable(&rb, &ra) && !matches!(ra, TypeExpr::Named(ref n) if n == "Any") {
-            return ra;
-        }
         if matches!(ra, TypeExpr::Named(ref n) if n == "Any")
             && self.linear_type_label_resolved(&rb).is_none()
         {
@@ -675,6 +690,12 @@ impl ModuleTypeEnv {
             && self.linear_type_label_resolved(&ra).is_none()
         {
             return TypeExpr::Named("Any".into());
+        }
+        if self.is_assignable(&ra, &rb) {
+            return rb;
+        }
+        if self.is_assignable(&rb, &ra) {
+            return ra;
         }
         self.resolve_type(&TypeExpr::Union(vec![ra, rb]))
     }
@@ -3222,7 +3243,17 @@ fn check_struct_init(
             .or_else(|| {
                 if is_builtin_cond {
                     match (name, fname.as_str()) {
-                        ("AggSigMe" | "AggSigUnsafe", "pubkey") => {
+                        (
+                            "AggSigMe"
+                            | "AggSigUnsafe"
+                            | "AggSigParent"
+                            | "AggSigPuzzle"
+                            | "AggSigAmount"
+                            | "AggSigPuzzleAmount"
+                            | "AggSigParentAmount"
+                            | "AggSigParentPuzzle",
+                            "pubkey",
+                        ) => {
                             sdecl.fields.iter().find(|sf| sf.name == "public_key")
                         }
                         (
@@ -3288,10 +3319,20 @@ fn check_struct_init(
                     ("CreateCoin" | "ReserveCreateCoin", "memos")
                         | ("SendMessage", "receiver")
                         | ("ReceiveMessage", "sender")
-                        | ("Remark", "rest")
+                        | ("Remark" | "Softfork", "rest")
                 ))
                 || (is_builtin_cond
-                    && matches!(name, "AggSigMe" | "AggSigUnsafe")
+                    && matches!(
+                        name,
+                        "AggSigMe"
+                            | "AggSigUnsafe"
+                            | "AggSigParent"
+                            | "AggSigPuzzle"
+                            | "AggSigAmount"
+                            | "AggSigPuzzleAmount"
+                            | "AggSigParentAmount"
+                            | "AggSigParentPuzzle"
+                    )
                     && sf.name == "public_key"
                     && provided_names.contains("pubkey"))
                 || (is_builtin_cond

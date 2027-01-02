@@ -1,22 +1,210 @@
-//! Automated `.rue` -> `.blue` AST-to-AST Source Migrator (`blue migrate`, Decision D2).
+//! Automated Chialisp (`.clsp` / `.clib` / `.clinc`) & Rue (`.rue`) -> `.blue` Source Migrator (`blue migrate`, Decision D2 & v0.16.0).
 //!
-//! Parses existing Rue (`0.13.x`) puzzle files and upgrades them into idiomatic Blue:
-//! 1. Infers complete transitive Blood capability signatures (`needs { ... }` & `fails { ... }`).
-//! 2. Eliminates `unchecked_cast::<T>(x)` escape hatches, converting them into safe Z3
+//! Upgrades both native Chialisp (classic Chialisp through `*standard-cl-26*`) and Rue (`0.13.x`)
+//! smart contracts into capability-typed, canonically formatted, Z3-verified Blue modules:
+//! 1. 4-Stage Chialisp Compiler Pipeline (`chialisp_reader` -> `chialisp_expand` -> `chialisp_lift` -> `chialisp_typeinfer`).
+//! 2. Infers complete transitive Blood capability signatures (`needs { ... }` & `fails { ... }`).
+//! 3. Eliminates Rue `unchecked_cast::<T>(x)` escape hatches, converting them into safe Z3
 //!    crash-subsumption narrowing (`assert x is T;`).
-//! 3. Extracts curried parameter annotations from `// Curried:` doc headers into `#[curried]`.
-//! 4. Converts `[Cond, ...tail]` returns into clean `emit Cond;` destination-passed effects where applicable.
+//! 4. Extracts curried parameter annotations (`UPPER_SNAKE_CASE`, `; Curried:`, `// Curried:`, or `--curried`) into `#[curried]`.
+//! 5. Automatically infers `decreases` termination measures and promotes proven modules to `#![total]`.
 
+pub mod chialisp_expand;
+pub mod chialisp_lift;
+pub mod chialisp_reader;
+pub mod chialisp_typeinfer;
+
+use crate::chialisp_expand::{expand_chialisp_root, ExpandOptions};
+use crate::chialisp_lift::{lift_expanded_chialisp, LiftOptions};
+use crate::chialisp_reader::{
+    extract_chialisp_curried_doc_hints, looks_like_chialisp_source, parse_single_chialisp_form,
+};
+use crate::chialisp_typeinfer::infer_types_and_totality;
+use blue_fmt::format_source;
 use blue_syntax::*;
 use blue_types::condition_capability;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceDialect {
+    #[default]
+    Auto,
+    Rue,
+    Chialisp,
+}
+
+impl SourceDialect {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "rue" | ".rue" => Ok(Self::Rue),
+            "chialisp" | "clsp" | "clib" | "clinc" | ".clsp" | ".clib" | ".clinc" => {
+                Ok(Self::Chialisp)
+            }
+            other => Err(format!(
+                "unknown migration source dialect '{other}' (expected 'auto', 'chialisp', or 'rue')"
+            )),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rue => "rue",
+            Self::Chialisp => "chialisp",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MigrateOptions {
+    pub dialect: SourceDialect,
+    pub module_name: String,
+    pub include_dirs: Vec<PathBuf>,
+    pub bundle_includes: bool,
+    pub explicit_curried: Option<Vec<String>>,
+    pub run_totality_probe: bool,
+}
+
+impl Default for MigrateOptions {
+    fn default() -> Self {
+        Self {
+            dialect: SourceDialect::Auto,
+            module_name: "migrated_puzzle".to_string(),
+            include_dirs: Vec::new(),
+            bundle_includes: true,
+            explicit_curried: None,
+            run_totality_probe: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MigrationReport {
+    pub detected_dialect: SourceDialect,
     pub blue_source: String,
+    pub inferred_curried: Vec<String>,
     pub inferred_needs: Vec<String>,
     pub inferred_fails: Vec<String>,
     pub unchecked_casts_eliminated: usize,
+    pub promoted_total: bool,
+}
+
+/// Detect whether `source` (with optional `file_path`) is Chialisp or Rue and migrate to idiomatic `.blue`.
+pub fn migrate_to_blue(source: &str, opts: &MigrateOptions) -> Result<MigrationReport, String> {
+    let resolved_dialect = match opts.dialect {
+        SourceDialect::Auto => {
+            if looks_like_chialisp_source(source) {
+                SourceDialect::Chialisp
+            } else {
+                SourceDialect::Rue
+            }
+        }
+        explicit => explicit,
+    };
+    match resolved_dialect {
+        SourceDialect::Chialisp => migrate_chialisp_to_blue_with_options(source, opts),
+        SourceDialect::Rue | SourceDialect::Auto => migrate_rue_to_blue(source),
+    }
+}
+
+/// Migrate a `.clsp`, `.clib`, `.clinc`, or `.rue` file on disk, automatically wiring sibling
+/// `./` and `./include/` directories into the include search path.
+pub fn migrate_file_to_blue(
+    path: &Path,
+    mut opts: MigrateOptions,
+) -> Result<MigrationReport, String> {
+    let src =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if opts.module_name.is_empty() || opts.module_name == "migrated_puzzle" {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            opts.module_name = stem.to_string();
+        }
+    }
+    if opts.dialect == SourceDialect::Auto {
+        if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+            match ext.to_ascii_lowercase().as_str() {
+                "clsp" | "clib" | "clinc" => opts.dialect = SourceDialect::Chialisp,
+                "rue" => opts.dialect = SourceDialect::Rue,
+                _ => {}
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let p_buf = parent.to_path_buf();
+        if !opts.include_dirs.contains(&p_buf) {
+            opts.include_dirs.insert(0, p_buf.clone());
+        }
+        let inc_sub = p_buf.join("include");
+        if inc_sub.is_dir() && !opts.include_dirs.contains(&inc_sub) {
+            opts.include_dirs.push(inc_sub);
+        }
+    }
+    migrate_to_blue(&src, &opts)
+}
+
+/// Migrate native Chialisp (`.clsp` / `.clib` / `.clinc`) source string to idiomatic `.blue` using default options.
+pub fn migrate_chialisp_to_blue(clsp_src: &str) -> Result<MigrationReport, String> {
+    migrate_chialisp_to_blue_with_options(clsp_src, &MigrateOptions::default())
+}
+
+pub fn migrate_chialisp_to_blue_with_options(
+    clsp_src: &str,
+    opts: &MigrateOptions,
+) -> Result<MigrationReport, String> {
+    let doc_curried_hints = extract_chialisp_curried_doc_hints(clsp_src);
+    let root = parse_single_chialisp_form(clsp_src)?;
+    let expanded = expand_chialisp_root(
+        &root,
+        &ExpandOptions {
+            include_dirs: opts.include_dirs.clone(),
+            bundle_includes: opts.bundle_includes,
+        },
+    )?;
+    let mut module = lift_expanded_chialisp(
+        &expanded,
+        &LiftOptions {
+            module_name: opts.module_name.clone(),
+            doc_curried_hints,
+            explicit_curried: opts.explicit_curried.clone(),
+        },
+    )?;
+
+    infer_types_and_totality(&mut module, opts.run_totality_probe)?;
+
+    let mut top_curried = Vec::new();
+    let mut top_needs = Vec::new();
+    let mut top_fails = Vec::new();
+    for item in &module.items {
+        if let Item::Fn(f) = item {
+            if f.is_puzzle {
+                top_curried = f
+                    .params
+                    .iter()
+                    .filter(|p| p.is_curried)
+                    .map(|p| p.name.clone())
+                    .collect();
+                top_needs = f.needs.clone();
+                top_fails = f.fails.clone();
+            }
+        }
+    }
+
+    let raw_blue = render_blue_module_with_banner(&module, "--from chialisp");
+    let blue_source =
+        format_source(&raw_blue).map_err(|e| format!("{e}\n--- raw output ---\n{raw_blue}"))?;
+
+    Ok(MigrationReport {
+        detected_dialect: SourceDialect::Chialisp,
+        blue_source,
+        inferred_curried: top_curried,
+        inferred_needs: top_needs,
+        inferred_fails: top_fails,
+        unchecked_casts_eliminated: 0,
+        promoted_total: module.is_total,
+    })
 }
 
 pub fn migrate_rue_to_blue(rue_src: &str) -> Result<MigrationReport, String> {
@@ -104,6 +292,7 @@ pub fn migrate_rue_to_blue(rue_src: &str) -> Result<MigrationReport, String> {
         }
     }
 
+    let mut top_curried = Vec::new();
     let mut top_needs = Vec::new();
     let mut top_fails = Vec::new();
     for item in &mut module.items {
@@ -121,18 +310,28 @@ pub fn migrate_rue_to_blue(rue_src: &str) -> Result<MigrationReport, String> {
                 .into_iter()
                 .collect();
             if f.is_puzzle {
+                top_curried = f
+                    .params
+                    .iter()
+                    .filter(|p| p.is_curried)
+                    .map(|p| p.name.clone())
+                    .collect();
                 top_needs = f.needs.clone();
                 top_fails = f.fails.clone();
             }
         }
     }
 
-    let blue_source = render_blue_module(&module);
+    let raw_blue = render_blue_module_with_banner(&module, "--from rue");
+    let blue_source = format_source(&raw_blue).unwrap_or(raw_blue);
     Ok(MigrationReport {
+        detected_dialect: SourceDialect::Rue,
         blue_source,
+        inferred_curried: top_curried,
         inferred_needs: top_needs,
         inferred_fails: top_fails,
         unchecked_casts_eliminated,
+        promoted_total: module.is_total,
     })
 }
 
@@ -659,11 +858,14 @@ fn upgrade_expr(
     }
 }
 
-fn render_blue_module(m: &Module) -> String {
+fn render_blue_module_with_banner(m: &Module, flag_label: &str) -> String {
     let mut out = format!(
-        "// Auto-migrated to Blue v{} (`blue migrate --from-rue`)\n\n",
+        "// Auto-migrated to Blue v{} (`blue migrate {flag_label}`)\n\n",
         env!("CARGO_PKG_VERSION")
     );
+    if m.is_total {
+        out.push_str("#![total]\n\n");
+    }
     if !m.imports.is_empty() {
         let mut emitted_stems = BTreeSet::new();
         for imp in &m.imports {
@@ -955,7 +1157,7 @@ fn render_expr(expr: &Expr) -> String {
             format!("fn({}){ret} => {}", ps.join(", "), render_expr(body))
         }
         Expr::Bytes(b) => format!("0x{}", hex::encode(b)),
-        Expr::Str(s) => format!("\"{s}\""),
+        Expr::Str(s) => format!("\"{}\"", escape_blue_str(s)),
         Expr::Bool(b) => format!("{b}"),
         Expr::Nil => "nil".into(),
         Expr::Ident(id) => id.clone(),
@@ -987,15 +1189,31 @@ fn render_expr(expr: &Expr) -> String {
             };
             format!("({} {sym} {})", render_expr(left), render_expr(right))
         }
-        Expr::Field { base, field } => format!("{}.{field}", render_expr(base)),
-        Expr::Index { base, index } => format!("{}[{}]", render_expr(base), render_expr(index)),
+        Expr::Field { base, field } => format!("{}.{field}", render_postfix_base(base)),
+        Expr::Index { base, index } => {
+            format!("{}[{}]", render_postfix_base(base), render_expr(index))
+        }
         Expr::Slice { base, start, end } => {
             let st = start.as_deref().map(render_expr).unwrap_or_default();
             let en = end.as_deref().map(render_expr).unwrap_or_default();
-            format!("{}[{st}..{en}]", render_expr(base))
+            format!("{}[{st}..{en}]", render_postfix_base(base))
         }
-        Expr::IsType { expr: i, ty } => format!("({} is {})", render_expr(i), ty.display_name()),
-        Expr::Cast { expr: i, ty } => format!("({} as {})", render_expr(i), ty.display_name()),
+        Expr::IsType { expr: i, ty } => {
+            let t_str = if matches!(ty, TypeExpr::Union(_)) {
+                format!("({})", ty.display_name())
+            } else {
+                ty.display_name()
+            };
+            format!("({} is {t_str})", render_expr(i))
+        }
+        Expr::Cast { expr: i, ty } => {
+            let t_str = if matches!(ty, TypeExpr::Union(_)) {
+                format!("({})", ty.display_name())
+            } else {
+                ty.display_name()
+            };
+            format!("({} as {t_str})", render_expr(i))
+        }
         Expr::Call { callee, args } => {
             let a: Vec<String> = args.iter().map(render_expr).collect();
             format!("{callee}({})", a.join(", "))
@@ -1008,7 +1226,7 @@ fn render_expr(expr: &Expr) -> String {
                     ListItem::Spread(e) => format!("...{}", render_expr(e)),
                 })
                 .collect();
-            format!("{}({})", render_expr(callee), a.join(", "))
+            format!("{}({})", render_postfix_base(callee), a.join(", "))
         }
         Expr::StructInit { name, fields } => {
             if fields.is_empty() {
@@ -1119,6 +1337,34 @@ fn render_expr(expr: &Expr) -> String {
                 render_expr(result_expr)
             )
         }
+    }
+}
+
+fn escape_blue_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_postfix_base(base: &Expr) -> String {
+    match base {
+        Expr::Ident(_)
+        | Expr::Field { .. }
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::Call { .. }
+        | Expr::Invoke { .. }
+        | Expr::ListLit(_)
+        | Expr::Tuple(_) => render_expr(base),
+        other => format!("({})", render_expr(other)),
     }
 }
 

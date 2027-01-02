@@ -208,20 +208,36 @@ fn builtin_condition_struct(name: &str) -> Option<StructDecl> {
             fixed_op(63),
             field("id", TypeExpr::Named("Bytes32".into()), false),
         ],
+        "AssertConcurrentSpend" => vec![
+            fixed_op(64),
+            field("coin_id", TypeExpr::Named("Bytes32".into()), false),
+        ],
+        "AssertConcurrentPuzzle" => vec![
+            fixed_op(65),
+            field("puzzle_hash", TypeExpr::Named("Bytes32".into()), false),
+        ],
         "ReserveFee" => vec![
             fixed_op(52),
             field("amount", TypeExpr::Named("Int".into()), false),
         ],
-        "AggSigUnsafe" => vec![
-            fixed_op(49),
-            field("public_key", TypeExpr::Named("PublicKey".into()), false),
-            field("message", TypeExpr::Named("Bytes".into()), false),
-        ],
-        "AggSigMe" => vec![
-            fixed_op(50),
-            field("public_key", TypeExpr::Named("PublicKey".into()), false),
-            field("message", TypeExpr::Named("Bytes".into()), false),
-        ],
+        "AggSigParent" | "AggSigPuzzle" | "AggSigAmount" | "AggSigPuzzleAmount"
+        | "AggSigParentAmount" | "AggSigParentPuzzle" | "AggSigUnsafe" | "AggSigMe" => {
+            let code = match name {
+                "AggSigParent" => 43,
+                "AggSigPuzzle" => 44,
+                "AggSigAmount" => 45,
+                "AggSigPuzzleAmount" => 46,
+                "AggSigParentAmount" => 47,
+                "AggSigParentPuzzle" => 48,
+                "AggSigUnsafe" => 49,
+                _ => 50,
+            };
+            vec![
+                fixed_op(code),
+                field("public_key", TypeExpr::Named("PublicKey".into()), false),
+                field("message", TypeExpr::Named("Bytes".into()), false),
+            ]
+        }
         "AssertMyCoinId" => vec![
             fixed_op(70),
             field("coin_id", TypeExpr::Named("Bytes32".into()), false),
@@ -281,6 +297,11 @@ fn builtin_condition_struct(name: &str) -> Option<StructDecl> {
         ],
         "Remark" => vec![
             fixed_op(1),
+            field("rest", TypeExpr::Named("Any".into()), true),
+        ],
+        "Softfork" => vec![
+            fixed_op(90),
+            field("cost", TypeExpr::Named("Int".into()), false),
             field("rest", TypeExpr::Named("Any".into()), true),
         ],
         _ => return None,
@@ -824,6 +845,40 @@ fn resolve_imports_for_module(
 }
 
 /// Full compilation pipeline: Type/Effect/Linear Check -> Z3 Verify & Crash-Subsumption ->
+/// Fast VCGen totality & contract check for a module without running full CLVM codegen or E-Graph saturation.
+/// Used by `blue-migrate` to automatically promote migrated modules or functions to `#![total]` / `#[total]`.
+pub fn check_module_totality(module: &Module) -> Result<(), String> {
+    let checked_summary = check_module(module).map_err(|errs| errs.join("\n"))?;
+    let mut consts = builtin_constants();
+    let mut byte_consts = builtin_byte_const_set();
+    for item in &module.items {
+        if let Item::Const(c) = item {
+            if is_named_bytes_type(&c.ty) {
+                byte_consts.insert(c.name.clone());
+            }
+            let val = match (&c.ty, &c.value) {
+                (TypeExpr::Named(n), Expr::Int(v))
+                    if (n == "Bytes" || n == "Bytes32" || n == "Bytes48") && *v >= 128 =>
+                {
+                    encode_unsigned_big_endian_bytes(*v as u128)
+                }
+                _ => eval_const_expr_typed(&c.value, &consts, &byte_consts).ok_or_else(|| {
+                    format!("const '{}' is not a compile-time constant", c.name)
+                })?,
+            };
+            consts.insert(c.name.clone(), val);
+        }
+    }
+    let solver = Z3Solver::new();
+    let _ = vcgen::verify_module_functions(
+        module,
+        &consts,
+        &checked_summary.struct_defs,
+        &solver,
+    )?;
+    Ok(())
+}
+
 /// HIR Destination-Passing & Constant Folding -> CLVM Lowering -> E-Graph Superoptimization.
 pub fn compile_module(
     module_name: &str,
@@ -3005,6 +3060,32 @@ impl<'a> ClvmLowerer<'a> {
                         pid,
                     ]));
                 }
+                "AssertConcurrentSpend" => {
+                    let cid = self.lower_expr(
+                        fn_name,
+                        fmap.get("coin_id")
+                            .ok_or("AssertConcurrentSpend missing coin_id")?,
+                        env,
+                        rec_self,
+                    )?;
+                    return Ok(build_clvm_runtime_list(vec![
+                        ClvmExpr::quote(ClvmExpr::int(64)),
+                        cid,
+                    ]));
+                }
+                "AssertConcurrentPuzzle" => {
+                    let ph = self.lower_expr(
+                        fn_name,
+                        fmap.get("puzzle_hash")
+                            .ok_or("AssertConcurrentPuzzle missing puzzle_hash")?,
+                        env,
+                        rec_self,
+                    )?;
+                    return Ok(build_clvm_runtime_list(vec![
+                        ClvmExpr::quote(ClvmExpr::int(65)),
+                        ph,
+                    ]));
+                }
                 "AssertMyCoinId" => {
                     let cid = self.lower_expr(
                         fn_name,
@@ -3129,8 +3210,44 @@ impl<'a> ClvmLowerer<'a> {
                         ],
                     ));
                 }
-                "AggSigMe" | "AggSigUnsafe" => {
-                    let code = if name == "AggSigMe" { 50 } else { 49 };
+                "Softfork" => {
+                    let cost = self.lower_expr(
+                        fn_name,
+                        fmap.get("cost").ok_or("Softfork missing cost")?,
+                        env,
+                        rec_self,
+                    )?;
+                    let rest_v = if let Some(re) = fmap.get("rest") {
+                        self.lower_expr(fn_name, re, env, rec_self)?
+                    } else {
+                        ClvmExpr::nil()
+                    };
+                    return Ok(ClvmExpr::call_op(
+                        op::CONS,
+                        [
+                            ClvmExpr::quote(ClvmExpr::int(90)),
+                            ClvmExpr::call_op(op::CONS, [cost, rest_v]),
+                        ],
+                    ));
+                }
+                "AggSigParent"
+                | "AggSigPuzzle"
+                | "AggSigAmount"
+                | "AggSigPuzzleAmount"
+                | "AggSigParentAmount"
+                | "AggSigParentPuzzle"
+                | "AggSigUnsafe"
+                | "AggSigMe" => {
+                    let code = match name.as_str() {
+                        "AggSigParent" => 43,
+                        "AggSigPuzzle" => 44,
+                        "AggSigAmount" => 45,
+                        "AggSigPuzzleAmount" => 46,
+                        "AggSigParentAmount" => 47,
+                        "AggSigParentPuzzle" => 48,
+                        "AggSigUnsafe" => 49,
+                        _ => 50,
+                    };
                     let pk = self.lower_expr(
                         fn_name,
                         fmap.get("public_key")
@@ -7540,6 +7657,7 @@ fn direct_opcode_builtin(name: &str) -> Option<(u8, TypeExpr)> {
         "bls_pairing_identity" => (op::BLS_PAIRING_IDENTITY, TypeExpr::Unit),
         "bls_verify" => (op::BLS_VERIFY, TypeExpr::Unit),
         "modpow" => (op::MODPOW, t("Int")),
+        "lognot" => (op::LOGNOT, t("Int")),
         "strlen" => (op::STRLEN, t("Int")),
         "concat" => (op::CONCAT, t("Bytes")),
         "substr" => (op::SUBSTR, t("Bytes")),
@@ -7696,7 +7814,17 @@ fn validate_bls_literals_in_module(
                 if let Some(sd) = maybe_sd {
                     for (fname, fexpr) in fields {
                         let resolved_fname = match (name.as_str(), fname.as_str()) {
-                            ("AggSigMe" | "AggSigUnsafe", "pubkey") => "public_key",
+                            (
+                                "AggSigMe"
+                                | "AggSigUnsafe"
+                                | "AggSigParent"
+                                | "AggSigPuzzle"
+                                | "AggSigAmount"
+                                | "AggSigPuzzleAmount"
+                                | "AggSigParentAmount"
+                                | "AggSigParentPuzzle",
+                                "pubkey",
+                            ) => "public_key",
                             _ => fname.as_str(),
                         };
                         if let Some(sf) = sd.fields.iter().find(|f| f.name == resolved_fname) {

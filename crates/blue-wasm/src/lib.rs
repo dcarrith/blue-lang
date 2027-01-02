@@ -3,7 +3,7 @@
 //! Exposes a zero-dependency C-ABI JSON request/response bridge (`blue_wasm_alloc`, `blue_wasm_free`,
 //! `blue_wasm_execute_json`, `blue_wasm_result_ptr`, `blue_wasm_result_len`) so `verify.proven.blue`
 //! runs the REAL Rust `Blue` compiler, `clvmr 0.22.0` consensus VM profiler, `blue-fmt`, `blue-lint`,
-//! `blue test`, and `blue migrate` natively in the browser with 0 `wasm-bindgen-cli` version lock!
+//! `blue test`, and `blue migrate` (Chialisp & Rue) natively in the browser with 0 `wasm-bindgen-cli` version lock!
 
 use blue_clvm::{
     trace_puzzle_execution_resilient, ClvmExpr, COST_PER_BYTE, MAX_BLOCK_COST,
@@ -15,7 +15,7 @@ use blue_hir::{
     compile_module, run_module_tests, synthesize_direct_trace_inputs, TestCaseResult,
 };
 use blue_lint::{lint_module, LintDiagnostic};
-use blue_migrate::migrate_rue_to_blue;
+use blue_migrate::{migrate_to_blue, MigrateOptions, SourceDialect};
 use blue_syntax::Parser;
 use blue_verify::{TranslationProofReceipt, VerifyOutcome};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,12 @@ pub enum WasmRequest {
     },
     MigrateRue {
         rue_source: String,
+    },
+    MigrateSource {
+        source: String,
+        dialect: Option<String>,
+        module_name: Option<String>,
+        curried_hints: Option<Vec<String>>,
     },
     TraceExecution {
         puzzle_hex: Option<String>,
@@ -156,21 +162,73 @@ pub fn handle_json_request(req_json: &str) -> String {
                 .to_string(),
             }
         }
-        Ok(WasmRequest::MigrateRue { rue_source }) => match migrate_rue_to_blue(&rue_source) {
-            Ok(rep) => serde_json::json!({
-                "ok": true,
-                "blueSource": rep.blue_source,
-                "inferredNeeds": rep.inferred_needs,
-                "inferredFails": rep.inferred_fails,
-                "uncheckedCastsEliminated": rep.unchecked_casts_eliminated
-            })
-            .to_string(),
-            Err(err) => serde_json::json!({
-                "ok": false,
-                "error": err
-            })
-            .to_string(),
-        },
+        Ok(WasmRequest::MigrateRue { rue_source }) => {
+            let opts = MigrateOptions::default();
+            match migrate_to_blue(&rue_source, &opts) {
+                Ok(rep) => serde_json::json!({
+                    "ok": true,
+                    "detectedDialect": rep.detected_dialect.label(),
+                    "blueSource": rep.blue_source,
+                    "inferredCurried": rep.inferred_curried,
+                    "inferredNeeds": rep.inferred_needs,
+                    "inferredFails": rep.inferred_fails,
+                    "uncheckedCastsEliminated": rep.unchecked_casts_eliminated,
+                    "promotedTotal": rep.promoted_total
+                })
+                .to_string(),
+                Err(err) => serde_json::json!({
+                    "ok": false,
+                    "error": err
+                })
+                .to_string(),
+            }
+        }
+        Ok(WasmRequest::MigrateSource {
+            source,
+            dialect,
+            module_name,
+            curried_hints,
+        }) => {
+            let parsed_dialect = match dialect.as_deref() {
+                Some(d) => match SourceDialect::parse(d) {
+                    Ok(sd) => sd,
+                    Err(err) => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "error": err
+                        })
+                        .to_string();
+                    }
+                },
+                None => SourceDialect::Auto,
+            };
+            let opts = MigrateOptions {
+                dialect: parsed_dialect,
+                module_name: module_name.unwrap_or_else(|| "migrated_puzzle".to_string()),
+                include_dirs: Vec::new(),
+                bundle_includes: true,
+                explicit_curried: curried_hints,
+                run_totality_probe: true,
+            };
+            match migrate_to_blue(&source, &opts) {
+                Ok(rep) => serde_json::json!({
+                    "ok": true,
+                    "detectedDialect": rep.detected_dialect.label(),
+                    "blueSource": rep.blue_source,
+                    "inferredCurried": rep.inferred_curried,
+                    "inferredNeeds": rep.inferred_needs,
+                    "inferredFails": rep.inferred_fails,
+                    "uncheckedCastsEliminated": rep.unchecked_casts_eliminated,
+                    "promotedTotal": rep.promoted_total
+                })
+                .to_string(),
+                Err(err) => serde_json::json!({
+                    "ok": false,
+                    "error": err
+                })
+                .to_string(),
+            }
+        }
         Ok(WasmRequest::TraceExecution {
             puzzle_hex,
             solution_hex,
@@ -524,5 +582,20 @@ mod tests {
             trace_resp["trace"]["emittedConditions"][0]["conditionName"],
             "CREATE_COIN"
         );
+
+        let mig_req = serde_json::json!({
+            "action": "migrate_source",
+            "module_name": "p2_delegated",
+            "source": "(mod (PUBLIC_KEY conditions) (include *standard-cl-26*) (c (list 50 PUBLIC_KEY (sha256tree conditions)) conditions))"
+        });
+        let mig_resp: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&mig_req.to_string())).unwrap();
+        assert_eq!(mig_resp["ok"], true);
+        assert_eq!(mig_resp["detectedDialect"], "chialisp");
+        assert_eq!(mig_resp["inferredCurried"][0], "public_key");
+        assert!(mig_resp["blueSource"]
+            .as_str()
+            .unwrap()
+            .contains("AggSigMe"));
     }
 }

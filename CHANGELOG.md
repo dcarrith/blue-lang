@@ -5,6 +5,20 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2027-01-02
+
+### Added
+- **4-Stage Native Chialisp (`.clsp` / `.clib` / `.clinc`) to Blue Migrator (`blue-migrate`, `blue-cli`, `blue-wasm`, `editors/oh-my-pi`):**
+  - **Stage 1 (`chialisp_reader` & `chialisp_expand`):** Span- & comment-preserving S-expression reader supporting classic Chialisp through `*standard-cl-26*` (`#(...)` balanced binary trees, improper dotted pairs, `; Curried:` header extraction, 256-bit `BigInt` & `0b`/`0x` literals, `` ` `` / `,` quasiquotation), pre-expansion canonical stdlib recognizer (`sha256tree` -> `tree_hash`, `sha256 1` -> `tree_hash_atom`, `sha256 2` -> `tree_hash_pair`, `curry_hashes`/`curry_hashes_inline` -> `curry_tree_hash`, classic reverse-ordered `puzzle-hash-of-curried-function` -> forward-ordered `curry_tree_hash`, `b32` -> `is Bytes32`, `canon_int` -> `is Int`), `.clib`/`.clinc` resolver (both bundled self-contained and `--no-bundle-includes` `import <lib>;` modes), and deterministic CLVM `defmacro` / `defmac` expansion.
+  - **Stage 2 (`chialisp_lift`):** HIR idiom lifter & control-flow unnester inferring `#[curried]` parameters, lifting nested parameter and `assign`/`let`/`let*` destructuring (`(@ alias pat)`, `#(a b c)`, `&rest` call/defun arguments) with alpha-renaming, breaking mutual recursion cycles (`chip0043_mips_m_of_n`), unnesting right-leaning `(if cond body (x "err"))` validation pyramids into flat `assert cond, Err;` guards, lifting all **32** Chia consensus condition opcodes (plus `-42` `ReserveCreateCoin` and CAT2 `-113` `RunTailCondition`), lifting mainnet EIP-712 `softfork` `keccak256` guards into `keccak256_verify`, and lifting Chialisp 23/26 `(lambda ...)` into native Blue closures.
+  - **Stage 3 (`chialisp_typeinfer`):** Whole-module Chia-domain Hindley-Milner type & union (`T | nil`) constraint solver, zero-cost `as Int` / `as Bytes` coercion insertion across untyped Chialisp domain puns (`shrincs.clib`), structural `decreases` termination inference, and automatic `#![total]` / `#[total]` VCGen promotion.
+  - **Stage 4 (Unified CLI, Wasm Bridge & 52-Puzzle Golden Corpus Gate):** Upgraded `blue migrate <FILE|DIR> [-o <OUT>] [--from auto|chialisp|rue] [-I <DIR>] [--curried <A,B>] [--no-bundle-includes] [--verify-equiv]`, added `WasmRequest::MigrateSource` in `blue-wasm`, added `blue_migrate_contract` to `editors/oh-my-pi`, and verified `100%` canonical `blue-fmt` round-trip idempotency, Z3 + E-Graph compilation, strictly smaller bytecode than `chialisp 0.7.0` (`*standard-cl-26*`), and `100%` bit-for-bit `clvmr 0.22.0` spend condition parity across all **52** real-world Chialisp corpus contracts (`36` Ecosystem CHIPs + `pot_potato` + `15` `chia-dao-v1` & `aether` Opus modules).
+- **Complete 32-Opcode Built-In Chia Condition Structs & `lognot` Builtin (`blue-syntax`, `blue-types`, `blue-hir`):**
+  - Added typed built-in condition structs for `AggSigParent` (`43`), `AggSigPuzzle` (`44`), `AggSigAmount` (`45`), `AggSigPuzzleAmount` (`46`), `AggSigParentAmount` (`47`), `AggSigParentPuzzle` (`48`), `AssertConcurrentSpend` (`64`), `AssertConcurrentPuzzle` (`65`), and `Softfork` (`90`), plus 1-byte `lognot(x: Int) -> Int` (`opcode 27`) with exact Z3 two's-complement `-1 - x` modeling.
+
+### Fixed
+- **Block Expression Prefix Parsing & `Any` Branch Unification (`blue-syntax`, `blue-types`):** Fixed `Parser::parse_prefix` on `{ stmts...; expr }` block expressions (`TokenKind::LBrace`) and ordered `Any` absorption before `is_assignable` in `unify_branch_types` so `[any_val, nil, 0]` unifies to `List<Any>`.
+
 ## [0.15.1] - 2027-01-02
 
 ### Fixed

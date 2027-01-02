@@ -2096,6 +2096,17 @@ impl<'a> VcModuleCtx<'a> {
                 ));
                 Ok(SymVal::Scalar(SmtExpr::Var(f)))
             }
+            "lognot" if arg_vals.len() == 1 => {
+                if let Ok(a) = arg_vals[0].as_smt() {
+                    return Ok(SymVal::Scalar(SmtExpr::Sub(
+                        Box::new(SmtExpr::IntLit(-1)),
+                        Box::new(a),
+                    )));
+                }
+                let f = self.next_fresh("lognot");
+                state.vars.push((f.clone(), SmtSort::Int));
+                Ok(SymVal::Scalar(SmtExpr::Var(f)))
+            }
             "divmod" if arg_vals.len() == 2 => {
                 if let (Ok(a), Ok(b)) = (arg_vals[0].as_smt(), arg_vals[1].as_smt()) {
                     return Ok(SymVal::Tuple(vec![
