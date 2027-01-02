@@ -5,6 +5,11 @@ All notable changes to **Blue** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2027-01-02
+
+### Fixed
+- **32-Bit / `wasm32-unknown-unknown` 5-Byte CLVM Atom Length Decoding (`blue-store`):** Decoded 5-byte CLVM atom length prefixes (`0xf8..0xfb`) via `u64` + `usize::try_from` in `sha256tree_serialized_clvm`, preventing 32-bit `usize << 32` shift overflow when compiling `blue-wasm` for `wasm32-unknown-unknown`.
+
 ## [0.15.0] - 2027-01-02
 
 ### Security & Soundness Hardening (19-Vector Cryptanalysis Mitigation Suite)

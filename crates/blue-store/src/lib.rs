@@ -104,13 +104,13 @@ fn sha256tree_serialized_clvm(buf: &[u8]) -> Option<[u8; 32]> {
             if *pos + 3 >= buf.len() {
                 return None;
             }
-            let n = (((b & 0x03) as usize) << 32)
-                | ((buf[*pos] as usize) << 24)
-                | ((buf[*pos + 1] as usize) << 16)
-                | ((buf[*pos + 2] as usize) << 8)
-                | (buf[*pos + 3] as usize);
+            let n64 = (((b & 0x03) as u64) << 32)
+                | ((buf[*pos] as u64) << 24)
+                | ((buf[*pos + 1] as u64) << 16)
+                | ((buf[*pos + 2] as u64) << 8)
+                | (buf[*pos + 3] as u64);
             *pos += 4;
-            n
+            usize::try_from(n64).ok()?
         } else {
             return None;
         };
