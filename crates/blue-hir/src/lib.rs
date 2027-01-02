@@ -28,6 +28,10 @@ pub struct CompiledModule {
     pub module_name: String,
     pub puzzle_fn_name: String,
     pub abi: PuzzleAbi,
+    #[serde(default)]
+    pub target: ClvmTarget,
+    #[serde(default)]
+    pub delegates_arbitrary_conditions: bool,
     #[serde(skip, default = "ClvmExpr::nil")]
     pub clvm_expr: ClvmExpr,
     pub clvm_hex: String,
@@ -300,7 +304,309 @@ fn item_name(item: &Item) -> Option<&str> {
     }
 }
 
-/// Parse a `.blue` file and transitively merge non-entrypoint items from relative `import` modules.
+fn item_is_exported(item: &Item) -> bool {
+    match item {
+        Item::Const(c) => c.exported,
+        Item::Struct(s) => s.exported,
+        Item::TypeAlias(t) => t.exported,
+        Item::Fn(f) => f.exported,
+        Item::Verify(_) | Item::Test(_) => false,
+    }
+}
+
+fn set_item_name(item: &mut Item, new_name: String) {
+    match item {
+        Item::Const(c) => c.name = new_name,
+        Item::Struct(s) => s.name = new_name,
+        Item::TypeAlias(t) => t.name = new_name,
+        Item::Fn(f) => f.name = new_name,
+        Item::Verify(_) | Item::Test(_) => {}
+    }
+}
+
+fn rewrite_type_symbols(ty: &mut TypeExpr, map: &BTreeMap<String, String>) {
+    match ty {
+        TypeExpr::Named(n) => {
+            if let Some(mapped) = map.get(n) {
+                *n = mapped.clone();
+            }
+        }
+        TypeExpr::List(inner) => rewrite_type_symbols(inner, map),
+        TypeExpr::Tuple(elems) | TypeExpr::Union(elems) => {
+            for e in elems {
+                rewrite_type_symbols(e, map);
+            }
+        }
+        TypeExpr::Fn { params, ret } => {
+            for p in params {
+                rewrite_type_symbols(&mut p.ty, map);
+            }
+            rewrite_type_symbols(ret, map);
+        }
+        TypeExpr::Nil | TypeExpr::Unit => {}
+    }
+}
+
+fn rewrite_expr_symbols(
+    expr: &mut Expr,
+    map: &BTreeMap<String, String>,
+    locals: &BTreeSet<String>,
+) {
+    match expr {
+        Expr::Ident(name) => {
+            if !locals.contains(name) {
+                if let Some(mapped) = map.get(name) {
+                    *name = mapped.clone();
+                }
+            }
+        }
+        Expr::Field { base, .. } => rewrite_expr_symbols(base, map, locals),
+        Expr::Index { base, index } => {
+            rewrite_expr_symbols(base, map, locals);
+            rewrite_expr_symbols(index, map, locals);
+        }
+        Expr::Slice { base, start, end } => {
+            rewrite_expr_symbols(base, map, locals);
+            if let Some(s) = start {
+                rewrite_expr_symbols(s, map, locals);
+            }
+            if let Some(e) = end {
+                rewrite_expr_symbols(e, map, locals);
+            }
+        }
+        Expr::Unary { expr: inner, .. } => rewrite_expr_symbols(inner, map, locals),
+        Expr::IsType { expr: inner, ty } | Expr::Cast { expr: inner, ty } => {
+            rewrite_expr_symbols(inner, map, locals);
+            rewrite_type_symbols(ty, map);
+        }
+        Expr::Binary { left, right, .. } => {
+            rewrite_expr_symbols(left, map, locals);
+            rewrite_expr_symbols(right, map, locals);
+        }
+        Expr::Call { callee, args } => {
+            if !locals.contains(callee) {
+                if let Some(mapped) = map.get(callee) {
+                    *callee = mapped.clone();
+                }
+            }
+            for a in args {
+                rewrite_expr_symbols(a, map, locals);
+            }
+        }
+        Expr::Invoke { callee, args } => {
+            rewrite_expr_symbols(callee, map, locals);
+            for it in args {
+                let (ListItem::Elem(e) | ListItem::Spread(e)) = it;
+                rewrite_expr_symbols(e, map, locals);
+            }
+        }
+        Expr::StructInit { name, fields } => {
+            if let Some(mapped) = map.get(name) {
+                *name = mapped.clone();
+            }
+            for (_, fe) in fields {
+                rewrite_expr_symbols(fe, map, locals);
+            }
+        }
+        Expr::ListLit(items) => {
+            for it in items {
+                let (ListItem::Elem(e) | ListItem::Spread(e)) = it;
+                rewrite_expr_symbols(e, map, locals);
+            }
+        }
+        Expr::Tuple(elems) => {
+            for e in elems {
+                rewrite_expr_symbols(e, map, locals);
+            }
+        }
+        Expr::Block { stmts, expr: tail } => {
+            let mut sub_locals = locals.clone();
+            rewrite_stmts_symbols(stmts, map, &mut sub_locals);
+            rewrite_expr_symbols(tail, map, &sub_locals);
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            rewrite_expr_symbols(cond, map, locals);
+            rewrite_expr_symbols(then_expr, map, locals);
+            rewrite_expr_symbols(else_expr, map, locals);
+        }
+        Expr::ForFold {
+            item_var,
+            list_expr,
+            acc_var,
+            init_expr,
+            body_stmts,
+            result_expr,
+        } => {
+            rewrite_expr_symbols(list_expr, map, locals);
+            rewrite_expr_symbols(init_expr, map, locals);
+            let mut sub_locals = locals.clone();
+            sub_locals.insert(item_var.clone());
+            sub_locals.insert(acc_var.clone());
+            rewrite_stmts_symbols(body_stmts, map, &mut sub_locals);
+            rewrite_expr_symbols(result_expr, map, &sub_locals);
+        }
+        Expr::ForMap {
+            item_var,
+            list_expr,
+            filter_cond,
+            body_stmts,
+            result_expr,
+        } => {
+            rewrite_expr_symbols(list_expr, map, locals);
+            let mut sub_locals = locals.clone();
+            sub_locals.insert(item_var.clone());
+            if let Some(fc) = filter_cond {
+                rewrite_expr_symbols(fc, map, &sub_locals);
+            }
+            rewrite_stmts_symbols(body_stmts, map, &mut sub_locals);
+            rewrite_expr_symbols(result_expr, map, &sub_locals);
+        }
+        Expr::Lambda {
+            params,
+            ret_ty,
+            body,
+        } => {
+            let mut sub_locals = locals.clone();
+            for p in params {
+                rewrite_type_symbols(&mut p.ty, map);
+                sub_locals.insert(p.name.clone());
+            }
+            if let Some(rt) = ret_ty {
+                rewrite_type_symbols(rt, map);
+            }
+            rewrite_expr_symbols(body, map, &sub_locals);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_stmts_symbols(
+    stmts: &mut [Stmt],
+    map: &BTreeMap<String, String>,
+    locals: &mut BTreeSet<String>,
+) {
+    for st in stmts {
+        match st {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                rewrite_expr_symbols(value, map, locals);
+                if let Some(t) = ty {
+                    rewrite_type_symbols(t, map);
+                }
+                locals.insert(name.clone());
+            }
+            Stmt::LetStructDestructure {
+                struct_name,
+                bindings,
+                value,
+                ..
+            } => {
+                rewrite_expr_symbols(value, map, locals);
+                if let Some(mapped) = map.get(struct_name) {
+                    *struct_name = mapped.clone();
+                }
+                for (_, alias) in bindings {
+                    locals.insert(alias.clone());
+                }
+            }
+            Stmt::Prove { expr, .. }
+            | Stmt::Emit {
+                condition: expr, ..
+            }
+            | Stmt::Assert { cond: expr, .. }
+            | Stmt::Expr(expr) => rewrite_expr_symbols(expr, map, locals),
+            Stmt::Consume { args, .. } => {
+                for a in args {
+                    rewrite_expr_symbols(a, map, locals);
+                }
+            }
+            Stmt::Return {
+                value: Some(expr), ..
+            } => rewrite_expr_symbols(expr, map, locals),
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                rewrite_expr_symbols(cond, map, locals);
+                let mut t_loc = locals.clone();
+                rewrite_stmts_symbols(then_branch, map, &mut t_loc);
+                if let Some(eb) = else_branch {
+                    let mut e_loc = locals.clone();
+                    rewrite_stmts_symbols(eb, map, &mut e_loc);
+                }
+            }
+            Stmt::Fail { .. } | Stmt::Return { value: None, .. } => {}
+        }
+    }
+}
+
+fn rewrite_item_symbols(item: &mut Item, map: &BTreeMap<String, String>) {
+    match item {
+        Item::Const(c) => {
+            rewrite_type_symbols(&mut c.ty, map);
+            rewrite_expr_symbols(&mut c.value, map, &BTreeSet::new());
+        }
+        Item::Struct(s) => {
+            let mut field_locals = BTreeSet::new();
+            for sf in &mut s.fields {
+                if !sf.is_ghost {
+                    field_locals.insert(sf.name.clone());
+                }
+                if let Some(t) = &mut sf.ty {
+                    rewrite_type_symbols(t, map);
+                }
+                if let Some(fv) = &mut sf.fixed_value {
+                    rewrite_expr_symbols(fv, map, &BTreeSet::new());
+                }
+            }
+            for sf in &mut s.fields {
+                if let Some(inv) = &mut sf.ghost_invariant {
+                    rewrite_expr_symbols(inv, map, &field_locals);
+                }
+            }
+        }
+        Item::TypeAlias(ta) => rewrite_type_symbols(&mut ta.target, map),
+        Item::Fn(f) => {
+            let mut locals = BTreeSet::new();
+            for p in &mut f.params {
+                rewrite_type_symbols(&mut p.ty, map);
+                locals.insert(p.name.clone());
+            }
+            if let Some(rt) = &mut f.ret_ty {
+                rewrite_type_symbols(rt, map);
+            }
+            for req in &mut f.requires {
+                rewrite_expr_symbols(req, map, &locals);
+            }
+            if let Some(dec) = &mut f.decreases {
+                rewrite_expr_symbols(dec, map, &locals);
+            }
+            let mut ens_locals = locals.clone();
+            ens_locals.insert("result".to_string());
+            for ens in &mut f.ensures {
+                rewrite_expr_symbols(ens, map, &ens_locals);
+            }
+            rewrite_stmts_symbols(&mut f.body, map, &mut locals);
+        }
+        Item::Verify(_) | Item::Test(_) => {}
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ImportSelector {
+    AllExported,
+    Symbols(BTreeSet<String>),
+}
+
+/// Parse a `.blue` file and transitively merge items from relative `import` modules,
+/// isolating private (`!exported`) & unselected symbols via `__priv_<stem>__<name>` namespace mangling (`MOD-01`).
 pub fn load_module_with_imports(file: &Path) -> Result<Module, String> {
     let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
     let src = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
@@ -310,15 +616,20 @@ pub fn load_module_with_imports(file: &Path) -> Result<Module, String> {
         return Ok(root);
     }
 
-    let mut visited = BTreeSet::new();
+    let mut active_chain = BTreeSet::new();
     if let Ok(canon) = file.canonicalize() {
-        visited.insert(canon);
+        active_chain.insert(canon);
     } else {
-        visited.insert(file.to_path_buf());
+        active_chain.insert(file.to_path_buf());
     }
 
-    let mut dep_items = Vec::new();
-    collect_imported_items(base_dir, &root.imports, &mut visited, &mut dep_items)?;
+    let mut loaded_modules: BTreeMap<PathBuf, Vec<Item>> = BTreeMap::new();
+    let dep_items = resolve_imports_for_module(
+        base_dir,
+        &root.imports,
+        &mut active_chain,
+        &mut loaded_modules,
+    )?;
 
     let mut defined_names: BTreeSet<String> = root
         .items
@@ -343,24 +654,66 @@ pub fn load_module_with_imports(file: &Path) -> Result<Module, String> {
     })
 }
 
-fn collect_imported_items(
+fn resolve_imports_for_module(
     base_dir: &Path,
     imports: &[String],
-    visited: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<Item>,
-) -> Result<(), String> {
+    active_chain: &mut BTreeSet<PathBuf>,
+    cache: &mut BTreeMap<PathBuf, Vec<Item>>,
+) -> Result<Vec<Item>, String> {
+    // Group selectors by target module stem in declaration order
+    let mut stem_order: Vec<String> = Vec::new();
+    let mut selectors: BTreeMap<String, ImportSelector> = BTreeMap::new();
+
     for imp in imports {
-        let stem = imp
-            .split("::")
-            .next()
-            .unwrap_or(imp.as_str())
-            .split('.')
-            .next()
-            .unwrap_or(imp.as_str())
-            .trim();
+        let mut parts = imp.splitn(2, "::");
+        let raw_stem = parts.next().unwrap_or("").trim();
+        let stem = raw_stem.split('.').next().unwrap_or(raw_stem).trim();
         if stem.is_empty() {
             continue;
         }
+        if stem.contains('/') || stem.contains('\\') || stem == ".." {
+            return Err(format!("invalid import path '{imp}': traversal outside module directory is forbidden"));
+        }
+        if !selectors.contains_key(stem) {
+            stem_order.push(stem.to_string());
+        }
+        let sel_part = parts.next().map(str::trim);
+        match sel_part {
+            None | Some("*") => {
+                selectors.insert(stem.to_string(), ImportSelector::AllExported);
+            }
+            Some(sym_spec) => {
+                let cleaned = sym_spec.trim_matches(|c| c == '{' || c == '}');
+                for tok in cleaned.split(',') {
+                    let sym = tok.trim();
+                    if sym.is_empty() {
+                        continue;
+                    }
+                    if sym == "*" {
+                        selectors.insert(stem.to_string(), ImportSelector::AllExported);
+                    } else {
+                        match selectors.entry(stem.to_string()) {
+                            std::collections::btree_map::Entry::Occupied(mut e) => {
+                                if let ImportSelector::Symbols(set) = e.get_mut() {
+                                    set.insert(sym.to_string());
+                                }
+                            }
+                            std::collections::btree_map::Entry::Vacant(v) => {
+                                let mut s = BTreeSet::new();
+                                s.insert(sym.to_string());
+                                v.insert(ImportSelector::Symbols(s));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut explicit_imported_from: BTreeMap<String, String> = BTreeMap::new();
+
+    for stem in stem_order {
         let candidate = base_dir.join(format!("{stem}.blue"));
         if !candidate.exists() {
             return Err(format!(
@@ -371,31 +724,103 @@ fn collect_imported_items(
         let key = candidate
             .canonicalize()
             .unwrap_or_else(|_| candidate.clone());
-        if !visited.insert(key) {
+        if active_chain.contains(&key) {
             continue;
         }
-        let src = fs::read_to_string(&candidate)
-            .map_err(|e| format!("read imported {}: {e}", candidate.display()))?;
-        let parsed = Parser::parse_source(&src)
-            .map_err(|e| format!("parse error in imported {}: {e}", candidate.display()))?;
-        if !parsed.imports.is_empty() {
-            collect_imported_items(base_dir, &parsed.imports, visited, out)?;
-        }
-        let dep_is_total = parsed.is_total;
-        for mut item in parsed.items {
-            match &mut item {
-                Item::Const(_) | Item::Struct(_) | Item::TypeAlias(_) => out.push(item),
-                Item::Fn(f) if !f.is_puzzle => {
-                    if dep_is_total && !f.is_partial {
-                        f.is_total = true;
+        if !cache.contains_key(&key) {
+            active_chain.insert(key.clone());
+            let src = fs::read_to_string(&candidate)
+                .map_err(|e| format!("read imported {}: {e}", candidate.display()))?;
+            let parsed = Parser::parse_source(&src)
+                .map_err(|e| format!("parse error in imported {}: {e}", candidate.display()))?;
+            let mut mod_items = if !parsed.imports.is_empty() {
+                resolve_imports_for_module(base_dir, &parsed.imports, active_chain, cache)?
+            } else {
+                Vec::new()
+            };
+            // Namespace-mangle all private (`!exported`) items defined inside `stem`!
+            let mut priv_rename = BTreeMap::new();
+            let mut local_items = Vec::new();
+            let dep_is_total = parsed.is_total;
+            for mut item in parsed.items {
+                let keep = match &mut item {
+                    Item::Const(_) | Item::Struct(_) | Item::TypeAlias(_) => true,
+                    Item::Fn(f) if !f.is_puzzle => {
+                        if dep_is_total && !f.is_partial {
+                            f.is_total = true;
+                        }
+                        true
                     }
-                    out.push(item);
+                    _ => false,
+                };
+                if keep {
+                    if let Some(n) = item_name(&item) {
+                        if !item_is_exported(&item) {
+                            priv_rename.insert(n.to_string(), format!("__priv_{stem}__{n}"));
+                        }
+                    }
+                    local_items.push(item);
                 }
-                _ => {}
+            }
+            if !priv_rename.is_empty() {
+                for it in &mut local_items {
+                    if let Some(old_n) = item_name(it).map(str::to_string) {
+                        if let Some(new_n) = priv_rename.get(&old_n) {
+                            set_item_name(it, new_n.clone());
+                        }
+                    }
+                    rewrite_item_symbols(it, &priv_rename);
+                }
+            }
+            mod_items.extend(local_items);
+            active_chain.remove(&key);
+            cache.insert(key.clone(), mod_items);
+        }
+
+        let mut mod_items = cache[&key].clone();
+        if let Some(ImportSelector::Symbols(wanted)) = selectors.get(&stem) {
+            // Verify every explicitly requested symbol is actually exported by `stem`!
+            for sym in wanted {
+                let exists_exported = mod_items
+                    .iter()
+                    .any(|it| item_is_exported(it) && item_name(it) == Some(sym.as_str()));
+                if !exists_exported {
+                    return Err(format!(
+                        "cannot import '{sym}' from '{stem}': symbol does not exist or is not declared `export`"
+                    ));
+                }
+                if let Some(prev_mod) = explicit_imported_from.insert(sym.clone(), stem.clone()) {
+                    if prev_mod != stem {
+                        return Err(format!(
+                            "ambiguous import of '{sym}' from both '{prev_mod}' and '{stem}'"
+                        ));
+                    }
+                }
+            }
+            // Mangle unselected exported items in `mod_items` so selective `import foo::Bar;` exposes ONLY `Bar`!
+            let mut unselected_map = BTreeMap::new();
+            for it in &mod_items {
+                if let Some(n) = item_name(it) {
+                    if !n.starts_with("__priv_") && !wanted.contains(n) {
+                        unselected_map.insert(n.to_string(), format!("__priv_{stem}__{n}"));
+                    }
+                }
+            }
+            if !unselected_map.is_empty() {
+                for it in &mut mod_items {
+                    if let Some(old_n) = item_name(it).map(str::to_string) {
+                        if let Some(new_n) = unselected_map.get(&old_n) {
+                            set_item_name(it, new_n.clone());
+                        }
+                    }
+                    rewrite_item_symbols(it, &unselected_map);
+                }
             }
         }
+        out.extend(mod_items);
     }
-    Ok(())
+
+    Ok(out)
 }
 
 /// Full compilation pipeline: Type/Effect/Linear Check -> Z3 Verify & Crash-Subsumption ->
@@ -431,15 +856,21 @@ fn compile_module_with_mode(
 
     // 2. Evaluate all compile-time `const` declarations (including partial `sha256tree` folding)
     let mut consts = builtin_constants();
+    let mut const_types = builtin_const_type_map();
+    let mut byte_consts = builtin_byte_const_set();
     for item in &module.items {
         if let Item::Const(c) = item {
+            if is_named_bytes_type(&c.ty) {
+                byte_consts.insert(c.name.clone());
+            }
+            const_types.insert(c.name.clone(), c.ty.clone());
             let val = match (&c.ty, &c.value) {
                 (TypeExpr::Named(n), Expr::Int(v))
-                    if (n == "Bytes" || n == "Bytes32") && *v >= 128 =>
+                    if (n == "Bytes" || n == "Bytes32" || n == "Bytes48") && *v >= 128 =>
                 {
                     encode_unsigned_big_endian_bytes(*v as u128)
                 }
-                _ => eval_const_expr(&c.value, &consts).ok_or_else(|| {
+                _ => eval_const_expr_typed(&c.value, &consts, &byte_consts).ok_or_else(|| {
                     format!(
                         "const '{}' at line {} could not be folded at compile time",
                         c.name, c.span.line
@@ -511,7 +942,13 @@ fn compile_module_with_mode(
     })?;
 
     // Closures: validate BLS point literals, then inline `let f = fn(..) => ..; f(x)` call sites.
-    validate_bls_literals_in_module(module)?;
+    validate_bls_literals_in_module(
+        module,
+        &consts,
+        &byte_consts,
+        &checked_summary.struct_defs,
+        &fns,
+    )?;
     let mut puzzle_fn = puzzle_fn;
     let cost_puzzle_snapshot = puzzle_fn.clone();
     let cost_fns_snapshot = fns.clone();
@@ -539,6 +976,10 @@ fn compile_module_with_mode(
     } else {
         (Vec::new(), puzzle_fn.params.clone())
     };
+    let untrusted_solution_vars: BTreeSet<String> =
+        solution_params.iter().map(|p| p.name.clone()).collect();
+    let canonical_int_vars =
+        compute_canonical_int_vars(&puzzle_fn, &fns, &consts, &byte_consts);
 
     // 5. Lower `#[puzzle]` to CLVM with Z3 crash-subsumption guard erasure & destination-passing `needs`,
     //    evaluating exact post-egraph cost delta across `{inline curry, Q_CURRY}` x `{pooled sha256tree, type-unrolled tree_hash}`!
@@ -562,6 +1003,8 @@ fn compile_module_with_mode(
         let mut cand_outcomes = z3_outcomes.clone();
         let mut lowerer = ClvmLowerer {
             consts: &consts,
+            const_types: &const_types,
+            byte_consts: &byte_consts,
             structs: &checked_summary.struct_defs,
             fns: &fns,
             use_q_curry_combinator: use_q_curry,
@@ -571,6 +1014,10 @@ fn compile_module_with_mode(
             z3_outcomes: &mut cand_outcomes,
             target: opt_config.target,
             lambda_counter: 0,
+            untrusted_solution_vars: untrusted_solution_vars.clone(),
+            canonical_int_vars: canonical_int_vars.clone(),
+            active_fn_stack: Vec::new(),
+            lowered_node_count: 0,
         };
         let raw_cand = lowerer.lower_puzzle_entrypoint(&puzzle_fn)?;
         let guards_cand = lowerer.crash_subsumed_guards;
@@ -651,10 +1098,14 @@ fn compile_module_with_mode(
         )?
     };
 
+    let delegates_arbitrary_conditions = puzzle_has_dynamic_delegation(&puzzle_fn);
+
     Ok(CompiledModule {
         module_name: module_name.to_string(),
         puzzle_fn_name: puzzle_fn.name.clone(),
         abi: puzzle_fn.abi,
+        target: opt_config.target,
+        delegates_arbitrary_conditions,
         clvm_expr: opt_clvm,
         clvm_hex,
         puzzle_bytes,
@@ -922,14 +1373,25 @@ pub fn synthesize_direct_trace_inputs(
                             ClvmExpr::Atom(vec![0x22; 32])
                         }
                     }
-                    "PublicKey" => ClvmExpr::Atom(vec![0x88; 48]),
+                    "Bytes48" => ClvmExpr::Atom(vec![0x88; 48]),
+                    "PublicKey" | "G1Element" => ClvmExpr::Atom(
+                        hex::decode(
+                            "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb",
+                        )
+                        .unwrap(),
+                    ),
                     "K1PublicKey" | "R1PublicKey" => {
                         let mut pk = vec![0x02];
                         pk.extend_from_slice(&[0x55; 32]);
                         ClvmExpr::Atom(pk)
                     }
                     "K1Signature" | "R1Signature" => ClvmExpr::Atom(vec![0x33; 64]),
-                    "Signature" => ClvmExpr::Atom(vec![0x99; 96]),
+                    "Signature" | "G2Element" => ClvmExpr::Atom(
+                        hex::decode(
+                            "93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8",
+                        )
+                        .unwrap(),
+                    ),
                     "Bytes" | "String" => ClvmExpr::Atom(b"blue".to_vec()),
                     "Program" => callable_inner_puzzle(),
                     "SingletonLineage" => ClvmExpr::list([
@@ -1046,37 +1508,89 @@ pub fn synthesize_direct_trace_inputs(
 // Compile-Time Constant & Partial `sha256tree` Folder
 // ============================================================================
 
-fn is_const_bytes_expr(expr: &Expr) -> bool {
+const MAX_CONST_ATOM_BYTES: usize = 65_536;
+
+fn is_named_bytes_type(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::Named(n)
+            if matches!(
+                n.as_str(),
+                "Bytes"
+                    | "Bytes32"
+                    | "Bytes48"
+                    | "PublicKey"
+                    | "Signature"
+                    | "K1PublicKey"
+                    | "R1PublicKey"
+                    | "K1Signature"
+                    | "R1Signature"
+                    | "String"
+            )
+    )
+}
+
+fn builtin_byte_const_set() -> BTreeSet<String> {
+    [
+        "SINGLETON_MOD_HASH_HASH",
+        "SINGLETON_LAUNCHER_HASH_HASH",
+        "CAT_MOD_HASH_HASH",
+        "SINGLETON_MOD_HASH",
+        "SINGLETON_LAUNCHER_HASH",
+        "CAT_MOD_HASH",
+        "H_NIL",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn builtin_const_type_map() -> BTreeMap<String, TypeExpr> {
+    let mut m = BTreeMap::new();
+    for k in builtin_constants().keys() {
+        if builtin_byte_const_set().contains(k) {
+            m.insert(k.clone(), TypeExpr::Named("Bytes32".into()));
+        } else {
+            m.insert(k.clone(), TypeExpr::Named("Int".into()));
+        }
+    }
+    m
+}
+
+fn is_const_bytes_expr(expr: &Expr, byte_consts: &BTreeSet<String>) -> bool {
     match expr {
         Expr::Bytes(_) | Expr::Str(_) | Expr::Index { .. } | Expr::Slice { .. } => true,
-        Expr::Cast { ty, .. } => matches!(
-            ty,
-            TypeExpr::Named(n)
-                if matches!(
-                    n.as_str(),
-                    "Bytes"
-                        | "Bytes32"
-                        | "PublicKey"
-                        | "K1PublicKey"
-                        | "R1PublicKey"
-                        | "K1Signature"
-                        | "R1Signature"
-                )
-        ),
+        Expr::Ident(name) => byte_consts.contains(name),
+        Expr::Cast { ty, .. } => is_named_bytes_type(ty),
         Expr::Call { callee, .. } => matches!(
             callee.as_str(),
-            "sha256" | "tree_hash" | "tree_hash_atom" | "tree_hash_pair" | "curry_tree_hash"
+            "sha256"
+                | "tree_hash"
+                | "tree_hash_atom"
+                | "tree_hash_pair"
+                | "curry_tree_hash"
+                | "concat"
+                | "substr"
         ),
         Expr::Binary {
             op: BinOp::Add,
             left,
             right,
-        } => is_const_bytes_expr(left) || is_const_bytes_expr(right),
+        } => is_const_bytes_expr(left, byte_consts) || is_const_bytes_expr(right, byte_consts),
         _ => false,
     }
 }
 
 pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Option<ClvmExpr> {
+    let byte_consts = builtin_byte_const_set();
+    eval_const_expr_typed(expr, consts, &byte_consts)
+}
+
+fn eval_const_expr_typed(
+    expr: &Expr,
+    consts: &BTreeMap<String, ClvmExpr>,
+    byte_consts: &BTreeSet<String>,
+) -> Option<ClvmExpr> {
     match expr {
         Expr::Int(v) => Some(ClvmExpr::int(*v)),
         Expr::BigInt { bytes, .. } => Some(ClvmExpr::Atom(bytes.clone())),
@@ -1089,31 +1603,37 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
         }),
         Expr::Nil => Some(ClvmExpr::nil()),
         Expr::Ident(name) => consts.get(name).cloned(),
-        Expr::Cast { expr: inner, .. } => eval_const_expr(inner, consts),
+        Expr::Cast { expr: inner, .. } => eval_const_expr_typed(inner, consts, byte_consts),
         Expr::Index { base, index } => {
             if let (ClvmExpr::Atom(b), ClvmExpr::Atom(ib)) = (
-                eval_const_expr(base, consts)?,
-                eval_const_expr(index, consts)?,
+                eval_const_expr_typed(base, consts, byte_consts)?,
+                eval_const_expr_typed(index, consts, byte_consts)?,
             ) {
-                let i = decode_clvm_int(&ib);
-                if i >= 0 && (i as usize) < b.len() {
+                let i = blue_clvm::try_decode_clvm_int(&ib)?;
+                if i >= 0 && usize::try_from(i).ok().is_some_and(|u| u < b.len()) {
                     return Some(ClvmExpr::Atom(vec![b[i as usize]]));
                 }
             }
             None
         }
         Expr::Slice { base, start, end } => {
-            if let ClvmExpr::Atom(b) = eval_const_expr(base, consts)? {
+            if let ClvmExpr::Atom(b) = eval_const_expr_typed(base, consts, byte_consts)? {
                 let s = match start {
-                    Some(st) => match eval_const_expr(st, consts)? {
-                        ClvmExpr::Atom(sb) => decode_clvm_int(&sb).max(0) as usize,
+                    Some(st) => match eval_const_expr_typed(st, consts, byte_consts)? {
+                        ClvmExpr::Atom(sb) => {
+                            let sv = blue_clvm::try_decode_clvm_int(&sb)?;
+                            usize::try_from(sv).ok()?
+                        }
                         _ => return None,
                     },
                     None => 0,
                 };
                 let e = match end {
-                    Some(en) => match eval_const_expr(en, consts)? {
-                        ClvmExpr::Atom(eb) => decode_clvm_int(&eb).max(0) as usize,
+                    Some(en) => match eval_const_expr_typed(en, consts, byte_consts)? {
+                        ClvmExpr::Atom(eb) => {
+                            let ev = blue_clvm::try_decode_clvm_int(&eb)?;
+                            usize::try_from(ev).ok()?
+                        }
                         _ => return None,
                     },
                     None => b.len(),
@@ -1125,7 +1645,7 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
             None
         }
         Expr::Unary { op, expr: inner } => {
-            let val = eval_const_expr(inner, consts)?;
+            let val = eval_const_expr_typed(inner, consts, byte_consts)?;
             match (op, val) {
                 (UnaryOp::Neg, ClvmExpr::Atom(b)) => {
                     Some(ClvmExpr::Atom(blue_syntax::bigint::negate_clvm_int(&b)))
@@ -1140,67 +1660,137 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
         }
         Expr::Binary { op, left, right } => {
             if matches!(op, BinOp::LogAnd) {
-                let l = eval_const_expr(left, consts)?;
+                let l = eval_const_expr_typed(left, consts, byte_consts)?;
                 if l.is_nil() {
                     return Some(ClvmExpr::nil());
                 }
-                return eval_const_expr(right, consts);
+                return eval_const_expr_typed(right, consts, byte_consts);
             }
             if matches!(op, BinOp::LogOr) {
-                let l = eval_const_expr(left, consts)?;
+                let l = eval_const_expr_typed(left, consts, byte_consts)?;
                 if !l.is_nil() {
                     return Some(ClvmExpr::int(1));
                 }
-                return eval_const_expr(right, consts);
+                return eval_const_expr_typed(right, consts, byte_consts);
             }
-            let l = eval_const_expr(left, consts)?;
-            let r = eval_const_expr(right, consts)?;
+            let l = eval_const_expr_typed(left, consts, byte_consts)?;
+            let r = eval_const_expr_typed(right, consts, byte_consts)?;
             if let (ClvmExpr::Atom(lb), ClvmExpr::Atom(rb)) = (l, r) {
-                let has_bigint = expr_has_bigint_literal(left) || expr_has_bigint_literal(right);
-                if has_bigint || ((lb.len() > 15 || rb.len() > 15) && !matches!(op, BinOp::Add)) {
-                    // Arbitrary-precision operands: only byte-exact comparisons fold at compile time;
-                    // arithmetic is left to the CLVM runtime (which is unbounded).
-                    return match op {
-                        BinOp::Eq => Some(bool_clvm(lb == rb)),
-                        BinOp::Ne => Some(bool_clvm(lb != rb)),
-                        _ => None,
-                    };
-                }
-                if matches!(op, BinOp::Add)
-                    && (is_const_bytes_expr(left)
-                        || is_const_bytes_expr(right)
-                        || lb.len() > 8
-                        || rb.len() > 8)
-                {
-                    // Byte concatenation for compile-time strings/hashes/byte buffers
+                let is_byte_op =
+                    is_const_bytes_expr(left, byte_consts) || is_const_bytes_expr(right, byte_consts);
+                if matches!(op, BinOp::Add) && is_byte_op {
+                    // Byte concatenation for compile-time strings/hashes/byte buffers (capped for DoS safety!)
+                    let total_len = lb.len().checked_add(rb.len())?;
+                    if total_len > MAX_CONST_ATOM_BYTES {
+                        return None;
+                    }
                     let mut out = lb;
                     out.extend_from_slice(&rb);
                     return Some(ClvmExpr::Atom(out));
                 }
-                let li = decode_clvm_int(&lb);
-                let ri = decode_clvm_int(&rb);
-                let res = match op {
-                    BinOp::Add => ClvmExpr::int(li.checked_add(ri)?),
-                    BinOp::Sub => ClvmExpr::int(li.checked_sub(ri)?),
-                    BinOp::Mul => ClvmExpr::int(li.checked_mul(ri)?),
-                    // CLVM `/` and `%` are floor division / floor modulus (sign of the divisor).
-                    BinOp::Div if ri != 0 => ClvmExpr::int(floor_div_i128(li, ri)?),
-                    BinOp::Mod if ri != 0 => ClvmExpr::int(li.checked_sub(floor_div_i128(li, ri)?.checked_mul(ri)?)?),
-                    BinOp::Shl if (0..120).contains(&ri) => ClvmExpr::int(li << ri),
-                    BinOp::Shl if (-120..0).contains(&ri) => ClvmExpr::int(li >> (-ri)),
-                    BinOp::Shr if (0..120).contains(&ri) => ClvmExpr::int(li >> ri),
-                    BinOp::BitOr => ClvmExpr::int(li | ri),
-                    BinOp::BitAnd => ClvmExpr::int(li & ri),
-                    BinOp::BitXor => ClvmExpr::int(li ^ ri),
-                    BinOp::Eq => bool_clvm(lb == rb),
-                    BinOp::Ne => bool_clvm(lb != rb),
-                    BinOp::Gt => bool_clvm(li > ri),
-                    BinOp::Ge => bool_clvm(li >= ri),
-                    BinOp::Lt => bool_clvm(li < ri),
-                    BinOp::Le => bool_clvm(li <= ri),
+                if is_byte_op && matches!(op, BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le) {
+                    return match op {
+                        BinOp::Gt => Some(bool_clvm(lb > rb)),
+                        BinOp::Ge => Some(bool_clvm(lb >= rb)),
+                        BinOp::Lt => Some(bool_clvm(lb < rb)),
+                        BinOp::Le => Some(bool_clvm(lb <= rb)),
+                        _ => None,
+                    };
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let lc = if is_byte_op {
+                        lb
+                    } else {
+                        blue_syntax::bigint::minimize_clvm_int(lb)
+                    };
+                    let rc = if is_byte_op {
+                        rb
+                    } else {
+                        blue_syntax::bigint::minimize_clvm_int(rb)
+                    };
+                    return Some(bool_clvm(if *op == BinOp::Eq {
+                        lc == rc
+                    } else {
+                        lc != rc
+                    }));
+                }
+
+                // Fast `i128` path when both operands fit losslessly and shift does not overflow `i128`!
+                if let (Some(li), Some(ri)) = (
+                    blue_clvm::try_decode_clvm_int(&lb),
+                    blue_clvm::try_decode_clvm_int(&rb),
+                ) {
+                    let fast_res: Option<ClvmExpr> = match op {
+                        BinOp::Add => li.checked_add(ri).map(ClvmExpr::int),
+                        BinOp::Sub => li.checked_sub(ri).map(ClvmExpr::int),
+                        BinOp::Mul => li.checked_mul(ri).map(ClvmExpr::int),
+                        BinOp::Div if ri != 0 => floor_div_i128(li, ri).map(ClvmExpr::int),
+                        BinOp::Mod if ri != 0 => floor_div_i128(li, ri)
+                            .and_then(|q| q.checked_mul(ri))
+                            .and_then(|qr| li.checked_sub(qr))
+                            .map(ClvmExpr::int),
+                        BinOp::Shl if (0..120).contains(&ri) => {
+                            let shifted = li.wrapping_shl(ri as u32);
+                            ((shifted >> ri) == li).then(|| ClvmExpr::int(shifted))
+                        }
+                        BinOp::Shl if (-120..0).contains(&ri) => {
+                            Some(ClvmExpr::int(li >> (-ri)))
+                        }
+                        BinOp::Shr if (0..120).contains(&ri) => Some(ClvmExpr::int(li >> ri)),
+                        BinOp::BitOr => Some(ClvmExpr::int(li | ri)),
+                        BinOp::BitAnd => Some(ClvmExpr::int(li & ri)),
+                        BinOp::BitXor => Some(ClvmExpr::int(li ^ ri)),
+                        BinOp::Gt => Some(bool_clvm(li > ri)),
+                        BinOp::Ge => Some(bool_clvm(li >= ri)),
+                        BinOp::Lt => Some(bool_clvm(li < ri)),
+                        BinOp::Le => Some(bool_clvm(li <= ri)),
+                        _ => None,
+                    };
+                    if let Some(res) = fast_res {
+                        return Some(res);
+                    }
+                }
+
+                // Consensus-exact unbounded arbitrary-precision fallback via `clvmr`!
+                let ql = ClvmExpr::quote(ClvmExpr::Atom(lb));
+                let qr = ClvmExpr::quote(ClvmExpr::Atom(rb));
+                let clvm_prog = match op {
+                    BinOp::Add => ClvmExpr::call_op(op::ADD, [ql, qr]),
+                    BinOp::Sub => ClvmExpr::call_op(op::SUB, [ql, qr]),
+                    BinOp::Mul => ClvmExpr::call_op(op::MUL, [ql, qr]),
+                    BinOp::Div => ClvmExpr::call_op(op::DIV, [ql, qr]),
+                    BinOp::Mod => ClvmExpr::call_op(op::MOD, [ql, qr]),
+                    BinOp::Shl => ClvmExpr::call_op(op::ASH, [ql, qr]),
+                    BinOp::Shr => ClvmExpr::call_op(
+                        op::ASH,
+                        [ql, ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), qr])],
+                    ),
+                    BinOp::UShr => ClvmExpr::call_op(
+                        op::LSH,
+                        [ql, ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), qr])],
+                    ),
+                    BinOp::BitOr => ClvmExpr::call_op(op::LOGIOR, [ql, qr]),
+                    BinOp::BitAnd => ClvmExpr::call_op(op::LOGAND, [ql, qr]),
+                    BinOp::BitXor => ClvmExpr::call_op(op::LOGXOR, [ql, qr]),
+                    BinOp::Gt => ClvmExpr::call_op(op::GT, [ql, qr]),
+                    BinOp::Lt => ClvmExpr::call_op(op::GT, [qr, ql]),
+                    BinOp::Ge => {
+                        ClvmExpr::call_op(op::NOT, [ClvmExpr::call_op(op::GT, [qr, ql])])
+                    }
+                    BinOp::Le => {
+                        ClvmExpr::call_op(op::NOT, [ClvmExpr::call_op(op::GT, [ql, qr])])
+                    }
                     _ => return None,
                 };
-                Some(res)
+                let out = execute_puzzle(&clvm_prog, &ClvmExpr::nil(), None)
+                    .ok()?
+                    .output;
+                if let ClvmExpr::Atom(ref b) = out {
+                    if b.len() > MAX_CONST_ATOM_BYTES {
+                        return None;
+                    }
+                }
+                Some(out)
             } else {
                 None
             }
@@ -1209,21 +1799,23 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
             "sha256" => {
                 let mut hasher = Sha256::new();
                 for a in args {
-                    match eval_const_expr(a, consts)? {
+                    match eval_const_expr_typed(a, consts, byte_consts)? {
                         ClvmExpr::Atom(b) => hasher.update(&b),
                         _ => return None,
                     }
                 }
                 Some(ClvmExpr::Atom(hasher.finalize().to_vec()))
             }
-            "tree_hash_atom" if args.len() == 1 => match eval_const_expr(&args[0], consts)? {
-                ClvmExpr::Atom(b) => Some(ClvmExpr::Atom(sha256_atom(&b).to_vec())),
-                _ => None,
-            },
+            "tree_hash_atom" if args.len() == 1 => {
+                match eval_const_expr_typed(&args[0], consts, byte_consts)? {
+                    ClvmExpr::Atom(b) => Some(ClvmExpr::Atom(sha256_atom(&b).to_vec())),
+                    _ => None,
+                }
+            }
             "tree_hash_pair" if args.len() == 2 => {
                 match (
-                    eval_const_expr(&args[0], consts)?,
-                    eval_const_expr(&args[1], consts)?,
+                    eval_const_expr_typed(&args[0], consts, byte_consts)?,
+                    eval_const_expr_typed(&args[1], consts, byte_consts)?,
                 ) {
                     (ClvmExpr::Atom(l), ClvmExpr::Atom(r)) if l.len() == 32 && r.len() == 32 => {
                         let la: [u8; 32] = l.try_into().ok()?;
@@ -1234,16 +1826,16 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
                 }
             }
             "tree_hash" if args.len() == 1 => {
-                let v = eval_const_expr(&args[0], consts)?;
+                let v = eval_const_expr_typed(&args[0], consts, byte_consts)?;
                 Some(ClvmExpr::Atom(v.sha256tree().to_vec()))
             }
             "deep_equal" if args.len() == 2 => {
-                let a = eval_const_expr(&args[0], consts)?;
-                let b = eval_const_expr(&args[1], consts)?;
+                let a = eval_const_expr_typed(&args[0], consts, byte_consts)?;
+                let b = eval_const_expr_typed(&args[1], consts, byte_consts)?;
                 Some(bool_clvm(a.sha256tree() == b.sha256tree()))
             }
             "curry_tree_hash" if args.len() == 2 => {
-                let mod_h = match eval_const_expr(&args[0], consts)? {
+                let mod_h = match eval_const_expr_typed(&args[0], consts, byte_consts)? {
                     ClvmExpr::Atom(b) if b.len() == 32 => {
                         let arr: [u8; 32] = b.try_into().ok()?;
                         arr
@@ -1254,12 +1846,14 @@ pub fn eval_const_expr(expr: &Expr, consts: &BTreeMap<String, ClvmExpr>) -> Opti
                     let mut hashes = Vec::new();
                     for item in items {
                         match item {
-                            ListItem::Elem(e) => match eval_const_expr(e, consts)? {
-                                ClvmExpr::Atom(b) if b.len() == 32 => {
-                                    hashes.push(b.try_into().ok()?);
+                            ListItem::Elem(e) => {
+                                match eval_const_expr_typed(e, consts, byte_consts)? {
+                                    ClvmExpr::Atom(b) if b.len() == 32 => {
+                                        hashes.push(b.try_into().ok()?);
+                                    }
+                                    _ => return None,
                                 }
-                                _ => return None,
-                            },
+                            }
                             ListItem::Spread(_) => return None,
                         }
                     }
@@ -1297,8 +1891,47 @@ enum VarBinding {
     },
 }
 
+const MAX_INLINE_EXPANSION_NODES: usize = 262_144;
+
+fn type_contains_callable_program(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Fn { .. } => true,
+        TypeExpr::Named(n) => n == "Program",
+        TypeExpr::List(inner) => type_contains_callable_program(inner),
+        TypeExpr::Tuple(elems) | TypeExpr::Union(elems) => {
+            elems.iter().any(type_contains_callable_program)
+        }
+        TypeExpr::Nil | TypeExpr::Unit => false,
+    }
+}
+
+fn puzzle_has_dynamic_delegation(puzzle_fn: &FnDecl) -> bool {
+    if puzzle_fn
+        .params
+        .iter()
+        .any(|p| type_contains_callable_program(&p.ty))
+    {
+        return true;
+    }
+    let mut has_dyn_invoke = false;
+    blue_syntax::walk::visit_stmts(&puzzle_fn.body, &mut |e| {
+        if let Expr::Invoke { callee, .. } = e {
+            let is_emitted_obs = matches!(
+                callee.as_ref(),
+                Expr::Field { base, .. } if matches!(base.as_ref(), Expr::Ident(id) if id == "emitted")
+            );
+            if !is_emitted_obs {
+                has_dyn_invoke = true;
+            }
+        }
+    });
+    has_dyn_invoke
+}
+
 struct ClvmLowerer<'a> {
     consts: &'a BTreeMap<String, ClvmExpr>,
+    const_types: &'a BTreeMap<String, TypeExpr>,
+    byte_consts: &'a BTreeSet<String>,
     structs: &'a BTreeMap<String, StructDecl>,
     fns: &'a BTreeMap<String, FnDecl>,
     use_q_curry_combinator: bool,
@@ -1308,6 +1941,10 @@ struct ClvmLowerer<'a> {
     z3_outcomes: &'a mut Vec<VerifyOutcome>,
     target: ClvmTarget,
     lambda_counter: usize,
+    untrusted_solution_vars: BTreeSet<String>,
+    canonical_int_vars: BTreeMap<String, BTreeSet<String>>,
+    active_fn_stack: Vec<String>,
+    lowered_node_count: usize,
 }
 
 impl<'a> ClvmLowerer<'a> {
@@ -1434,7 +2071,31 @@ impl<'a> ClvmLowerer<'a> {
         env: &BTreeMap<String, VarBinding>,
         rec_self: Option<&RecursiveSelfInfo>,
     ) -> Result<ClvmExpr, String> {
-        self.lower_stmts(fn_name, stmts, env, rec_self, &mut BTreeSet::new())
+        let same_inner_block = self.active_fn_stack.last().map(String::as_str) == Some(fn_name);
+        if !same_inner_block {
+            if self.active_fn_stack.iter().any(|s| s == fn_name) {
+                return Err(format!(
+                    "mutual recursion cycle detected during lowering: {} -> {fn_name}",
+                    self.active_fn_stack.join(" -> ")
+                ));
+            }
+            self.active_fn_stack.push(fn_name.to_string());
+        }
+        let res = self.lower_stmts(fn_name, stmts, env, rec_self, &mut BTreeSet::new());
+        if !same_inner_block {
+            self.active_fn_stack.pop();
+        }
+        let out = res?;
+        if !same_inner_block {
+            let (a, p) = out.count_nodes();
+            self.lowered_node_count = self.lowered_node_count.saturating_add(a + p);
+            if self.lowered_node_count > MAX_INLINE_EXPANSION_NODES {
+                return Err(format!(
+                    "inline expansion exceeded maximum CLVM AST node budget ({MAX_INLINE_EXPANSION_NODES}) in '{fn_name}'"
+                ));
+            }
+        }
+        Ok(out)
     }
 
     fn lower_stmts(
@@ -1492,7 +2153,7 @@ impl<'a> ClvmLowerer<'a> {
                 name, ty, value, ..
             } => {
                 // Constant fold if possible!
-                if let Some(c_val) = eval_const_expr(value, self.consts) {
+                if let Some(c_val) = eval_const_expr_typed(value, self.consts, self.byte_consts) {
                     let mut next_env = env.clone();
                     next_env.insert(
                         name.clone(),
@@ -1701,7 +2362,17 @@ impl<'a> ClvmLowerer<'a> {
                 {
                     if !matches!(target_ty, TypeExpr::Nil) {
                         if let Expr::Ident(vname) = target_expr.as_ref() {
-                            if self.try_prove_z3_guard_erasure(fn_name, vname, target_ty, rest) {
+                            let known_var_ty = env.get(vname).and_then(|b| match b {
+                                VarBinding::Path { ty, .. }
+                                | VarBinding::InlineExpr { ty, .. } => ty.as_ref(),
+                            });
+                            if self.try_prove_z3_guard_erasure(
+                                fn_name,
+                                vname,
+                                target_ty,
+                                known_var_ty,
+                                rest,
+                            ) {
                                 let mut narrowed_env = env.clone();
                                 if let Some(b) = narrowed_env.get_mut(vname) {
                                     match b {
@@ -1725,11 +2396,13 @@ impl<'a> ClvmLowerer<'a> {
                             ..
                         }) = rest.first()
                         {
+                            let known_expr_ty = self.infer_expr_type(target_expr, env);
                             if let_val == target_expr.as_ref()
                                 && self.try_prove_z3_guard_erasure(
                                     fn_name,
                                     alias_name,
                                     target_ty,
+                                    known_expr_ty.as_ref(),
                                     &rest[1..],
                                 )
                             {
@@ -2029,6 +2702,13 @@ impl<'a> ClvmLowerer<'a> {
         rec_self: Option<&RecursiveSelfInfo>,
         continuation_tail: ClvmExpr,
     ) -> Result<ClvmExpr, String> {
+        if callee.name == caller_name || self.active_fn_stack.iter().any(|s| s == &callee.name) {
+            return Err(format!(
+                "recursive effectful inline call cycle detected: {} -> {}",
+                self.active_fn_stack.join(" -> "),
+                callee.name
+            ));
+        }
         let mut callee_env = BTreeMap::new();
         for (param, arg_expr) in callee.params.iter().zip(args.iter()) {
             let arg_clvm = self.lower_expr(caller_name, arg_expr, caller_env, rec_self)?;
@@ -2706,7 +3386,7 @@ impl<'a> ClvmLowerer<'a> {
                             TypeExpr::Nil | TypeExpr::Unit => {
                                 return self.lower_expr(fn_name, x, env, rec_self);
                             }
-                            TypeExpr::Named(n) if n == "Bytes" || n == "String" => {
+                            TypeExpr::Named(n) if n == "Bytes" || n == "String" || n == "Int" => {
                                 let v = self.lower_expr(fn_name, x, env, rec_self)?;
                                 return Ok(ClvmExpr::call_op(op::LISTP, [v]));
                             }
@@ -2752,6 +3432,17 @@ impl<'a> ClvmLowerer<'a> {
                     let r = self.lower_expr(fn_name, right, env, rec_self)?;
                     return Ok(ClvmExpr::call_op(curve_op, [l, r]));
                 }
+                if *op == BinOp::Mul && matches!(&lhs_ty, Some(TypeExpr::Named(n)) if n == "Int") {
+                    if let Some(ck) = curve_kind(rhs_ty.as_ref()) {
+                        let l = self.lower_expr(fn_name, left, env, rec_self)?;
+                        let r = self.lower_expr(fn_name, right, env, rec_self)?;
+                        let mul_op = match ck {
+                            CurveKind::G1 => op::G1_MULTIPLY,
+                            CurveKind::G2 => op::G2_MULTIPLY,
+                        };
+                        return Ok(ClvmExpr::call_op(mul_op, [r, l]));
+                    }
+                }
                 let is_bytes_ty = |t: &Option<TypeExpr>| {
                     matches!(
                         t,
@@ -2760,7 +3451,9 @@ impl<'a> ClvmLowerer<'a> {
                                 n.as_str(),
                                 "Bytes"
                                     | "Bytes32"
+                                    | "Bytes48"
                                     | "PublicKey"
+                                    | "Signature"
                                     | "K1PublicKey"
                                     | "R1PublicKey"
                                     | "K1Signature"
@@ -2845,47 +3538,90 @@ impl<'a> ClvmLowerer<'a> {
                     BinOp::Mod => Ok(ClvmExpr::call_op(op::MOD, [l, r])),
                     BinOp::Shl => Ok(ClvmExpr::call_op(op::ASH, [l, r])),
                     BinOp::Shr => {
-                        if let Some(ClvmExpr::Atom(rb)) = eval_const_expr(right, self.consts) {
-                            let shift = -decode_clvm_int(&rb);
-                            Ok(ClvmExpr::call_op(
-                                op::ASH,
-                                [l, ClvmExpr::quote(ClvmExpr::int(shift))],
-                            ))
-                        } else {
-                            Ok(ClvmExpr::call_op(
-                                op::ASH,
-                                [l, ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), r])],
-                            ))
+                        if let Some(ClvmExpr::Atom(rb)) =
+                            eval_const_expr_typed(right, self.consts, self.byte_consts)
+                        {
+                            if let Some(rv) = blue_clvm::try_decode_clvm_int(&rb) {
+                                if (-65_535..=65_535).contains(&rv) {
+                                    return Ok(ClvmExpr::call_op(
+                                        op::ASH,
+                                        [l, ClvmExpr::quote(ClvmExpr::int(-rv))],
+                                    ));
+                                }
+                            }
                         }
+                        Ok(ClvmExpr::call_op(
+                            op::ASH,
+                            [l, ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), r])],
+                        ))
                     }
                     BinOp::UShr => {
-                        if let Some(ClvmExpr::Atom(rb)) = eval_const_expr(right, self.consts) {
-                            let shift = -decode_clvm_int(&rb);
-                            Ok(ClvmExpr::call_op(
-                                op::LSH,
-                                [l, ClvmExpr::quote(ClvmExpr::int(shift))],
-                            ))
-                        } else {
-                            Ok(ClvmExpr::call_op(
-                                op::LSH,
-                                [l, ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), r])],
-                            ))
+                        if let Some(ClvmExpr::Atom(rb)) =
+                            eval_const_expr_typed(right, self.consts, self.byte_consts)
+                        {
+                            if let Some(rv) = blue_clvm::try_decode_clvm_int(&rb) {
+                                if (-65_535..=65_535).contains(&rv) {
+                                    return Ok(ClvmExpr::call_op(
+                                        op::LSH,
+                                        [l, ClvmExpr::quote(ClvmExpr::int(-rv))],
+                                    ));
+                                }
+                            }
                         }
+                        Ok(ClvmExpr::call_op(
+                            op::LSH,
+                            [l, ClvmExpr::call_op(op::SUB, [ClvmExpr::nil(), r])],
+                        ))
                     }
                     BinOp::Eq => {
                         let lhs_int = is_int_ty(&lhs_ty);
-                        if lhs_int && r.is_nil() {
-                            Ok(ClvmExpr::call_op(op::NOT, [l]))
+                        let rhs_int = is_int_ty(&rhs_ty);
+                        let fn_canon = self.canonical_int_vars.get(fn_name);
+                        if lhs_int && rhs_int {
+                            let lc = canonicalize_int_operand_for_eq(l, left, env, fn_canon);
+                            let rc = canonicalize_int_operand_for_eq(r, right, env, fn_canon);
+                            if rc.is_nil() {
+                                Ok(ClvmExpr::call_op(op::NOT, [lc]))
+                            } else if lc.is_nil() {
+                                Ok(ClvmExpr::call_op(op::NOT, [rc]))
+                            } else {
+                                Ok(ClvmExpr::call_op(op::EQ, [lc, rc]))
+                            }
+                        } else if lhs_int && r.is_nil() {
+                            let lc = canonicalize_int_operand_for_eq(l, left, env, fn_canon);
+                            Ok(ClvmExpr::call_op(op::NOT, [lc]))
                         } else {
                             Ok(ClvmExpr::call_op(op::EQ, [l, r]))
                         }
                     }
                     BinOp::Ne => {
                         let lhs_int = is_int_ty(&lhs_ty);
-                        if lhs_int && r.is_nil() {
+                        let rhs_int = is_int_ty(&rhs_ty);
+                        let fn_canon = self.canonical_int_vars.get(fn_name);
+                        if lhs_int && rhs_int {
+                            let lc = canonicalize_int_operand_for_eq(l, left, env, fn_canon);
+                            let rc = canonicalize_int_operand_for_eq(r, right, env, fn_canon);
+                            if rc.is_nil() {
+                                Ok(ClvmExpr::call_op(
+                                    op::NOT,
+                                    [ClvmExpr::call_op(op::NOT, [lc])],
+                                ))
+                            } else if lc.is_nil() {
+                                Ok(ClvmExpr::call_op(
+                                    op::NOT,
+                                    [ClvmExpr::call_op(op::NOT, [rc])],
+                                ))
+                            } else {
+                                Ok(ClvmExpr::call_op(
+                                    op::NOT,
+                                    [ClvmExpr::call_op(op::EQ, [lc, rc])],
+                                ))
+                            }
+                        } else if lhs_int && r.is_nil() {
+                            let lc = canonicalize_int_operand_for_eq(l, left, env, fn_canon);
                             Ok(ClvmExpr::call_op(
                                 op::NOT,
-                                [ClvmExpr::call_op(op::NOT, [l])],
+                                [ClvmExpr::call_op(op::NOT, [lc])],
                             ))
                         } else {
                             Ok(ClvmExpr::call_op(
@@ -3225,6 +3961,8 @@ impl<'a> ClvmLowerer<'a> {
         let raw_body = {
             let mut sub = ClvmLowerer {
                 consts: self.consts,
+                const_types: self.const_types,
+                byte_consts: self.byte_consts,
                 structs: self.structs,
                 fns: self.fns,
                 use_q_curry_combinator: self.use_q_curry_combinator,
@@ -3234,6 +3972,10 @@ impl<'a> ClvmLowerer<'a> {
                 z3_outcomes: &mut *self.z3_outcomes,
                 target: self.target,
                 lambda_counter: self.lambda_counter * 1000,
+                untrusted_solution_vars: lifted.params.iter().map(|p| p.name.clone()).collect(),
+                canonical_int_vars: BTreeMap::new(),
+                active_fn_stack: self.active_fn_stack.clone(),
+                lowered_node_count: self.lowered_node_count,
             };
             let lowered = sub.lower_puzzle_entrypoint(&lifted)?;
             let guards = std::mem::take(&mut sub.crash_subsumed_guards);
@@ -3611,6 +4353,14 @@ impl<'a> ClvmLowerer<'a> {
             .get(callee)
             .cloned()
             .ok_or_else(|| format!("unknown function '{callee}' called in '{fn_name}'"))?;
+
+        if self.active_fn_stack.iter().any(|s| s == &target.name) {
+            return Err(format!(
+                "mutual recursion cycle detected during lowering: {} -> {}",
+                self.active_fn_stack.join(" -> "),
+                target.name
+            ));
+        }
 
         if fn_calls_self(&target.name, &target.body) {
             return self.lower_call_to_recursive_helper(fn_name, &target, args, env, rec_self);
@@ -4361,14 +5111,41 @@ impl<'a> ClvmLowerer<'a> {
                     ],
                 ),
             ),
-            TypeExpr::Named(n) if n == "PublicKey" => make_lazy_if(
+            TypeExpr::Named(n) if n == "PublicKey" || n == "Bytes48" || n == "G1Element" => {
+                make_lazy_if(
+                    ClvmExpr::call_op(op::LISTP, [v.clone()]),
+                    ClvmExpr::nil(),
+                    ClvmExpr::call_op(
+                        op::EQ,
+                        [
+                            ClvmExpr::call_op(op::STRLEN, [v.clone()]),
+                            ClvmExpr::quote(ClvmExpr::int(48)),
+                        ],
+                    ),
+                )
+            }
+            TypeExpr::Named(n) if n == "Signature" || n == "G2Element" => make_lazy_if(
                 ClvmExpr::call_op(op::LISTP, [v.clone()]),
                 ClvmExpr::nil(),
                 ClvmExpr::call_op(
                     op::EQ,
                     [
                         ClvmExpr::call_op(op::STRLEN, [v.clone()]),
-                        ClvmExpr::quote(ClvmExpr::int(48)),
+                        ClvmExpr::quote(ClvmExpr::int(96)),
+                    ],
+                ),
+            ),
+            TypeExpr::Named(n) if n == "Int" => {
+                ClvmExpr::call_op(op::NOT, [ClvmExpr::call_op(op::LISTP, [v.clone()])])
+            }
+            TypeExpr::Named(n) if n == "Bool" => make_lazy_if(
+                ClvmExpr::call_op(op::LISTP, [v.clone()]),
+                ClvmExpr::nil(),
+                ClvmExpr::call_op(
+                    op::ANY,
+                    [
+                        ClvmExpr::call_op(op::NOT, [v.clone()]),
+                        ClvmExpr::call_op(op::EQ, [v.clone(), ClvmExpr::quote(ClvmExpr::int(1))]),
                     ],
                 ),
             ),
@@ -4530,6 +5307,7 @@ impl<'a> ClvmLowerer<'a> {
         fn_name: &str,
         var_name: &str,
         target_ty: &TypeExpr,
+        known_var_ty: Option<&TypeExpr>,
         downstream_stmts: &[Stmt],
     ) -> bool {
         let sname = if let Some(sn) = extract_struct_name(Some(target_ty)) {
@@ -4542,7 +5320,25 @@ impl<'a> ClvmLowerer<'a> {
                 return false;
             }
             sn
-        } else if matches!(target_ty, TypeExpr::Tuple(elems) if !elems.is_empty()) {
+        } else if let TypeExpr::Tuple(elems) = target_ty {
+            if elems.len() != 2 {
+                return false;
+            }
+            let list_elem_ty = match known_var_ty {
+                Some(TypeExpr::List(et)) if !self.untrusted_solution_vars.contains(var_name) => {
+                    Some(et.as_ref())
+                }
+                _ => None,
+            };
+            let first_is_pure_any = matches!(&elems[0], TypeExpr::Named(n) if n == "Any")
+                || list_elem_ty.is_some_and(|et| et == &elems[0]);
+            let second_is_pure_any = matches!(&elems[1], TypeExpr::Named(n) if n == "Any")
+                || list_elem_ty.is_some_and(|et| {
+                    matches!(&elems[1], TypeExpr::List(rt) if rt.as_ref() == et)
+                });
+            if !first_is_pure_any || !second_is_pure_any {
+                return false;
+            }
             "Pair".to_string()
         } else {
             return false;
@@ -4659,7 +5455,13 @@ impl<'a> ClvmLowerer<'a> {
         target_ty: &TypeExpr,
         downstream_stmts: &[Stmt],
     ) {
-        let _ = self.try_prove_z3_guard_erasure(fn_name, bound_name, target_ty, downstream_stmts);
+        let _ = self.try_prove_z3_guard_erasure(
+            fn_name,
+            bound_name,
+            target_ty,
+            None,
+            downstream_stmts,
+        );
     }
 
     /// Project `(f expr)`: folds into `O(1)` path composition `path_first(p)` when `expr` is a path atom!
@@ -4692,6 +5494,7 @@ impl<'a> ClvmLowerer<'a> {
                 ret: Box::new(ret_ty.clone().unwrap_or_else(|| TypeExpr::Named("Any".into()))),
             }),
             Expr::Bytes(b) if b.len() == 32 => Some(TypeExpr::Named("Bytes32".into())),
+            Expr::Bytes(b) if b.len() == 48 => Some(TypeExpr::Named("Bytes48".into())),
             Expr::Bytes(_) | Expr::Str(_) => Some(TypeExpr::Named("Bytes".into())),
             Expr::Bool(_) => Some(TypeExpr::Named("Bool".into())),
             Expr::Nil => Some(TypeExpr::Nil),
@@ -4702,6 +5505,9 @@ impl<'a> ClvmLowerer<'a> {
                             ty.clone()
                         }
                     };
+                }
+                if let Some(ct) = self.const_types.get(name) {
+                    return Some(ct.clone());
                 }
                 if let Some(ClvmExpr::Atom(bytes)) = self.consts.get(name) {
                     if bytes.len() == 32 {
@@ -4743,6 +5549,15 @@ impl<'a> ClvmLowerer<'a> {
             {
                 self.infer_expr_type(left, env)
             }
+            Expr::Binary {
+                op: BinOp::Mul,
+                left,
+                right,
+            } if matches!(self.infer_expr_type(left, env), Some(TypeExpr::Named(ref n)) if n == "Int")
+                && curve_kind(self.infer_expr_type(right, env).as_ref()).is_some() =>
+            {
+                self.infer_expr_type(right, env)
+            }
             Expr::Binary { op, left, right } => {
                 let lt = self.infer_expr_type(left, env);
                 let rt = self.infer_expr_type(right, env);
@@ -4754,7 +5569,9 @@ impl<'a> ClvmLowerer<'a> {
                                 n.as_str(),
                                 "Bytes"
                                     | "Bytes32"
+                                    | "Bytes48"
                                     | "PublicKey"
+                                    | "Signature"
                                     | "K1PublicKey"
                                     | "R1PublicKey"
                                     | "K1Signature"
@@ -5070,6 +5887,7 @@ impl<'a> ClvmLowerer<'a> {
                 let sdecl = self.structs.get(sname)?;
                 let mut cur = clvm_val.clone();
                 let mut elem_hashes = Vec::new();
+                let mut has_spread = false;
                 let mut tail_hash =
                     ClvmExpr::call_op(op::SHA256, [ClvmExpr::quote(ClvmExpr::int(1))]);
                 for sf in &sdecl.fields {
@@ -5080,6 +5898,7 @@ impl<'a> ClvmLowerer<'a> {
                         return None;
                     };
                     if sf.is_rest_spread {
+                        has_spread = true;
                         tail_hash = self.try_unroll_known_type_clvm_hash(&cur, fty, depth + 1)?;
                     } else if let Some((head, tail)) = as_cons_pair(&cur) {
                         let f = head.clone();
@@ -5098,6 +5917,18 @@ impl<'a> ClvmLowerer<'a> {
                             depth + 1,
                         )?);
                     }
+                }
+                // TH-01 Consensus Soundness: for runtime struct variables without a `...rest` spread
+                // where `cur` is not statically known `()`, hash the actual residual tail via
+                // `(sha256 (q . 1) cur)`!
+                // - When `cur == ()` (valid proper struct list): `sha256(0x01 || "") == sha256(0x01)`.
+                // - When `cur == Pair(x, y)` (extended list with smuggled trailing elements!):
+                //   `op_sha256` TRAPS fail-closed (`"sha256 used on list"`), blocking trailing-element forgery!
+                // - When `cur == Atom(b)` (improper dotted atom tail): `sha256(0x01 || b) == sha256tree(Atom(b))`,
+                //   matching `--target hf2` `(sha256tree s)` 100% bit-for-bit!
+                if !has_spread && !cur.is_nil() {
+                    tail_hash =
+                        ClvmExpr::call_op(op::SHA256, [ClvmExpr::quote(ClvmExpr::int(1)), cur]);
                 }
                 Some(
                     elem_hashes
@@ -5352,8 +6183,10 @@ fn is_guaranteed_atom_type(ty: &TypeExpr) -> bool {
             "Int"
                 | "Bytes"
                 | "Bytes32"
+                | "Bytes48"
                 | "String"
                 | "PublicKey"
+                | "Signature"
                 | "K1PublicKey"
                 | "R1PublicKey"
                 | "K1Signature"
@@ -5741,15 +6574,33 @@ fn stmts_unconditionally_slice(
     span_len: i128,
     stmts: &[Stmt],
 ) -> bool {
-    for s in stmts {
+    for (idx, s) in stmts.iter().enumerate() {
+        let rem = &stmts[idx + 1..];
         match s {
             Stmt::Prove { .. } => {}
             Stmt::Fail { .. } => return true,
             Stmt::Let { name, value, .. } => {
-                if expr_unconditionally_slices(buf_var, idx_var, span_len, value) {
+                let is_evaluated = name != "_" && count_var_uses_in_stmts(name, rem, 1) > 0;
+                if is_evaluated && expr_unconditionally_slices(buf_var, idx_var, span_len, value) {
                     return true;
                 }
                 if name == buf_var || name == idx_var {
+                    return false;
+                }
+            }
+            Stmt::LetStructDestructure {
+                bindings, value, ..
+            } => {
+                let any_used = bindings
+                    .iter()
+                    .any(|(_, al)| al != "_" && count_var_uses_in_stmts(al, rem, 1) > 0);
+                if any_used && expr_unconditionally_slices(buf_var, idx_var, span_len, value) {
+                    return true;
+                }
+                if bindings
+                    .iter()
+                    .any(|(_, al)| al == buf_var || al == idx_var)
+                {
                     return false;
                 }
             }
@@ -5758,12 +6609,43 @@ fn stmts_unconditionally_slice(
                     return true;
                 }
             }
+            Stmt::Consume { args, .. } => {
+                if args
+                    .iter()
+                    .any(|a| expr_unconditionally_slices(buf_var, idx_var, span_len, a))
+                {
+                    return true;
+                }
+            }
             Stmt::Return { value, .. } => {
                 return value
                     .as_ref()
                     .is_some_and(|e| expr_unconditionally_slices(buf_var, idx_var, span_len, e));
             }
-            _ => return false,
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if expr_unconditionally_slices(buf_var, idx_var, span_len, cond) {
+                    return true;
+                }
+                if let Some(eb) = else_branch {
+                    if stmts_unconditionally_slice(buf_var, idx_var, span_len, then_branch)
+                        && stmts_unconditionally_slice(buf_var, idx_var, span_len, eb)
+                    {
+                        return true;
+                    }
+                }
+                if branch_may_terminate(then_branch)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|eb| branch_may_terminate(eb))
+                {
+                    return false;
+                }
+            }
         }
     }
     false
@@ -5828,12 +6710,14 @@ fn extract_nonzero_var_guard(expr: &Expr) -> Option<String> {
 }
 
 fn stmts_unconditionally_div_by(var_name: &str, stmts: &[Stmt]) -> bool {
-    for s in stmts {
+    for (idx, s) in stmts.iter().enumerate() {
+        let rem = &stmts[idx + 1..];
         match s {
             Stmt::Prove { .. } => {}
             Stmt::Fail { .. } => return true,
             Stmt::Let { name, value, .. } => {
-                if expr_unconditionally_divs_by(var_name, value) {
+                let is_evaluated = name != "_" && count_var_uses_in_stmts(name, rem, 1) > 0;
+                if is_evaluated && expr_unconditionally_divs_by(var_name, value) {
                     return true;
                 }
                 if name == var_name {
@@ -5843,7 +6727,10 @@ fn stmts_unconditionally_div_by(var_name: &str, stmts: &[Stmt]) -> bool {
             Stmt::LetStructDestructure {
                 bindings, value, ..
             } => {
-                if expr_unconditionally_divs_by(var_name, value) {
+                let any_used = bindings
+                    .iter()
+                    .any(|(_, al)| al != "_" && count_var_uses_in_stmts(al, rem, 1) > 0);
+                if any_used && expr_unconditionally_divs_by(var_name, value) {
                     return true;
                 }
                 if bindings.iter().any(|(_, alias)| alias == var_name) {
@@ -5884,7 +6771,13 @@ fn stmts_unconditionally_div_by(var_name: &str, stmts: &[Stmt]) -> bool {
                         return true;
                     }
                 }
-                return false;
+                if branch_may_terminate(then_branch)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|eb| branch_may_terminate(eb))
+                {
+                    return false;
+                }
             }
         }
     }
@@ -5966,33 +6859,71 @@ fn expr_unconditionally_divs_by(var_name: &str, expr: &Expr) -> bool {
     }
 }
 
+fn branch_may_terminate(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Return { .. } | Stmt::Fail { .. } => true,
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            branch_may_terminate(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|eb| branch_may_terminate(eb))
+        }
+        _ => false,
+    })
+}
+
 fn stmts_unconditionally_deref_field(var_name: &str, stmts: &[Stmt]) -> bool {
     let mut aliases = BTreeSet::new();
     aliases.insert(var_name.to_string());
-    for s in stmts {
+    stmts_unconditionally_deref_with_aliases(&mut aliases, stmts)
+}
+
+fn stmts_unconditionally_deref_with_aliases(
+    aliases: &mut BTreeSet<String>,
+    stmts: &[Stmt],
+) -> bool {
+    for (idx, s) in stmts.iter().enumerate() {
+        let rem = &stmts[idx + 1..];
         match s {
+            Stmt::Prove { .. } => {}
+            Stmt::Fail { .. } => return true,
             Stmt::Let { name, value, .. } => {
-                if aliases.iter().any(|a| expr_derefs_field(a, value)) {
+                let is_evaluated = name != "_" && count_var_uses_in_stmts(name, rem, 1) > 0;
+                if is_evaluated && aliases.iter().any(|a| expr_derefs_field(a, value)) {
                     return true;
                 }
-                // Track alias `let m_args = args;` or `let m_args = args as T;`
+                // Track alias `let m_args = args;` or `let m_args = args as T;`, and remove shadowed names!
                 let stripped = match value {
                     Expr::Cast { expr: inner, .. } => inner.as_ref(),
                     other => other,
                 };
-                if let Expr::Ident(src_id) = stripped {
-                    if aliases.contains(src_id) {
+                let is_alias_copy =
+                    matches!(stripped, Expr::Ident(src_id) if aliases.contains(src_id));
+                if is_alias_copy {
+                    if name != "_" {
                         aliases.insert(name.clone());
+                    }
+                } else {
+                    aliases.remove(name);
+                    if aliases.is_empty() {
+                        return false;
                     }
                 }
             }
             Stmt::LetStructDestructure {
                 bindings, value, ..
             } => {
-                if aliases.iter().any(|a| expr_derefs_field(a, value)) {
+                let any_used = bindings
+                    .iter()
+                    .any(|(_, al)| al != "_" && count_var_uses_in_stmts(al, rem, 1) > 0);
+                if any_used && aliases.iter().any(|a| expr_derefs_field(a, value)) {
                     return true;
                 }
-                if !bindings.is_empty() {
+                if any_used {
                     let stripped = match value {
                         Expr::Cast { expr: inner, .. } => inner.as_ref(),
                         other => other,
@@ -6003,19 +6934,61 @@ fn stmts_unconditionally_deref_field(var_name: &str, stmts: &[Stmt]) -> bool {
                         }
                     }
                 }
+                for (_, al) in bindings {
+                    aliases.remove(al);
+                }
+                if aliases.is_empty() {
+                    return false;
+                }
             }
             Stmt::Emit {
                 condition: value, ..
             }
             | Stmt::Assert { cond: value, .. }
-            | Stmt::Return {
-                value: Some(value), ..
-            }
-            | Stmt::Expr(value)
-                if aliases.iter().any(|a| expr_derefs_field(a, value)) => {
+            | Stmt::Expr(value) => {
+                if aliases.iter().any(|a| expr_derefs_field(a, value)) {
                     return true;
                 }
-            _ => {}
+            }
+            Stmt::Consume { args, .. } => {
+                if args
+                    .iter()
+                    .any(|e| aliases.iter().any(|a| expr_derefs_field(a, e)))
+                {
+                    return true;
+                }
+            }
+            Stmt::Return { value, .. } => {
+                return value
+                    .as_ref()
+                    .is_some_and(|e| aliases.iter().any(|a| expr_derefs_field(a, e)));
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if aliases.iter().any(|a| expr_derefs_field(a, cond)) {
+                    return true;
+                }
+                if let Some(eb) = else_branch {
+                    let mut ta = aliases.clone();
+                    let mut ea = aliases.clone();
+                    if stmts_unconditionally_deref_with_aliases(&mut ta, then_branch)
+                        && stmts_unconditionally_deref_with_aliases(&mut ea, eb)
+                    {
+                        return true;
+                    }
+                }
+                if branch_may_terminate(then_branch)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|eb| branch_may_terminate(eb))
+                {
+                    return false;
+                }
+            }
         }
     }
     false
@@ -6030,6 +7003,11 @@ fn expr_derefs_field(var_name: &str, expr: &Expr) -> bool {
         Expr::Unary { expr: inner, .. }
         | Expr::IsType { expr: inner, .. }
         | Expr::Cast { expr: inner, .. } => expr_derefs_field(var_name, inner),
+        Expr::Binary {
+            op: BinOp::LogAnd | BinOp::LogOr,
+            left,
+            ..
+        } => expr_derefs_field(var_name, left),
         Expr::Binary { left, right, .. } => {
             expr_derefs_field(var_name, left) || expr_derefs_field(var_name, right)
         }
@@ -6047,12 +7025,10 @@ fn expr_derefs_field(var_name: &str, expr: &Expr) -> bool {
             expr_derefs_field(var_name, base)
                 || start
                     .as_deref()
-                    .map(|s| expr_derefs_field(var_name, s))
-                    .unwrap_or(false)
+                    .is_some_and(|s| expr_derefs_field(var_name, s))
                 || end
                     .as_deref()
-                    .map(|e| expr_derefs_field(var_name, e))
-                    .unwrap_or(false)
+                    .is_some_and(|e| expr_derefs_field(var_name, e))
         }
         Expr::StructInit { fields, .. } => {
             fields.iter().any(|(_, v)| expr_derefs_field(var_name, v))
@@ -6070,11 +7046,411 @@ fn expr_derefs_field(var_name: &str, expr: &Expr) -> bool {
                 || (expr_derefs_field(var_name, then_expr)
                     && expr_derefs_field(var_name, else_expr))
         }
-        Expr::Lambda { params, body, .. } => {
-            !params.iter().any(|p| p.name == var_name) && expr_derefs_field(var_name, body)
+        Expr::ForFold {
+            list_expr,
+            init_expr,
+            ..
+        } => expr_derefs_field(var_name, list_expr) || expr_derefs_field(var_name, init_expr),
+        Expr::ForMap { list_expr, .. } => expr_derefs_field(var_name, list_expr),
+        // A lambda definition does NOT execute its body at definition time!
+        Expr::Lambda { .. } => false,
+        _ => false,
+    }
+}
+
+fn is_canonical_int_clvm(expr: &ClvmExpr) -> bool {
+    match expr {
+        ClvmExpr::Atom(b) => b.is_empty(),
+        ClvmExpr::Pair(head, rest) => {
+            let ClvmExpr::Atom(hb) = head.as_ref() else {
+                return false;
+            };
+            if hb.len() != 1 {
+                return false;
+            }
+            match hb[0] {
+                op::QUOTE => match rest.as_ref() {
+                    ClvmExpr::Atom(b) if b.len() <= 15 => {
+                        blue_clvm::encode_clvm_int(decode_clvm_int(b)) == *b
+                    }
+                    _ => false,
+                },
+                op::ADD
+                | op::SUB
+                | op::MUL
+                | op::DIV
+                | op::MOD
+                | op::GT
+                | op::GT_BYTES
+                | op::NOT
+                | op::LISTP
+                | op::EQ
+                | op::STRLEN
+                | op::ASH
+                | op::LSH
+                | op::LOGAND
+                | op::LOGIOR
+                | op::LOGXOR
+                | op::LOGNOT
+                | op::ALL
+                | op::ANY
+                | op::MODPOW => true,
+                op::IF => {
+                    if let ClvmExpr::Pair(_, t_rest) = rest.as_ref() {
+                        if let ClvmExpr::Pair(t, e_rest) = t_rest.as_ref() {
+                            if let ClvmExpr::Pair(el, tail) = e_rest.as_ref() {
+                                return tail.is_nil()
+                                    && is_canonical_int_clvm(t)
+                                    && is_canonical_int_clvm(el);
+                            }
+                        }
+                    }
+                    false
+                }
+                op::APPLY => {
+                    if let ClvmExpr::Pair(prog, _) = rest.as_ref() {
+                        if let ClvmExpr::Pair(ph, prest) = prog.as_ref() {
+                            if matches!(ph.as_ref(), ClvmExpr::Atom(b) if b == &[op::IF]) {
+                                if let ClvmExpr::Pair(_, qt_rest) = prest.as_ref() {
+                                    if let ClvmExpr::Pair(qt, qe_rest) = qt_rest.as_ref() {
+                                        if let ClvmExpr::Pair(qe, tail) = qe_rest.as_ref() {
+                                            if tail.is_nil() {
+                                                let unq = |q: &ClvmExpr| -> Option<ClvmExpr> {
+                                                    if q.is_nil() {
+                                                        return Some(ClvmExpr::nil());
+                                                    }
+                                                    if let ClvmExpr::Pair(qh, qr) = q {
+                                                        if matches!(qh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+                                                            return Some((**qr).clone());
+                                                        }
+                                                    }
+                                                    None
+                                                };
+                                                if let (Some(ut), Some(ue)) = (unq(qt), unq(qe)) {
+                                                    return is_canonical_int_clvm(&ut)
+                                                        && is_canonical_int_clvm(&ue);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+fn expr_is_guaranteed_canonical_int(
+    expr: &Expr,
+    canon_vars: &BTreeSet<String>,
+    consts: &BTreeMap<String, ClvmExpr>,
+    byte_consts: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Int(_) | Expr::BigInt { .. } => true,
+        Expr::Ident(id) => {
+            canon_vars.contains(id)
+                || (consts.contains_key(id)
+                    && !byte_consts.contains(id)
+                    && matches!(consts.get(id), Some(ClvmExpr::Atom(b)) if b.len() <= 16 && blue_clvm::try_decode_clvm_int(b).is_some()))
+        }
+        Expr::Unary { .. } => true,
+        Expr::Binary {
+            op:
+                BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::LogAnd
+                | BinOp::LogOr,
+            ..
+        } => true,
+        Expr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => {
+            expr_is_guaranteed_canonical_int(left, canon_vars, consts, byte_consts)
+                || expr_is_guaranteed_canonical_int(right, canon_vars, consts, byte_consts)
+        }
+        Expr::Field { field, .. } if field == "length" => true,
+        Expr::Call { callee, .. } if callee == "strlen" || callee == "modpow" => true,
+        Expr::IfExpr {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_is_guaranteed_canonical_int(then_expr, canon_vars, consts, byte_consts)
+                && expr_is_guaranteed_canonical_int(else_expr, canon_vars, consts, byte_consts)
+        }
+        Expr::Block { expr: tail, .. } => {
+            expr_is_guaranteed_canonical_int(tail, canon_vars, consts, byte_consts)
+        }
+        Expr::ForFold {
+            acc_var,
+            init_expr,
+            result_expr,
+            ..
+        } => {
+            if !expr_is_guaranteed_canonical_int(init_expr, canon_vars, consts, byte_consts) {
+                return false;
+            }
+            let mut sub = canon_vars.clone();
+            sub.insert(acc_var.clone());
+            expr_is_guaranteed_canonical_int(result_expr, &sub, consts, byte_consts)
         }
         _ => false,
     }
+}
+
+fn collect_local_bindings_for_canon(
+    stmts: &[Stmt],
+    canon_vars: &mut BTreeSet<String>,
+    tainted_vars: &mut BTreeSet<String>,
+    consts: &BTreeMap<String, ClvmExpr>,
+    byte_consts: &BTreeSet<String>,
+) {
+    let walk_expr = |e: &Expr,
+                     cv: &mut BTreeSet<String>,
+                     tv: &mut BTreeSet<String>| {
+        blue_syntax::walk::visit_expr(e, &mut |sub| match sub {
+            Expr::Block { stmts: bs, .. } => {
+                collect_local_bindings_for_canon(bs, cv, tv, consts, byte_consts);
+            }
+            Expr::ForFold {
+                item_var,
+                acc_var,
+                init_expr,
+                body_stmts,
+                result_expr,
+                ..
+            } => {
+                tv.insert(item_var.clone());
+                cv.remove(item_var);
+                let init_ok =
+                    expr_is_guaranteed_canonical_int(init_expr, cv, consts, byte_consts);
+                if init_ok && !tv.contains(acc_var) {
+                    cv.insert(acc_var.clone());
+                } else {
+                    tv.insert(acc_var.clone());
+                    cv.remove(acc_var);
+                }
+                collect_local_bindings_for_canon(body_stmts, cv, tv, consts, byte_consts);
+                if !expr_is_guaranteed_canonical_int(result_expr, cv, consts, byte_consts) {
+                    tv.insert(acc_var.clone());
+                    cv.remove(acc_var);
+                }
+            }
+            Expr::ForMap {
+                item_var,
+                body_stmts,
+                ..
+            } => {
+                tv.insert(item_var.clone());
+                cv.remove(item_var);
+                collect_local_bindings_for_canon(body_stmts, cv, tv, consts, byte_consts);
+            }
+            Expr::Lambda { params, .. } => {
+                for p in params {
+                    tv.insert(p.name.clone());
+                    cv.remove(&p.name);
+                }
+            }
+            _ => {}
+        });
+    };
+
+    for st in stmts {
+        match st {
+            Stmt::Let { name, value, .. } => {
+                walk_expr(value, canon_vars, tainted_vars);
+                if !tainted_vars.contains(name)
+                    && expr_is_guaranteed_canonical_int(value, canon_vars, consts, byte_consts)
+                {
+                    canon_vars.insert(name.clone());
+                } else {
+                    tainted_vars.insert(name.clone());
+                    canon_vars.remove(name);
+                }
+            }
+            Stmt::LetStructDestructure {
+                bindings, value, ..
+            } => {
+                walk_expr(value, canon_vars, tainted_vars);
+                for (_, alias) in bindings {
+                    tainted_vars.insert(alias.clone());
+                    canon_vars.remove(alias);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                walk_expr(cond, canon_vars, tainted_vars);
+                collect_local_bindings_for_canon(
+                    then_branch,
+                    canon_vars,
+                    tainted_vars,
+                    consts,
+                    byte_consts,
+                );
+                if let Some(eb) = else_branch {
+                    collect_local_bindings_for_canon(
+                        eb,
+                        canon_vars,
+                        tainted_vars,
+                        consts,
+                        byte_consts,
+                    );
+                }
+            }
+            Stmt::Prove { expr: e, .. }
+            | Stmt::Emit { condition: e, .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Return { value: Some(e), .. }
+            | Stmt::Expr(e) => walk_expr(e, canon_vars, tainted_vars),
+            Stmt::Consume { args, .. } => {
+                for a in args {
+                    walk_expr(a, canon_vars, tainted_vars);
+                }
+            }
+            Stmt::Fail { .. } | Stmt::Return { value: None, .. } => {}
+        }
+    }
+}
+
+fn compute_canonical_int_vars(
+    puzzle_fn: &FnDecl,
+    fns: &BTreeMap<String, FnDecl>,
+    consts: &BTreeMap<String, ClvmExpr>,
+    byte_consts: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let is_int_param = |p: &Param| matches!(&p.ty, TypeExpr::Named(n) if n == "Int");
+    let any_curried = puzzle_fn.params.iter().any(|p| p.is_curried);
+
+    let mut param_canon: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut has_external_caller: BTreeSet<String> = BTreeSet::new();
+
+    for f in fns.values() {
+        if f.name == puzzle_fn.name || f.is_puzzle {
+            let curried_ints = puzzle_fn
+                .params
+                .iter()
+                .filter(|p| any_curried && p.is_curried && is_int_param(p))
+                .map(|p| p.name.clone())
+                .collect();
+            param_canon.insert(f.name.clone(), curried_ints);
+        } else {
+            let cand_ints = f
+                .params
+                .iter()
+                .filter(|p| is_int_param(p))
+                .map(|p| p.name.clone())
+                .collect();
+            param_canon.insert(f.name.clone(), cand_ints);
+        }
+        blue_syntax::walk::visit_stmts(&f.body, &mut |e| {
+            if let Expr::Call { callee, .. } = e {
+                if callee != &f.name {
+                    has_external_caller.insert(callee.clone());
+                }
+            }
+        });
+    }
+
+    for (fname, set) in &mut param_canon {
+        if fname != &puzzle_fn.name && !has_external_caller.contains(fname) {
+            set.clear();
+        }
+    }
+
+    let mut full_canon: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    loop {
+        full_canon.clear();
+        for f in fns.values() {
+            let mut cv = param_canon.get(&f.name).cloned().unwrap_or_default();
+            let mut tv: BTreeSet<String> = f
+                .params
+                .iter()
+                .filter(|p| !cv.contains(&p.name))
+                .map(|p| p.name.clone())
+                .collect();
+            collect_local_bindings_for_canon(&f.body, &mut cv, &mut tv, consts, byte_consts);
+            full_canon.insert(f.name.clone(), cv);
+        }
+
+        let mut changed = false;
+        for f in fns.values() {
+            let caller_cv = full_canon.get(&f.name).cloned().unwrap_or_default();
+            blue_syntax::walk::visit_stmts(&f.body, &mut |e| {
+                if let Expr::Call { callee, args } = e {
+                    if let Some(target_fn) = fns.get(callee) {
+                        if let Some(target_set) = param_canon.get_mut(callee) {
+                            for (p, arg) in target_fn.params.iter().zip(args.iter()) {
+                                if target_set.contains(&p.name)
+                                    && !expr_is_guaranteed_canonical_int(
+                                        arg,
+                                        &caller_cv,
+                                        consts,
+                                        byte_consts,
+                                    )
+                                {
+                                    target_set.remove(&p.name);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    full_canon
+}
+
+fn canonicalize_int_operand_for_eq(
+    lowered: ClvmExpr,
+    hir_expr: &Expr,
+    env: &BTreeMap<String, VarBinding>,
+    fn_canon: Option<&BTreeSet<String>>,
+) -> ClvmExpr {
+    if is_canonical_int_clvm(&lowered) {
+        return lowered;
+    }
+    if let Expr::Ident(name) = hir_expr {
+        if fn_canon.is_some_and(|s| s.contains(name)) {
+            return lowered;
+        }
+        if let Some(VarBinding::InlineExpr { expr, .. }) = env.get(name) {
+            if is_canonical_int_clvm(expr) {
+                return lowered;
+            }
+        }
+    }
+    ClvmExpr::call_op(op::ADD, [lowered])
 }
 
 fn is_known_condition_type(ty: &TypeExpr) -> bool {
@@ -6104,17 +7480,6 @@ fn floor_div_i128(a: i128, b: i128) -> Option<i128> {
     } else {
         Some(q)
     }
-}
-
-/// True when `expr` syntactically contains an integer literal wider than `i128`.
-fn expr_has_bigint_literal(expr: &Expr) -> bool {
-    let mut found = false;
-    blue_syntax::walk::visit_expr(expr, &mut |e| {
-        if matches!(e, Expr::BigInt { .. }) {
-            found = true;
-        }
-    });
-    found
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6195,22 +7560,72 @@ fn validate_bls_literal(bytes: &[u8], kind: CurveKind, what: &str) -> Result<(),
             bytes.len()
         ));
     }
+    if bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0) {
+        return Err(format!(
+            "{what}: {label} literal cannot be the identity / point-at-infinity (0xc000..00); identity public keys and signatures forge BLS verification"
+        ));
+    }
     let prog = ClvmExpr::call_op(opcode, [ClvmExpr::quote(ClvmExpr::Atom(bytes.to_vec()))]);
     execute_puzzle(&prog, &ClvmExpr::nil(), None).map(|_| ()).map_err(|_| {
         format!("{what}: literal is not a valid {label} point (fails the on-curve/subgroup check)")
     })
 }
 
-/// Check every literal bound to a `PublicKey`/`Signature` type in the module.
-fn validate_bls_literals_in_module(module: &Module) -> Result<(), String> {
-    fn lit_bytes(e: &Expr) -> Option<&[u8]> {
-        match e {
-            Expr::Bytes(b) => Some(b),
-            Expr::BigInt { bytes, .. } => Some(bytes),
+/// Check every literal or folded constant bound to a `PublicKey`/`Signature` type across the module.
+fn validate_bls_literals_in_module(
+    module: &Module,
+    consts: &BTreeMap<String, ClvmExpr>,
+    byte_consts: &BTreeSet<String>,
+    structs: &BTreeMap<String, StructDecl>,
+    fns: &BTreeMap<String, FnDecl>,
+) -> Result<(), String> {
+    let const_bytes = |e: &Expr| -> Option<Vec<u8>> {
+        if matches!(e, Expr::Nil) {
+            return None;
+        }
+        match eval_const_expr_typed(e, consts, byte_consts)? {
+            ClvmExpr::Atom(b) if !b.is_empty() => Some(b),
             _ => None,
         }
-    }
-    fn check_stmts(stmts: &[Stmt], fn_name: &str, errs: &mut Vec<String>) {
+    };
+    let check_expr_as_curve = |e: &Expr, ty: &TypeExpr, what: &str, errs: &mut Vec<String>| {
+        if let Some(k) = curve_kind(Some(ty)) {
+            if let Some(b) = const_bytes(e) {
+                if let Err(msg) = validate_bls_literal(&b, k, what) {
+                    errs.push(msg);
+                }
+            }
+        }
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn check_stmts(
+        stmts: &[Stmt],
+        fn_name: &str,
+        ret_ty: Option<&TypeExpr>,
+        consts: &BTreeMap<String, ClvmExpr>,
+        byte_consts: &BTreeSet<String>,
+        structs: &BTreeMap<String, StructDecl>,
+        fns: &BTreeMap<String, FnDecl>,
+        errs: &mut Vec<String>,
+    ) {
+        let const_bytes = |e: &Expr| -> Option<Vec<u8>> {
+            if matches!(e, Expr::Nil) {
+                return None;
+            }
+            match eval_const_expr_typed(e, consts, byte_consts)? {
+                ClvmExpr::Atom(b) if !b.is_empty() => Some(b),
+                _ => None,
+            }
+        };
+        let check_curve = |e: &Expr, ty: &TypeExpr, what: &str, errs: &mut Vec<String>| {
+            if let Some(k) = curve_kind(Some(ty)) {
+                if let Some(b) = const_bytes(e) {
+                    if let Err(msg) = validate_bls_literal(&b, k, what) {
+                        errs.push(msg);
+                    }
+                }
+            }
+        };
         for st in stmts {
             match st {
                 Stmt::Let {
@@ -6219,12 +7634,18 @@ fn validate_bls_literals_in_module(module: &Module) -> Result<(), String> {
                     value,
                     ..
                 } => {
-                    if let (Some(b), Some(k)) = (lit_bytes(value), curve_kind(Some(ty))) {
-                        if let Err(msg) =
-                            validate_bls_literal(b, k, &format!("let '{name}' in fn '{fn_name}'"))
-                        {
-                            errs.push(msg);
-                        }
+                    check_curve(
+                        value,
+                        ty,
+                        &format!("let '{name}' in fn '{fn_name}'"),
+                        errs,
+                    );
+                }
+                Stmt::Return {
+                    value: Some(val), ..
+                } => {
+                    if let Some(rt) = ret_ty {
+                        check_curve(val, rt, &format!("return in fn '{fn_name}'"), errs);
                     }
                 }
                 Stmt::If {
@@ -6232,43 +7653,121 @@ fn validate_bls_literals_in_module(module: &Module) -> Result<(), String> {
                     else_branch,
                     ..
                 } => {
-                    check_stmts(then_branch, fn_name, errs);
+                    check_stmts(
+                        then_branch,
+                        fn_name,
+                        ret_ty,
+                        consts,
+                        byte_consts,
+                        structs,
+                        fns,
+                        errs,
+                    );
                     if let Some(eb) = else_branch {
-                        check_stmts(eb, fn_name, errs);
+                        check_stmts(
+                            eb,
+                            fn_name,
+                            ret_ty,
+                            consts,
+                            byte_consts,
+                            structs,
+                            fns,
+                            errs,
+                        );
                     }
                 }
                 _ => {}
             }
         }
-        // Casts anywhere, and `let` statements inside block expressions.
         blue_syntax::walk::visit_stmts(stmts, &mut |e| match e {
             Expr::Cast { expr, ty } => {
-                if let (Some(b), Some(k)) = (lit_bytes(expr), curve_kind(Some(ty))) {
-                    if let Err(msg) = validate_bls_literal(b, k, &format!("in fn '{fn_name}'")) {
-                        errs.push(msg);
-                    }
-                }
+                check_curve(expr, ty, &format!("in fn '{fn_name}'"), errs);
             }
-            Expr::Block { stmts: inner, .. } => {
-                for st in inner {
-                    if let Stmt::Let {
-                        name,
-                        ty: Some(ty),
-                        value,
-                        ..
-                    } = st
-                    {
-                        if let (Some(b), Some(k)) = (lit_bytes(value), curve_kind(Some(ty))) {
-                            if let Err(msg) = validate_bls_literal(
-                                b,
-                                k,
-                                &format!("let '{name}' in fn '{fn_name}'"),
-                            ) {
-                                errs.push(msg);
+            Expr::StructInit { name, fields } => {
+                let bsd;
+                let maybe_sd = if let Some(sd) = structs.get(name) {
+                    Some(sd)
+                } else if let Some(sd) = builtin_condition_struct(name) {
+                    bsd = sd;
+                    Some(&bsd)
+                } else {
+                    None
+                };
+                if let Some(sd) = maybe_sd {
+                    for (fname, fexpr) in fields {
+                        let resolved_fname = match (name.as_str(), fname.as_str()) {
+                            ("AggSigMe" | "AggSigUnsafe", "pubkey") => "public_key",
+                            _ => fname.as_str(),
+                        };
+                        if let Some(sf) = sd.fields.iter().find(|f| f.name == resolved_fname) {
+                            if let Some(fty) = &sf.ty {
+                                check_curve(
+                                    fexpr,
+                                    fty,
+                                    &format!("field '{name}.{fname}' in fn '{fn_name}'"),
+                                    errs,
+                                );
                             }
                         }
                     }
                 }
+            }
+            Expr::Call { callee, args } => {
+                if let Some(target_fn) = fns.get(callee) {
+                    for (p, a) in target_fn.params.iter().zip(args.iter()) {
+                        check_curve(
+                            a,
+                            &p.ty,
+                            &format!("arg '{}' to fn '{callee}' in fn '{fn_name}'", p.name),
+                            errs,
+                        );
+                    }
+                } else {
+                    for (idx, a) in args.iter().enumerate() {
+                        let expected_curve = match callee.as_str() {
+                            "point_add" | "g1_add" | "g1_subtract" => Some(CurveKind::G1),
+                            "g1_multiply" | "g1_negate" if idx == 0 => Some(CurveKind::G1),
+                            "g2_add" | "g2_subtract" => Some(CurveKind::G2),
+                            "g2_multiply" | "g2_negate" if idx == 0 => Some(CurveKind::G2),
+                            "bls_pairing_identity" => {
+                                Some(if idx % 2 == 0 { CurveKind::G1 } else { CurveKind::G2 })
+                            }
+                            "bls_verify" => {
+                                if idx == 0 {
+                                    Some(CurveKind::G2)
+                                } else if idx % 2 == 1 {
+                                    Some(CurveKind::G1)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(k) = expected_curve {
+                            if let Some(b) = const_bytes(a) {
+                                if let Err(msg) = validate_bls_literal(
+                                    &b,
+                                    k,
+                                    &format!("arg {} to '{callee}' in fn '{fn_name}'", idx + 1),
+                                ) {
+                                    errs.push(msg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Block { stmts: inner, .. } => {
+                check_stmts(
+                    inner,
+                    fn_name,
+                    ret_ty,
+                    consts,
+                    byte_consts,
+                    structs,
+                    fns,
+                    errs,
+                );
             }
             _ => {}
         });
@@ -6277,13 +7776,18 @@ fn validate_bls_literals_in_module(module: &Module) -> Result<(), String> {
     for item in &module.items {
         match item {
             Item::Const(c) => {
-                if let (Some(b), Some(k)) = (lit_bytes(&c.value), curve_kind(Some(&c.ty))) {
-                    if let Err(msg) = validate_bls_literal(b, k, &format!("const '{}'", c.name)) {
-                        errs.push(msg);
-                    }
-                }
+                check_expr_as_curve(&c.value, &c.ty, &format!("const '{}'", c.name), &mut errs);
             }
-            Item::Fn(f) => check_stmts(&f.body, &f.name, &mut errs),
+            Item::Fn(f) => check_stmts(
+                &f.body,
+                &f.name,
+                f.ret_ty.as_ref(),
+                consts,
+                byte_consts,
+                structs,
+                fns,
+                &mut errs,
+            ),
             _ => {}
         }
     }
@@ -6315,7 +7819,9 @@ impl<'a> ClvmLowerer<'a> {
         expr: &Expr,
         env: &BTreeMap<String, VarBinding>,
     ) -> Option<usize> {
-        if let Some(ClvmExpr::Atom(b)) = eval_const_expr(expr, self.consts) {
+        if let Some(ClvmExpr::Atom(b)) =
+            eval_const_expr_typed(expr, self.consts, self.byte_consts)
+        {
             return Some(b.len());
         }
         match expr {
@@ -6345,7 +7851,8 @@ impl<'a> ClvmLowerer<'a> {
         match ty {
             TypeExpr::Named(n) => match n.as_str() {
                 "Bytes32" => Some(32),
-                "PublicKey" => Some(48),
+                "Bytes48" | "PublicKey" | "G1Element" => Some(48),
+                "Signature" | "G2Element" => Some(96),
                 "K1PublicKey" | "R1PublicKey" => Some(33),
                 "K1Signature" | "R1Signature" => Some(64),
                 _ => None,
@@ -6764,7 +8271,7 @@ fn rename_vars_in_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
             ty: ty.clone(),
         },
         Expr::Call { callee, args } => Expr::Call {
-            callee: callee.clone(),
+            callee: map.get(callee).cloned().unwrap_or_else(|| callee.clone()),
             args: args.iter().map(|a| rename_vars_in_expr(a, map)).collect(),
         },
         Expr::Invoke { callee, args } => Expr::Invoke {
@@ -7083,10 +8590,13 @@ fn count_var_uses_in_expr(var: &str, expr: &Expr, weight: u64) -> u64 {
         Expr::Binary { left, right, .. } => {
             count_var_uses_in_expr(var, left, weight) + count_var_uses_in_expr(var, right, weight)
         }
-        Expr::Call { args, .. } => args
-            .iter()
-            .map(|a| count_var_uses_in_expr(var, a, weight))
-            .sum(),
+        Expr::Call { callee, args } => {
+            (if callee == var { weight } else { 0 })
+                + args
+                    .iter()
+                    .map(|a| count_var_uses_in_expr(var, a, weight))
+                    .sum::<u64>()
+        }
         Expr::Invoke { callee, args } => {
             count_var_uses_in_expr(var, callee, weight)
                 + args

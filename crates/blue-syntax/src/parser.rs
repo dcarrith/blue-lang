@@ -3,15 +3,22 @@
 use crate::ast::*;
 use crate::lexer::{tokenize, Token, TokenKind};
 
+const MAX_PARSE_DEPTH: usize = 48;
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     pub fn parse_source(src: &str) -> Result<Module, String> {
         let tokens = tokenize(src)?;
-        let mut p = Self { tokens, pos: 0 };
+        let mut p = Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        };
         p.parse_module()
     }
 
@@ -552,6 +559,21 @@ impl Parser {
     }
 
     fn parse_single_type(&mut self) -> Result<TypeExpr, String> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            let sp = self.span();
+            return Err(format!(
+                "maximum type nesting depth ({MAX_PARSE_DEPTH}) exceeded at {}:{}",
+                sp.line, sp.col
+            ));
+        }
+        let res = self.parse_single_type_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_single_type_inner(&mut self) -> Result<TypeExpr, String> {
         let mut base = if self.eat(&TokenKind::Nil) {
             TypeExpr::Nil
         } else if self.eat(&TokenKind::Fn) {
@@ -636,6 +658,21 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            let sp = self.span();
+            return Err(format!(
+                "maximum block nesting depth ({MAX_PARSE_DEPTH}) exceeded at {}:{}",
+                sp.line, sp.col
+            ));
+        }
+        let res = self.parse_block_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect(&TokenKind::LBrace)?;
         let mut stmts = Vec::new();
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
@@ -892,6 +929,21 @@ impl Parser {
     }
 
     fn parse_expr_inner(&mut self, min_bp: u8, allow_struct_lit: bool) -> Result<Expr, String> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            let sp = self.span();
+            return Err(format!(
+                "maximum expression nesting depth ({MAX_PARSE_DEPTH}) exceeded at {}:{}",
+                sp.line, sp.col
+            ));
+        }
+        let res = self.parse_expr_pratt(min_bp, allow_struct_lit);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_expr_pratt(&mut self, min_bp: u8, allow_struct_lit: bool) -> Result<Expr, String> {
         let mut lhs = self.parse_prefix(allow_struct_lit)?;
 
         loop {

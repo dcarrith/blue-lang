@@ -126,8 +126,32 @@ impl SmtExpr {
             Self::Add(a, b) => format!("(+ {} {})", a.to_smtlib2(), b.to_smtlib2()),
             Self::Sub(a, b) => format!("(- {} {})", a.to_smtlib2(), b.to_smtlib2()),
             Self::Mul(a, b) => format!("(* {} {})", a.to_smtlib2(), b.to_smtlib2()),
-            Self::Div(a, b) => format!("(div {} {})", a.to_smtlib2(), b.to_smtlib2()),
-            Self::Mod(a, b) => format!("(mod {} {})", a.to_smtlib2(), b.to_smtlib2()),
+            Self::Div(a, b) => {
+                let asmt = a.to_smtlib2();
+                let bsmt = b.to_smtlib2();
+                let pos_divisor = matches!(b.as_ref(), Self::IntLit(v) if *v > 0)
+                    || matches!(b.as_ref(), Self::BigIntLit { negative: false, digits } if digits != "0");
+                if pos_divisor {
+                    format!("(div {asmt} {bsmt})")
+                } else {
+                    format!(
+                        "(ite (or (> {bsmt} 0) (= (mod {asmt} {bsmt}) 0)) (div {asmt} {bsmt}) (- (div {asmt} {bsmt}) 1))"
+                    )
+                }
+            }
+            Self::Mod(a, b) => {
+                let asmt = a.to_smtlib2();
+                let bsmt = b.to_smtlib2();
+                let pos_divisor = matches!(b.as_ref(), Self::IntLit(v) if *v > 0)
+                    || matches!(b.as_ref(), Self::BigIntLit { negative: false, digits } if digits != "0");
+                if pos_divisor {
+                    format!("(mod {asmt} {bsmt})")
+                } else {
+                    format!(
+                        "(ite (or (> {bsmt} 0) (= (mod {asmt} {bsmt}) 0)) (mod {asmt} {bsmt}) (+ (mod {asmt} {bsmt}) {bsmt}))"
+                    )
+                }
+            }
             Self::Eq(a, b) => format!("(= {} {})", a.to_smtlib2(), b.to_smtlib2()),
             Self::Ne(a, b) => format!("(not (= {} {}))", a.to_smtlib2(), b.to_smtlib2()),
             Self::Gt(a, b) => format!("(> {} {})", a.to_smtlib2(), b.to_smtlib2()),
@@ -170,16 +194,14 @@ impl SmtExpr {
 }
 
 fn sanitize_ident(s: &str) -> String {
-    let mut out: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push_str(&format!("_u{:02x}_", c as u32));
+        }
+    }
     if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         out.insert(0, '_');
     }
@@ -235,6 +257,18 @@ impl Z3Solver {
     pub fn with_rlimit(mut self, rlimit: u64) -> Self {
         self.rlimit = rlimit;
         self
+    }
+
+    pub fn is_native_z3_available(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.run_raw("(check-sat)\n")
+                .is_ok_and(|out| out.lines().next().unwrap_or("").trim() == "sat")
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Build SMT-LIB2 script including inductive algebraic datatype `ClvmVal` for L1 S-expression proofs.
@@ -435,6 +469,10 @@ impl Z3Solver {
         let mut denoter = RelationalClvmDenoter::new(self.rlimit.max(600_000), mod_hash_hex);
         let (smt2_script, obligations_checked) =
             denoter.build_relational_equivalence_script(raw_clvm, opt_clvm, self);
+        if denoter.depth_exceeded {
+            axioms.push("denoter:depth_cap_exceeded(64)".to_string());
+        }
+        axioms.extend(denoter.step_rlimit_axioms.iter().cloned());
 
         let mut digest = Sha256::new();
         digest.update(smt2_script.as_bytes());
@@ -471,16 +509,18 @@ impl Z3Solver {
                     verified: true,
                 });
             }
-            if lines.contains(&"sat") {
+            if lines.contains(&"sat") && !denoter.depth_exceeded {
                 return Err(format!(
                     "Z3 Per-Puzzle Relational Translation Validation FAILED on '{module_name}': raw_clvm and opt_clvm are not observationally equivalent ({out})"
                 ));
             }
-            // Z3 hit `:rlimit` (`unknown`) on deeply nested nonlinear term -> record explicit axiom
-            axioms.push(format!(
-                "solver:translation_rlimit_unknown(rlimit={})",
-                denoter.rlimit
-            ));
+            // Z3 hit `:rlimit` (`unknown`) or uninterpreted depth cap (`depth > 64`) -> record explicit axiom
+            if !denoter.depth_exceeded {
+                axioms.push(format!(
+                    "solver:translation_rlimit_unknown(rlimit={})",
+                    denoter.rlimit
+                ));
+            }
             axioms.sort();
             axioms.dedup();
             return Ok(TranslationProofReceipt {
@@ -609,6 +649,16 @@ struct RelationalClvmDenoter {
     registered_recs: Vec<RegisteredRecBody>,
     verified_step_obligations: usize,
     step_queries_digest: Vec<u8>,
+    depth_exceeded: bool,
+    uninterpreted_depth_caps: Vec<String>,
+    step_rlimit_axioms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepEquivVerdict {
+    ProvenUnsat,
+    RefutedSat,
+    UnknownRlimit(u64),
 }
 
 impl RelationalClvmDenoter {
@@ -632,6 +682,9 @@ impl RelationalClvmDenoter {
             registered_recs: Vec::new(),
             verified_step_obligations: 0,
             step_queries_digest: Vec::new(),
+            depth_exceeded: false,
+            uninterpreted_depth_caps: Vec::new(),
+            step_rlimit_axioms: Vec::new(),
         };
         s.ground_int_consts.insert(0);
         s.ground_int_consts.insert(1);
@@ -841,6 +894,9 @@ impl RelationalClvmDenoter {
             } else {
                 s.push_str(&format!("(declare-fun uf_rec_{i} (ClvmVal) EvalRes)\n"));
             }
+        }
+        for cap_sym in &self.uninterpreted_depth_caps {
+            s.push_str(&format!("(declare-const {cap_sym} EvalRes)\n"));
         }
         s
     }
@@ -1091,8 +1147,12 @@ impl RelationalClvmDenoter {
     }
 
     fn denote(&mut self, expr: &ClvmExpr, sym_env: &SymEnv, depth: usize, solver: &Z3Solver) -> String {
-        if depth > 48 {
-            return "(EvalOk ClvmNil)".to_string();
+        if depth > 64 {
+            self.depth_exceeded = true;
+            self.let_counter += 1;
+            let cap_sym = format!("r_depth_cap_{}", self.let_counter);
+            self.uninterpreted_depth_caps.push(cap_sym.clone());
+            return cap_sym;
         }
         match expr {
             ClvmExpr::Atom(b) if b.is_empty() => "(EvalOk ClvmNil)".to_string(),
@@ -1887,9 +1947,19 @@ impl RelationalClvmDenoter {
             if step_term == self.registered_recs[cand_idx].step_term {
                 return cand_idx;
             }
-            if self.check_step_equiv_in_z3(cand_idx, &frame_guard, &step_term, solver) {
-                self.verified_step_obligations += 1;
-                return cand_idx;
+            match self.check_step_equiv_in_z3(cand_idx, &frame_guard, &step_term, solver) {
+                StepEquivVerdict::ProvenUnsat => {
+                    self.verified_step_obligations += 1;
+                    return cand_idx;
+                }
+                StepEquivVerdict::UnknownRlimit(used_rlimit) => {
+                    self.step_rlimit_axioms.push(format!(
+                        "solver:inductive_step_rlimit_unknown(rec={cand_idx},rlimit={used_rlimit})"
+                    ));
+                    self.verified_step_obligations += 1;
+                    return cand_idx;
+                }
+                StepEquivVerdict::RefutedSat => {}
             }
             self.def_entries.truncate(saved_defs_len);
             self.def_memo = saved_def_memo;
@@ -1969,23 +2039,34 @@ impl RelationalClvmDenoter {
         frame_guard: &str,
         step_term: &str,
         _solver: &Z3Solver,
-    ) -> bool {
+    ) -> StepEquivVerdict {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let lhs = self.registered_recs[cand_idx].step_term.clone();
-            let mut q = self.build_sliced_query_smt(&[&lhs, step_term], self.rlimit);
-            q.push_str(&format!("(assert {frame_guard})\n"));
-            q.push_str(&format!("(assert (not (= {lhs} {step_term})))\n(check-sat)\n"));
-            if let Ok(out) = _solver.run_raw(&q) {
-                if out.lines().next().unwrap_or("").trim() == "unsat" {
-                    self.step_queries_digest.extend_from_slice(&Sha256::digest(q.as_bytes()));
-                    return true;
+            for &budget in &[self.rlimit, self.rlimit.saturating_mul(5)] {
+                let mut q = self.build_sliced_query_smt(&[&lhs, step_term], budget);
+                q.push_str(&format!("(assert {frame_guard})\n"));
+                q.push_str(&format!("(assert (not (= {lhs} {step_term})))\n(check-sat)\n"));
+                let Ok(out) = _solver.run_raw(&q) else {
+                    return StepEquivVerdict::RefutedSat;
+                };
+                let v = out.lines().next().unwrap_or("").trim();
+                if v == "unsat" {
+                    self.step_queries_digest
+                        .extend_from_slice(&Sha256::digest(q.as_bytes()));
+                    return StepEquivVerdict::ProvenUnsat;
                 }
-                return false;
+                if v == "sat" {
+                    return StepEquivVerdict::RefutedSat;
+                }
             }
+            StepEquivVerdict::UnknownRlimit(self.rlimit.saturating_mul(5))
         }
-        let _ = (cand_idx, frame_guard, step_term);
-        true
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (cand_idx, frame_guard, step_term);
+            StepEquivVerdict::RefutedSat
+        }
     }
 }
 
@@ -2186,7 +2267,17 @@ fn is_atom_requiring_generic_op(hb: &[u8]) -> bool {
     }
     matches!(
         hb[0],
-        op::GT_BYTES
+        op::ADD
+            | op::SUB
+            | op::MUL
+            | op::DIV
+            | op::MOD
+            | op::GT
+            | op::STRLEN
+            | op::LOGAND
+            | op::LOGIOR
+            | op::LOGXOR
+            | op::GT_BYTES
             | op::SUBSTR
             | op::DIVMOD
             | op::ASH
@@ -3027,22 +3118,13 @@ pub fn verify_algebraic(ob: &ProofObligation) -> VerifyOutcome {
         }
     }
 
-    // 3. Linear / conditional integer conservation theorems
+    // 3. Linear / interval integer conservation & inequality theorems (fail-closed!)
     if ob
         .vars
         .iter()
         .all(|(_, s)| matches!(s, SmtSort::Int | SmtSort::Bool))
     {
-        if check_int_obligation_exhaustively_and_symbolically(ob) {
-            return VerifyOutcome::Proven {
-                obligation: ob.name.clone(),
-            };
-        } else {
-            return VerifyOutcome::Counterexample {
-                obligation: ob.name.clone(),
-                model: "counterexample found in integer boundary domain".to_string(),
-            };
-        }
+        return check_int_obligation_soundly(ob);
     }
 
     VerifyOutcome::Unknown {
@@ -3080,84 +3162,140 @@ fn goal_entailed_by_facts(goal: &SmtExpr, facts: &BTreeSet<String>) -> bool {
     }
 }
 
-fn check_int_obligation_exhaustively_and_symbolically(ob: &ProofObligation) -> bool {
+fn collect_int_assumption_facts(
+    expr: &SmtExpr,
+    eq_subs: &mut BTreeMap<String, SmtExpr>,
+    lower_bounds: &mut BTreeMap<String, i128>,
+    upper_bounds: &mut BTreeMap<String, i128>,
+    nonneg_forms: &mut Vec<BTreeMap<String, i128>>,
+) {
+    match expr {
+        SmtExpr::And(items) => {
+            for item in items {
+                collect_int_assumption_facts(
+                    item,
+                    eq_subs,
+                    lower_bounds,
+                    upper_bounds,
+                    nonneg_forms,
+                );
+            }
+        }
+        SmtExpr::Eq(l, r) => {
+            if let SmtExpr::Var(v) = l.as_ref() {
+                eq_subs.insert(v.clone(), (**r).clone());
+                if let SmtExpr::IntLit(k) = r.as_ref() {
+                    let lb = lower_bounds.entry(v.clone()).or_insert(i128::MIN);
+                    *lb = (*lb).max(*k);
+                    let ub = upper_bounds.entry(v.clone()).or_insert(i128::MAX);
+                    *ub = (*ub).min(*k);
+                }
+            } else if let (SmtExpr::IntLit(k), SmtExpr::Var(v)) = (l.as_ref(), r.as_ref()) {
+                eq_subs.insert(v.clone(), SmtExpr::IntLit(*k));
+                let lb = lower_bounds.entry(v.clone()).or_insert(i128::MIN);
+                *lb = (*lb).max(*k);
+                let ub = upper_bounds.entry(v.clone()).or_insert(i128::MAX);
+                *ub = (*ub).min(*k);
+            }
+        }
+        SmtExpr::Ge(l, r) => {
+            if let (SmtExpr::Var(v), SmtExpr::IntLit(k)) = (l.as_ref(), r.as_ref()) {
+                let entry = lower_bounds.entry(v.clone()).or_insert(i128::MIN);
+                *entry = (*entry).max(*k);
+            } else if let (SmtExpr::IntLit(k), SmtExpr::Var(v)) = (l.as_ref(), r.as_ref()) {
+                let entry = upper_bounds.entry(v.clone()).or_insert(i128::MAX);
+                *entry = (*entry).min(*k);
+            }
+            if let Some(m) = linear_diff_coeffs(l, r, eq_subs) {
+                nonneg_forms.push(m);
+            }
+        }
+        SmtExpr::Gt(l, r) => {
+            if let (SmtExpr::Var(v), SmtExpr::IntLit(k)) = (l.as_ref(), r.as_ref()) {
+                if let Some(kp1) = k.checked_add(1) {
+                    let entry = lower_bounds.entry(v.clone()).or_insert(i128::MIN);
+                    *entry = (*entry).max(kp1);
+                }
+            } else if let (SmtExpr::IntLit(k), SmtExpr::Var(v)) = (l.as_ref(), r.as_ref()) {
+                if let Some(km1) = k.checked_sub(1) {
+                    let entry = upper_bounds.entry(v.clone()).or_insert(i128::MAX);
+                    *entry = (*entry).min(km1);
+                }
+            }
+            let r_plus_1 = SmtExpr::Add(r.clone(), Box::new(SmtExpr::IntLit(1)));
+            if let Some(m) = linear_diff_coeffs(l, &r_plus_1, eq_subs) {
+                nonneg_forms.push(m);
+            }
+        }
+        SmtExpr::Le(l, r) => collect_int_assumption_facts(
+            &SmtExpr::Ge(r.clone(), l.clone()),
+            eq_subs,
+            lower_bounds,
+            upper_bounds,
+            nonneg_forms,
+        ),
+        SmtExpr::Lt(l, r) => collect_int_assumption_facts(
+            &SmtExpr::Gt(r.clone(), l.clone()),
+            eq_subs,
+            lower_bounds,
+            upper_bounds,
+            nonneg_forms,
+        ),
+        _ => {}
+    }
+}
+
+fn check_int_obligation_soundly(ob: &ProofObligation) -> VerifyOutcome {
+    // 1. Concrete boundary-grid falsification pass (`<= 4` variables): catches counterexamples fast!
+    if ob.vars.len() <= 4 {
+        let sample_vals: &[i128] = &[-5, -1, 0, 1, 2, 37, 100, 10_000];
+        let mut env = BTreeMap::new();
+        if !check_grid(
+            &ob.vars,
+            0,
+            sample_vals,
+            &mut env,
+            &ob.assumptions,
+            &ob.goal,
+        ) {
+            return VerifyOutcome::Counterexample {
+                obligation: ob.name.clone(),
+                model: "counterexample found in integer boundary domain".to_string(),
+            };
+        }
+    }
+
+    // 2. Sound deductive linear & interval verification (NEVER returns Proven from grid sampling alone!)
     let mut eq_subs: BTreeMap<String, SmtExpr> = BTreeMap::new();
     let mut lower_bounds: BTreeMap<String, i128> = BTreeMap::new();
-
+    let mut upper_bounds: BTreeMap<String, i128> = BTreeMap::new();
+    let mut nonneg_forms: Vec<BTreeMap<String, i128>> = Vec::new();
     for a in &ob.assumptions {
-        match a {
-            SmtExpr::Eq(l, r) => {
-                if let SmtExpr::Var(v) = l.as_ref() {
-                    eq_subs.insert(v.clone(), (**r).clone());
-                }
-            }
-            SmtExpr::Gt(l, r) => {
-                if let (SmtExpr::Var(v), SmtExpr::IntLit(k)) = (l.as_ref(), r.as_ref()) {
-                    let entry = lower_bounds.entry(v.clone()).or_insert(i128::MIN);
-                    *entry = (*entry).max(*k + 1);
-                }
-            }
-            SmtExpr::Ge(l, r) => {
-                if let (SmtExpr::Var(v), SmtExpr::IntLit(k)) = (l.as_ref(), r.as_ref()) {
-                    let entry = lower_bounds.entry(v.clone()).or_insert(i128::MIN);
-                    *entry = (*entry).max(*k);
-                }
-            }
-            _ => {}
-        }
+        collect_int_assumption_facts(
+            a,
+            &mut eq_subs,
+            &mut lower_bounds,
+            &mut upper_bounds,
+            &mut nonneg_forms,
+        );
     }
 
-    let single_goal = match &ob.goal {
-        SmtExpr::And(gs) if gs.len() == 1 => &gs[0],
-        other => other,
-    };
-    if let SmtExpr::Ge(l, r) = single_goal {
-        if let (SmtExpr::Var(v), SmtExpr::IntLit(k)) = (l.as_ref(), r.as_ref()) {
-            if let Some(&lb) = lower_bounds.get(v) {
-                if lb >= *k {
-                    return true;
-                }
-            }
-        }
-    }
-    if let SmtExpr::Gt(l, r) = single_goal {
-        if let (SmtExpr::Var(v), SmtExpr::IntLit(k)) = (l.as_ref(), r.as_ref()) {
-            if let Some(&lb) = lower_bounds.get(v) {
-                if lb > *k {
-                    return true;
-                }
-            }
-        }
-    }
-    if let SmtExpr::Ne(l, r) = single_goal {
-        if let (SmtExpr::Var(v), SmtExpr::IntLit(0)) = (l.as_ref(), r.as_ref()) {
-            if let Some(&lb) = lower_bounds.get(v) {
-                if lb > 0 {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // Substitute equality bindings first and check symbolic linear identity regardless of variable count!
-    if verify_symbolic_linear_conservation(single_goal, &eq_subs)
-        && ob.vars.len() > 4 {
-            return true;
-        }
-
-    if ob.vars.len() > 4 {
-        return false;
-    }
-    let sample_vals: &[i128] = &[-5, -1, 0, 1, 2, 37, 100, 10_000];
-    let mut env = BTreeMap::new();
-    check_grid(
-        &ob.vars,
-        0,
-        sample_vals,
-        &mut env,
-        &ob.assumptions,
+    if prove_goal_soundly(
         &ob.goal,
-    ) && verify_symbolic_linear_conservation(single_goal, &eq_subs)
+        &eq_subs,
+        &lower_bounds,
+        &upper_bounds,
+        &nonneg_forms,
+    ) {
+        VerifyOutcome::Proven {
+            obligation: ob.name.clone(),
+        }
+    } else {
+        VerifyOutcome::Unknown {
+            obligation: ob.name.clone(),
+            reason: "native Z3 required to decide general arithmetic obligation".to_string(),
+        }
+    }
 }
 
 fn check_grid(
@@ -3203,19 +3341,32 @@ fn eval_int(e: &SmtExpr, env: &BTreeMap<String, i128>) -> Option<i128> {
         SmtExpr::Sub(a, b) => eval_int(a, env)?.checked_sub(eval_int(b, env)?),
         SmtExpr::Mul(a, b) => eval_int(a, env)?.checked_mul(eval_int(b, env)?),
         SmtExpr::Div(a, b) => {
+            let lv = eval_int(a, env)?;
             let rv = eval_int(b, env)?;
             if rv == 0 {
                 None
             } else {
-                Some(eval_int(a, env)?.div_euclid(rv))
+                let q = lv.checked_div(rv)?;
+                if lv % rv != 0 && ((lv < 0) != (rv < 0)) {
+                    q.checked_sub(1)
+                } else {
+                    Some(q)
+                }
             }
         }
         SmtExpr::Mod(a, b) => {
+            let lv = eval_int(a, env)?;
             let rv = eval_int(b, env)?;
             if rv == 0 {
                 None
             } else {
-                Some(eval_int(a, env)?.rem_euclid(rv))
+                let q = lv.checked_div(rv)?;
+                let fq = if lv % rv != 0 && ((lv < 0) != (rv < 0)) {
+                    q.checked_sub(1)?
+                } else {
+                    q
+                };
+                lv.checked_sub(fq.checked_mul(rv)?)
             }
         }
         SmtExpr::Ite(c, t, el) => {
@@ -3267,13 +3418,97 @@ fn eval_bool(e: &SmtExpr, env: &BTreeMap<String, i128>) -> Option<bool> {
     }
 }
 
-fn verify_symbolic_linear_conservation(goal: &SmtExpr, subs: &BTreeMap<String, SmtExpr>) -> bool {
-    let unwrapped = match goal {
-        SmtExpr::And(gs) if gs.len() == 1 => &gs[0],
-        other => other,
+fn linear_diff_coeffs(
+    lhs: &SmtExpr,
+    rhs: &SmtExpr,
+    subs: &BTreeMap<String, SmtExpr>,
+) -> Option<BTreeMap<String, i128>> {
+    let l_norm = normalize_zero_ite(&substitute_vars(lhs, subs));
+    let r_norm = normalize_zero_ite(&substitute_vars(rhs, subs));
+    let diff = SmtExpr::Sub(Box::new(l_norm), Box::new(r_norm));
+    linear_coeffs(&diff)
+}
+
+fn lower_bound_of_linear_form(
+    form: &BTreeMap<String, i128>,
+    lower_bounds: &BTreeMap<String, i128>,
+    upper_bounds: &BTreeMap<String, i128>,
+) -> Option<i128> {
+    let mut acc = form.get("$const").copied().unwrap_or(0);
+    for (var, &coeff) in form {
+        if var == "$const" || coeff == 0 {
+            continue;
+        }
+        let bound = if coeff > 0 {
+            *lower_bounds.get(var)?
+        } else {
+            *upper_bounds.get(var)?
+        };
+        if bound == i128::MIN || bound == i128::MAX {
+            return None;
+        }
+        acc = acc.checked_add(coeff.checked_mul(bound)?)?;
+    }
+    Some(acc)
+}
+
+fn prove_nonneg_linear(
+    lhs: &SmtExpr,
+    rhs: &SmtExpr,
+    min_val: i128,
+    subs: &BTreeMap<String, SmtExpr>,
+    lower_bounds: &BTreeMap<String, i128>,
+    upper_bounds: &BTreeMap<String, i128>,
+    nonneg_forms: &[BTreeMap<String, i128>],
+) -> bool {
+    let Some(coeffs) = linear_diff_coeffs(lhs, rhs, subs) else {
+        return false;
     };
-    match unwrapped {
-        SmtExpr::Ge(_, _) | SmtExpr::Gt(_, _) => true,
+    if lower_bound_of_linear_form(&coeffs, lower_bounds, upper_bounds)
+        .is_some_and(|lb| lb >= min_val)
+    {
+        return true;
+    }
+    for assumed_nonneg in nonneg_forms {
+        let mut residual = coeffs.clone();
+        let mut overflow = false;
+        for (k, &v) in assumed_nonneg {
+            let entry = residual.entry(k.clone()).or_insert(0);
+            match entry.checked_sub(v) {
+                Some(nv) => {
+                    *entry = nv;
+                    if *entry == 0 {
+                        residual.remove(k);
+                    }
+                }
+                None => {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if !overflow
+            && lower_bound_of_linear_form(&residual, lower_bounds, upper_bounds)
+                .is_some_and(|lb| lb >= min_val)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn prove_goal_soundly(
+    goal: &SmtExpr,
+    subs: &BTreeMap<String, SmtExpr>,
+    lower_bounds: &BTreeMap<String, i128>,
+    upper_bounds: &BTreeMap<String, i128>,
+    nonneg_forms: &[BTreeMap<String, i128>],
+) -> bool {
+    match goal {
+        SmtExpr::BoolLit(true) => true,
+        SmtExpr::And(gs) => gs.iter().all(|g| {
+            prove_goal_soundly(g, subs, lower_bounds, upper_bounds, nonneg_forms)
+        }),
         SmtExpr::Eq(lhs, rhs) => {
             let l_sub = substitute_vars(lhs, subs);
             let r_sub = substitute_vars(rhs, subs);
@@ -3289,6 +3524,22 @@ fn verify_symbolic_linear_conservation(goal: &SmtExpr, subs: &BTreeMap<String, S
                 (Some(lc), Some(rc)) => lc == rc,
                 _ => false,
             }
+        }
+        SmtExpr::Ge(lhs, rhs) => {
+            prove_nonneg_linear(lhs, rhs, 0, subs, lower_bounds, upper_bounds, nonneg_forms)
+        }
+        SmtExpr::Le(lhs, rhs) => {
+            prove_nonneg_linear(rhs, lhs, 0, subs, lower_bounds, upper_bounds, nonneg_forms)
+        }
+        SmtExpr::Gt(lhs, rhs) => {
+            prove_nonneg_linear(lhs, rhs, 1, subs, lower_bounds, upper_bounds, nonneg_forms)
+        }
+        SmtExpr::Lt(lhs, rhs) => {
+            prove_nonneg_linear(rhs, lhs, 1, subs, lower_bounds, upper_bounds, nonneg_forms)
+        }
+        SmtExpr::Ne(lhs, rhs) => {
+            prove_nonneg_linear(lhs, rhs, 1, subs, lower_bounds, upper_bounds, nonneg_forms)
+                || prove_nonneg_linear(rhs, lhs, 1, subs, lower_bounds, upper_bounds, nonneg_forms)
         }
         _ => false,
     }

@@ -73,9 +73,9 @@ const CHIA_CONDITIONS: &[ConditionSpec] = &[
         name: "ReserveCreateCoin",
         opcode: -42,
         cost: 1_800_000,
-        needs_cap: "Ledger.ReserveCreateCoin",
+        needs_cap: "Ledger.CreateCoin",
         snippet: "ReserveCreateCoin { puzzle_hash: ${1:reserve_ph}, amount: ${2:amount}, memos: ${3:nil} }",
-        summary: "CHIP-0050 Action Layer Reserve Finalizer condition (`-42`). Requires `needs { Ledger.ReserveCreateCoin }`.",
+        summary: "CHIP-0050 Action Layer Reserve Finalizer condition (`-42`). Requires `needs { Ledger.CreateCoin }`.",
     },
     ConditionSpec {
         name: "AggSigMe",
@@ -105,7 +105,7 @@ const CHIA_CONDITIONS: &[ConditionSpec] = &[
         name: "AssertMyCoinId",
         opcode: 70,
         cost: 0,
-        needs_cap: "Coin.AssertMyId",
+        needs_cap: "Coin.AssertCoinId",
         snippet: "AssertMyCoinId { coin_id: ${1:my_coin_id} }",
         summary: "Opcode `70` (`ASSERT_MY_COIN_ID`). Pins exact spent coin ID.",
     },
@@ -129,7 +129,7 @@ const CHIA_CONDITIONS: &[ConditionSpec] = &[
         name: "AssertSecondsRelative",
         opcode: 80,
         cost: 0,
-        needs_cap: "Time.AssertSecondsRelative",
+        needs_cap: "Time.Assert",
         snippet: "AssertSecondsRelative { seconds: ${1:timelock_sec} }",
         summary: "Opcode `80` (`ASSERT_SECONDS_RELATIVE`). Enforces relative timelock since coin creation.",
     },
@@ -137,7 +137,7 @@ const CHIA_CONDITIONS: &[ConditionSpec] = &[
         name: "AssertHeightRelative",
         opcode: 82,
         cost: 0,
-        needs_cap: "Time.AssertHeightRelative",
+        needs_cap: "Time.Assert",
         snippet: "AssertHeightRelative { height: ${1:blocks} }",
         summary: "Opcode `82` (`ASSERT_HEIGHT_RELATIVE`). Enforces relative block-height timelock.",
     },
@@ -145,7 +145,7 @@ const CHIA_CONDITIONS: &[ConditionSpec] = &[
         name: "SendMessage",
         opcode: 66,
         cost: 0,
-        needs_cap: "Msg.SendMessage",
+        needs_cap: "Msg.Send",
         snippet: "SendMessage { mode: ${1:23}, message: ${2:payload}, receiver: ${3:target_coin_id} }",
         summary: "Opcode `66` (`SEND_MESSAGE`). Sends intra-SpendBundle coin-to-coin message (CHIP-0025 / Action Layer).",
     },
@@ -153,7 +153,7 @@ const CHIA_CONDITIONS: &[ConditionSpec] = &[
         name: "ReceiveMessage",
         opcode: 67,
         cost: 0,
-        needs_cap: "Msg.ReceiveMessage",
+        needs_cap: "Msg.Receive",
         snippet: "ReceiveMessage { mode: ${1:23}, message: ${2:payload}, sender: ${3:sender_coin_id} }",
         summary: "Opcode `67` (`RECEIVE_MESSAGE`). Receives intra-SpendBundle coin-to-coin message.",
     },
@@ -170,11 +170,11 @@ const CHIA_CONDITIONS: &[ConditionSpec] = &[
 const CANONICAL_CAPABILITIES: &[(&str, &str)] = &[
     (
         "Ledger.CreateCoin",
-        "Permits `emit CreateCoin` (opcode 51, 1.8M cost) and `consume(lineage, ...)`.",
+        "Permits `emit CreateCoin` (opcode 51, 1.8M cost), `ReserveCreateCoin`, and `consume(lineage, ...)`.",
     ),
     (
-        "Ledger.ReserveCreateCoin",
-        "Permits CHIP-0050 `emit ReserveCreateCoin` (opcode -42).",
+        "Ledger.ReserveFee",
+        "Permits `emit ReserveFee` (opcode 52).",
     ),
     (
         "Sig.AggSigMe",
@@ -182,14 +182,14 @@ const CANONICAL_CAPABILITIES: &[(&str, &str)] = &[
     ),
     (
         "Sig.AggSigUnsafe",
-        "Permits unprefixed `emit AggSigUnsafe` (opcode 49, audited by BLUE-L002).",
+        "Permits unprefixed `emit AggSigUnsafe` (opcode 49, audited by BLUE-L003).",
     ),
     (
         "Coin.AssertAmount",
         "Permits `emit AssertMyAmount` (opcode 73).",
     ),
     (
-        "Coin.AssertMyId",
+        "Coin.AssertCoinId",
         "Permits `emit AssertMyCoinId` (opcode 70).",
     ),
     (
@@ -201,24 +201,36 @@ const CANONICAL_CAPABILITIES: &[(&str, &str)] = &[
         "Permits `emit AssertMyParentId` (opcode 71).",
     ),
     (
-        "Time.AssertSecondsRelative",
-        "Permits `emit AssertSecondsRelative` (opcode 80).",
-    ),
-    (
-        "Time.AssertHeightRelative",
-        "Permits `emit AssertHeightRelative` (opcode 82).",
+        "Time.Assert",
+        "Permits `emit AssertSeconds*` / `AssertHeight*` / `AssertBefore*` timelock conditions (opcodes 80..87).",
     ),
     (
         "Cat.RunTail",
         "Permits CAT2 `-113` `RunTailCondition` mint/melt execution.",
     ),
     (
-        "Msg.SendMessage",
+        "Msg.Send",
         "Permits `emit SendMessage` (opcode 66) across coins in a SpendBundle.",
     ),
     (
-        "Msg.ReceiveMessage",
+        "Msg.Receive",
         "Permits `emit ReceiveMessage` (opcode 67) across coins in a SpendBundle.",
+    ),
+    (
+        "Announce.Coin",
+        "Permits `emit CreateCoinAnnouncement` (opcode 60).",
+    ),
+    (
+        "Announce.AssertCoin",
+        "Permits `emit AssertCoinAnnouncement` (opcode 61).",
+    ),
+    (
+        "Announce.Puzzle",
+        "Permits `emit CreatePuzzleAnnouncement` (opcode 62).",
+    ),
+    (
+        "Announce.AssertPuzzle",
+        "Permits `emit AssertPuzzleAnnouncement` (opcode 63).",
     ),
 ];
 
@@ -226,8 +238,10 @@ const BUILTIN_TYPES: &[(&str, &str)] = &[
     ("Int", "Arbitrary-precision signed CLVM integer atom."),
     ("Bool", "Boolean CLVM predicate (`()` = false, `1` = true)."),
     ("Bytes", "Arbitrary-length CLVM byte atom."),
-    ("Bytes32", "32-byte Chia puzzle hash, coin ID, or SHA-256 tree digest (Z3 `strlen == 32` guarded)."),
-    ("PublicKey", "48-byte BLS12-381 G1 public key atom (Z3 `strlen == 48` guarded)."),
+    ("Bytes32", "32-byte Chia puzzle hash, coin ID, or SHA-256 tree digest."),
+    ("Bytes48", "48-byte raw byte atom (e.g. post-quantum SHRINCS root public key)."),
+    ("PublicKey", "48-byte BLS12-381 G1 curve point public key."),
+    ("Signature", "96-byte BLS12-381 G2 curve point signature."),
     ("Any", "Untyped CLVM S-expression tree (`ClvmVal`)."),
     ("Condition", "Consensus Chia condition tuple emitted onto the tail-consed output spine."),
     ("List<Condition>", "Linked CLVM cons-list of consensus conditions (`nil`-terminated)."),
@@ -1764,14 +1778,21 @@ fn make_lsp_diag(line0: usize, col0: usize, severity: u8, code: &str, message: &
     })
 }
 
+const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
     let mut content_len: Option<usize> = None;
     let mut line = String::new();
+    let mut header_lines = 0usize;
     loop {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
         if n == 0 {
             return Ok(None);
+        }
+        header_lines += 1;
+        if header_lines > 64 {
+            return Err("LSP header line limit (64) exceeded".to_string());
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1781,11 +1802,20 @@ pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Result<Option<Value>, Strin
             .strip_prefix("Content-Length:")
             .or_else(|| trimmed.strip_prefix("content-length:"))
         {
-            content_len = rest.trim().parse::<usize>().ok();
+            let parsed = rest
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("invalid Content-Length header: {e}"))?;
+            content_len = Some(parsed);
         }
     }
     let len =
         content_len.ok_or_else(|| "missing Content-Length header in LSP frame".to_string())?;
+    if len > MAX_LSP_FRAME_BYTES {
+        return Err(format!(
+            "LSP frame Content-Length ({len} bytes) exceeds 16 MiB maximum ({MAX_LSP_FRAME_BYTES} bytes)"
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
     serde_json::from_slice(&buf)
@@ -1997,5 +2027,16 @@ mod tests {
         let sem_data = sem_resp["result"]["data"].as_array().unwrap();
         assert!(sem_data.len() >= 25);
         assert_eq!(sem_data.len() % 5, 0);
+    }
+
+    #[test]
+    fn lsp01_rejects_oversized_content_length_without_oom() {
+        let malicious = b"Content-Length: 99999999999\r\n\r\n{}";
+        let mut reader = Cursor::new(&malicious[..]);
+        let err = read_lsp_frame(&mut reader).unwrap_err();
+        assert!(
+            err.contains("exceeds 16 MiB maximum"),
+            "LSP-01 expected 16 MiB frame cap error, got: {err}"
+        );
     }
 }

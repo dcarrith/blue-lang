@@ -351,6 +351,44 @@ impl ClvmExpr {
         }
     }
 
+    fn ensure_node_ptr_depth_bounded(
+        allocator: &Allocator,
+        root: NodePtr,
+        max_depth: usize,
+    ) -> Result<(), String> {
+        let mut stack = vec![(root, 0usize)];
+        while let Some((ptr, depth)) = stack.pop() {
+            if depth > max_depth {
+                return Err(format!(
+                    "CLVM S-expression nesting depth exceeds limit ({max_depth})"
+                ));
+            }
+            if let SExp::Pair(l, r) = allocator.sexp(ptr) {
+                stack.push((r, depth + 1));
+                stack.push((l, depth + 1));
+            }
+        }
+        Ok(())
+    }
+
+    fn from_node_ptr_bounded(
+        allocator: &Allocator,
+        ptr: NodePtr,
+        depth: usize,
+    ) -> Result<Self, String> {
+        const MAX_CLVM_DEPTH: usize = 512;
+        if depth == 0 {
+            Self::ensure_node_ptr_depth_bounded(allocator, ptr, MAX_CLVM_DEPTH)?;
+        }
+        match allocator.sexp(ptr) {
+            SExp::Atom => Ok(Self::Atom(allocator.atom(ptr).as_ref().to_vec())),
+            SExp::Pair(l, r) => Ok(Self::pair(
+                Self::from_node_ptr_bounded(allocator, l, depth + 1)?,
+                Self::from_node_ptr_bounded(allocator, r, depth + 1)?,
+            )),
+        }
+    }
+
     /// Serialize to canonical Chia consensus binary bytes via `clvmr`.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut allocator = Allocator::new();
@@ -366,7 +404,7 @@ impl ClvmExpr {
         let mut allocator = Allocator::new();
         let ptr = node_from_bytes(&mut allocator, bytes)
             .map_err(|e| format!("clvmr deserialize error: {e:?}"))?;
-        Ok(Self::from_node_ptr(&allocator, ptr))
+        Self::from_node_ptr_bounded(&allocator, ptr, 0)
     }
 
     pub fn from_hex(hex_str: &str) -> Result<Self, String> {
@@ -500,20 +538,43 @@ pub fn curry_tree_hash(mod_hash: &[u8; 32], arg_hashes: &[[u8; 32]]) -> [u8; 32]
     sha256_pair(&h_two, &apply_args)
 }
 
+/// Checked `O(1)` CLVM path composition: navigate `(f node)` at `path`, returning `None` on `u128` overflow.
+#[inline]
+pub fn checked_path_first(path: u128) -> Option<u128> {
+    if path == 0 {
+        return None;
+    }
+    let shift = 127u32.checked_sub(path.leading_zeros())?;
+    if shift >= 127 {
+        return None;
+    }
+    let msb = 1u128.checked_shl(shift)?;
+    path.checked_add(msb)
+}
+
+/// Checked `O(1)` CLVM path composition: navigate `(r node)` at `path`, returning `None` on `u128` overflow.
+#[inline]
+pub fn checked_path_rest(path: u128) -> Option<u128> {
+    if path == 0 {
+        return None;
+    }
+    let shift = 127u32.checked_sub(path.leading_zeros())?;
+    let msb2 = 1u128.checked_shl(shift.checked_add(1)?)?;
+    path.checked_add(msb2)
+}
+
 /// Closed-form `O(1)` CLVM path composition: navigate `(f node)` at `path`.
 #[inline]
 pub fn path_first(path: u128) -> u128 {
     debug_assert!(path >= 1);
-    let msb = 1u128 << (127 - path.leading_zeros());
-    path + msb
+    checked_path_first(path).expect("CLVM tree path depth exceeded 127 bits in path_first")
 }
 
 /// Closed-form `O(1)` CLVM path composition: navigate `(r node)` at `path`.
 #[inline]
 pub fn path_rest(path: u128) -> u128 {
     debug_assert!(path >= 1);
-    let msb = 1u128 << (127 - path.leading_zeros());
-    path + (msb << 1)
+    checked_path_rest(path).expect("CLVM tree path depth exceeded 127 bits in path_rest")
 }
 
 /// Encode signed `i128` into minimal big-endian two's-complement CLVM atom bytes.
@@ -556,6 +617,31 @@ pub fn encode_clvm_uint(val: u128) -> Vec<u8> {
     } else {
         bytes[first_nz..].to_vec()
     }
+}
+
+/// Losslessly decode big-endian two's-complement CLVM bytes to `i128`, returning `None`
+/// whenever the value does not fit in signed 128-bit `[-2^127, 2^127 - 1]`.
+pub fn try_decode_clvm_int(bytes: &[u8]) -> Option<i128> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let is_neg = bytes[0] & 0x80 != 0;
+    let sign_ext = if is_neg { 0xff } else { 0x00 };
+    // Strip redundant leading sign-extension bytes first so non-minimal encodings decode losslessly
+    let mut start = 0usize;
+    while start + 1 < bytes.len()
+        && bytes[start] == sign_ext
+        && ((bytes[start + 1] & 0x80 != 0) == is_neg)
+    {
+        start += 1;
+    }
+    let min_slice = &bytes[start..];
+    if min_slice.len() > 16 {
+        return None;
+    }
+    let mut buf = [sign_ext; 16];
+    buf[16 - min_slice.len()..].copy_from_slice(min_slice);
+    Some(i128::from_be_bytes(buf))
 }
 
 /// Decode minimal big-endian two's-complement CLVM bytes to `i128`.

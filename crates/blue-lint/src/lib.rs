@@ -185,6 +185,34 @@ pub fn lint_module_scoped(
                     });
                 }
             }
+
+            // BLUE-S001: Variable-length `Bytes + Bytes` concatenation inside flat `sha256` / `keccak256`
+            if f.is_puzzle {
+                let any_curry = f.params.iter().any(|p| p.is_curried);
+                let mut var_len_sol_bytes: BTreeSet<String> = f
+                    .params
+                    .iter()
+                    .filter(|p| !(any_curry && p.is_curried))
+                    .filter(|p| {
+                        matches!(
+                            &p.ty,
+                            TypeExpr::Named(n) if n == "Bytes" || n == "String"
+                        )
+                    })
+                    .map(|p| p.name.clone())
+                    .collect();
+                for req in &f.requires {
+                    remove_length_guarded_vars(req, &mut var_len_sol_bytes);
+                }
+                for st in &f.body {
+                    if let Stmt::Assert { cond, .. } = st {
+                        remove_length_guarded_vars(cond, &mut var_len_sol_bytes);
+                    }
+                }
+                if !var_len_sol_bytes.is_empty() {
+                    scan_ambiguous_hash_concat(&f.name, &f.body, f.span, &var_len_sol_bytes, &mut diags);
+                }
+            }
         }
     }
 
@@ -644,6 +672,77 @@ fn scan_expr_trap_ops(
             }
         }
         _ => {}
+    });
+}
+
+fn remove_length_guarded_vars(expr: &Expr, vars: &mut BTreeSet<String>) {
+    blue_syntax::walk::visit_expr(expr, &mut |e| match e {
+        Expr::Field { base, field } if field == "length" => {
+            if let Expr::Ident(id) = base.as_ref() {
+                vars.remove(id);
+            }
+        }
+        Expr::Call { callee, args } if callee == "strlen" && args.len() == 1 => {
+            if let Expr::Ident(id) = &args[0] {
+                vars.remove(id);
+            }
+        }
+        _ => {}
+    });
+}
+
+fn flatten_hash_concat_chunks<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary {
+        op: BinOp::Add,
+        left,
+        right,
+    } = expr
+    {
+        flatten_hash_concat_chunks(left, out);
+        flatten_hash_concat_chunks(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn scan_ambiguous_hash_concat(
+    fn_name: &str,
+    stmts: &[Stmt],
+    span: Span,
+    var_len_bytes: &BTreeSet<String>,
+    diags: &mut Vec<LintDiagnostic>,
+) {
+    blue_syntax::walk::visit_stmts(stmts, &mut |e| {
+        if let Expr::Call { callee, args } = e {
+            if matches!(callee.as_str(), "sha256" | "keccak256" | "keccak256_verify") {
+                let hash_args = if callee == "keccak256_verify" {
+                    &args[..args.len().min(1)]
+                } else {
+                    args.as_slice()
+                };
+                let mut chunks = Vec::new();
+                for a in hash_args {
+                    flatten_hash_concat_chunks(a, &mut chunks);
+                }
+                let has_adjacent_var_len = chunks.windows(2).any(|w| {
+                    matches!(w[0], Expr::Ident(a) if var_len_bytes.contains(a))
+                        && matches!(w[1], Expr::Ident(b) if var_len_bytes.contains(b))
+                });
+                if has_adjacent_var_len {
+                    diags.push(LintDiagnostic {
+                        code: "BLUE-S001",
+                        severity: LintSeverity::Warning,
+                        line: span.line,
+                        col: span.col,
+                        message: format!(
+                            "unguarded variable-length `Bytes` concatenation inside `{callee}` in puzzle '{fn_name}' risks preimage boundary collision (`(\"ab\", \"c\") == (\"a\", \"bc\")`)"
+                        ),
+                        help: "hash structured fields with `tree_hash([a, b])`, separate with fixed-length digests (`sha256(a) + sha256(b)`), or assert exact `.length` bounds"
+                            .into(),
+                    });
+                }
+            }
+        }
     });
 }
 

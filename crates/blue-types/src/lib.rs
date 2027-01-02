@@ -352,6 +352,7 @@ fn is_primitive_type_name(name: &str) -> bool {
             | "Bool"
             | "Bytes"
             | "Bytes32"
+            | "Bytes48"
             | "PublicKey"
             | "Signature"
             | "K1PublicKey"
@@ -377,6 +378,7 @@ fn is_bytes_family_name(name: &str) -> bool {
         name,
         "Bytes"
             | "Bytes32"
+            | "Bytes48"
             | "PublicKey"
             | "Signature"
             | "K1PublicKey"
@@ -844,7 +846,7 @@ fn check_const(c: &ConstDecl, env: &ModuleTypeEnv, errors: &mut Vec<String>) {
     // Allow `const X: Bytes = 128;` unsigned big-endian byte idiom supported by `blue-hir`
     let const_int_to_bytes = matches!(
         (env.resolve_type(&c.ty), &c.value),
-        (TypeExpr::Named(n), Expr::Int(_)) if n == "Bytes" || n == "Bytes32"
+        (TypeExpr::Named(n), Expr::Int(_)) if n == "Bytes" || n == "Bytes32" || n == "Bytes48"
     );
     if !const_int_to_bytes && !check_literal_bytes_compat(&c.value, &env.resolve_type(&c.ty)) && !env.is_assignable(&val_ty, &c.ty) {
         ctx.errors.push(format!(
@@ -1045,6 +1047,33 @@ impl<'a> FnCheckCtx<'a> {
             None
         }
     }
+
+    fn ensure_not_shadowing_unconsumed(&mut self, name: &str, line: usize) {
+        if let Some((old_lty, LinearState::Unconsumed)) = self.linear_env.get(name) {
+            let old_lty = old_lty.clone();
+            self.errors.push(format!(
+                "LinearUnconsumedResourceError at line {line}: variable '{name}' shadows unconsumed linear capability ({old_lty}); consume it before rebinding"
+            ));
+        }
+    }
+
+    fn finish_lexical_linear_scope(&mut self, outer_keys: &BTreeSet<String>, line: usize) {
+        let local_keys: Vec<String> = self
+            .linear_env
+            .keys()
+            .filter(|k| !outer_keys.contains(*k))
+            .cloned()
+            .collect();
+        for k in local_keys {
+            if let Some((lty, state)) = self.linear_env.remove(&k) {
+                if state == LinearState::Unconsumed {
+                    self.errors.push(format!(
+                        "LinearUnconsumedResourceError at line {line}: block-scoped linear capability '{k}' ({lty}) exits scope without being consumed"
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn check_fn(f: &FnDecl, env: &ModuleTypeEnv, errors: &mut Vec<String>) {
@@ -1175,7 +1204,7 @@ fn check_literal_bytes_compat(expr: &Expr, resolved_target: &TypeExpr) -> bool {
         (Expr::Bytes(b), TypeExpr::Named(n)) => match n.as_str() {
             "Bytes" | "String" => true,
             "Bytes32" => b.len() == 32,
-            "PublicKey" => b.len() == 48,
+            "Bytes48" | "PublicKey" => b.len() == 48,
             "Signature" => b.len() == 96,
             "K1PublicKey" | "R1PublicKey" => b.len() == 33,
             "K1Signature" | "R1Signature" => b.len() == 64,
@@ -1188,18 +1217,68 @@ fn check_literal_bytes_compat(expr: &Expr, resolved_target: &TypeExpr) -> bool {
     }
 }
 
-/// Returns `true` if block unconditionally diverges via `fail` or `return`.
-fn check_block(stmts: &[Stmt], ctx: &mut FnCheckCtx<'_>) -> bool {
-    for (idx, stmt) in stmts.iter().enumerate() {
-        let is_tail = idx + 1 == stmts.len();
-        if check_stmt(stmt, is_tail, ctx) {
+fn check_scoped_block(stmts: &[Stmt], end_line: usize, ctx: &mut FnCheckCtx<'_>) -> bool {
+    let outer_keys: BTreeSet<String> = ctx.linear_env.keys().cloned().collect();
+    let diverges = check_block(stmts, ctx);
+    if !diverges {
+        ctx.finish_lexical_linear_scope(&outer_keys, end_line);
+    } else {
+        ctx.linear_env.retain(|k, _| outer_keys.contains(k));
+    }
+    diverges
+}
+
+fn matches_tup_proj(expr: &Expr, tup_name: &str, idx: usize, total: usize) -> bool {
+    let mut expected = Expr::Ident(tup_name.to_string());
+    for _ in 0..idx {
+        expected = Expr::Field {
+            base: Box::new(expected),
+            field: "rest".into(),
+        };
+    }
+    if idx + 1 < total {
+        expected = Expr::Field {
+            base: Box::new(expected),
+            field: "first".into(),
+        };
+    }
+    expr == &expected
+}
+
+fn is_followed_by_complete_tuple_unpack(tup_name: &str, rem: &[Stmt]) -> bool {
+    // Check if `rem` starts with `k >= 2` consecutive `Stmt::Let` statements reading
+    // `tup_name.first`, `tup_name.rest.first`, ..., `tup_name.rest^(k-1)` (covering 100% of the tuple)!
+    let max_k = rem.len().min(16);
+    for k in 2..=max_k {
+        let all_match = (0..k).all(|i| match &rem[i] {
+            Stmt::Let { value, .. } => matches_tup_proj(value, tup_name, i, k),
+            _ => false,
+        });
+        if all_match {
             return true;
         }
     }
     false
 }
 
-fn check_stmt(stmt: &Stmt, is_tail_in_block: bool, ctx: &mut FnCheckCtx<'_>) -> bool {
+/// Returns `true` if block unconditionally diverges via `fail` or `return`.
+fn check_block(stmts: &[Stmt], ctx: &mut FnCheckCtx<'_>) -> bool {
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let is_tail = idx + 1 == stmts.len();
+        let rem = &stmts[idx + 1..];
+        if check_stmt(stmt, is_tail, rem, ctx) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_stmt(
+    stmt: &Stmt,
+    is_tail_in_block: bool,
+    remaining_stmts: &[Stmt],
+    ctx: &mut FnCheckCtx<'_>,
+) -> bool {
     match stmt {
         Stmt::Let {
             name,
@@ -1249,11 +1328,18 @@ fn check_stmt(stmt: &Stmt, is_tail_in_block: bool, ctx: &mut FnCheckCtx<'_>) -> 
             let prefix = format!("{name}.");
             ctx.var_types.retain(|k, _| !k.starts_with(&prefix));
             ctx.var_types.insert(name.clone(), effective_ty.clone());
-            // Synthetic tuple-destructuring binding `__tup_L_C` immediately unpacks its fields into subsequent `let`s.
-            if !name.starts_with("__tup_") {
+            // Synthetic tuple-destructuring binding `__tup_L_C` immediately unpacks its fields into subsequent `let`s
+            // ONLY when `effective_ty` is a tuple AND `remaining_stmts` immediately unpacks 100% of its elements!
+            let skip_for_complete_tuple_unpack = name.starts_with("__tup_")
+                && matches!(ctx.env.resolve_type(&effective_ty), TypeExpr::Tuple(_))
+                && is_followed_by_complete_tuple_unpack(name, remaining_stmts);
+            if !skip_for_complete_tuple_unpack {
+                ctx.ensure_not_shadowing_unconsumed(name, span.line);
                 if let Some(lty) = ctx.is_linear_type(&effective_ty) {
                     ctx.linear_env
                         .insert(name.clone(), (lty, LinearState::Unconsumed));
+                } else {
+                    ctx.linear_env.remove(name);
                 }
             }
             false
@@ -1310,10 +1396,13 @@ fn check_stmt(stmt: &Stmt, is_tail_in_block: bool, ctx: &mut FnCheckCtx<'_>) -> 
                     }
                     continue;
                 }
+                ctx.ensure_not_shadowing_unconsumed(alias, span.line);
                 ctx.var_types.insert(alias.clone(), fty.clone());
                 if let Some(lty) = ctx.is_linear_type(&fty) {
                     ctx.linear_env
                         .insert(alias.clone(), (lty, LinearState::Unconsumed));
+                } else {
+                    ctx.linear_env.remove(alias);
                 }
             }
 
@@ -1516,13 +1605,13 @@ fn check_stmt(stmt: &Stmt, is_tail_in_block: bool, ctx: &mut FnCheckCtx<'_>) -> 
             let (then_types, else_types) = narrow_types_for_cond(cond, &saved_types, ctx.env);
 
             ctx.var_types = then_types;
-            let then_div = check_block(then_branch, ctx);
+            let then_div = check_scoped_block(then_branch, span.line, ctx);
             let then_linear = ctx.linear_env.clone();
 
             ctx.linear_env = saved_linear;
             ctx.var_types = else_types.clone();
             let else_div = if let Some(eb) = else_branch {
-                check_block(eb, ctx)
+                check_scoped_block(eb, span.line, ctx)
             } else {
                 false
             };
@@ -1592,6 +1681,14 @@ fn expr_narrow_key(expr: &Expr) -> Option<String> {
             Some(format!("{b}.{field}"))
         }
         _ => None,
+    }
+}
+
+fn is_synth_tup_chain(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(id) => id.starts_with("__tup_"),
+        Expr::Field { base, .. } => is_synth_tup_chain(base),
+        _ => false,
     }
 }
 
@@ -1741,12 +1838,23 @@ fn infer_and_check_expr(
 ) -> TypeExpr {
     match expr {
         Expr::Int(_) | Expr::BigInt { .. } => TypeExpr::Named("Int".into()),
-        Expr::Bytes(b) => match b.len() {
-            32 => TypeExpr::Named("Bytes32".into()),
-            48 => TypeExpr::Named("PublicKey".into()),
-            96 => TypeExpr::Named("Signature".into()),
-            _ => TypeExpr::Named("Bytes".into()),
-        },
+        Expr::Bytes(b) => {
+            let resolved_exp = expected.map(|t| ctx.env.resolve_type(t));
+            let wants_named = |target: &str| match resolved_exp.as_ref() {
+                Some(TypeExpr::Named(n)) => n == target,
+                Some(TypeExpr::Union(parts)) => parts
+                    .iter()
+                    .any(|p| matches!(p, TypeExpr::Named(n) if n == target)),
+                _ => false,
+            };
+            match b.len() {
+                32 => TypeExpr::Named("Bytes32".into()),
+                48 if wants_named("PublicKey") => TypeExpr::Named("PublicKey".into()),
+                48 => TypeExpr::Named("Bytes48".into()),
+                96 if wants_named("Signature") => TypeExpr::Named("Signature".into()),
+                _ => TypeExpr::Named("Bytes".into()),
+            }
+        }
         Expr::Str(_) => TypeExpr::Named("Bytes".into()),
         Expr::Bool(_) => TypeExpr::Named("Bool".into()),
         Expr::Nil => TypeExpr::Nil,
@@ -1814,18 +1922,36 @@ fn infer_and_check_expr(
 
         Expr::Binary { op, left, right } => {
             let lt = infer_and_check_expr(left, None, line, ctx);
-            let (t_vars, e_vars) = if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+            let is_short_circuit = matches!(op, BinOp::LogAnd | BinOp::LogOr);
+            let (t_vars, e_vars) = if is_short_circuit {
                 narrow_types_for_cond(left, &ctx.var_types, ctx.env)
             } else {
                 (ctx.var_types.clone(), ctx.var_types.clone())
             };
             let saved_vars = ctx.var_types.clone();
+            let pre_rhs_linear = if is_short_circuit {
+                Some(ctx.linear_env.clone())
+            } else {
+                None
+            };
             if *op == BinOp::LogAnd {
                 ctx.var_types = t_vars;
             } else if *op == BinOp::LogOr {
                 ctx.var_types = e_vars;
             }
             let rt = infer_and_check_expr(right, None, line, ctx);
+            if let Some(pre_lin) = pre_rhs_linear {
+                for (k, (lty, pre_st)) in &pre_lin {
+                    if *pre_st == LinearState::Unconsumed
+                        && matches!(ctx.linear_env.get(k), Some((_, LinearState::Consumed)))
+                    {
+                        ctx.errors.push(format!(
+                            "LinearBranchMismatchError at line {line}: cannot consume linear capability '{k}' ({lty}) on right-hand side of short-circuit `{op:?}`"
+                        ));
+                    }
+                }
+                ctx.linear_env = pre_lin;
+            }
             ctx.var_types = saved_vars;
 
             check_binary_op(*op, left, &lt, right, &rt, line, ctx)
@@ -1866,9 +1992,18 @@ fn infer_and_check_expr(
             };
 
             let resolved_base = ctx.env.resolve_type(&base_ty);
-            let is_synth_tuple_unpack =
-                matches!(base.as_ref(), Expr::Ident(id) if id.starts_with("__tup_"));
+            let is_synth_tuple_unpack = is_synth_tup_chain(base);
             let base_is_linear = ctx.is_linear_type(&resolved_base).is_some();
+            if !ctx.in_spec_context
+                && base_is_linear
+                && !is_synth_tuple_unpack
+                && !matches!(base.as_ref(), Expr::Ident(_))
+            {
+                ctx.errors.push(format!(
+                    "LinearLaunderingError at line {line}: cannot project field '.{field}' from temporary linear value of type '{}' without binding and consuming it",
+                    base_ty.display_name()
+                ));
+            }
 
             if field == "length" {
                 let bytes_ty = TypeExpr::Named("Bytes".into());
@@ -2082,10 +2217,35 @@ fn infer_and_check_expr(
             // Module function called with `...spread` (`main(a, ...sol)`)
             if let Expr::Ident(cname) = callee.as_ref() {
                 if !ctx.var_types.contains_key(cname) && ctx.env.fn_decls.contains_key(cname) {
-                    for item in args {
-                        let (ListItem::Elem(e) | ListItem::Spread(e)) = item;
-                        let arg_ty = infer_and_check_expr(e, None, line, ctx);
-                        let _ = arg_ty;
+                    let f = ctx.env.fn_decls[cname].clone();
+                    for (i, item) in args.iter().enumerate() {
+                        match item {
+                            ListItem::Elem(e) => {
+                                let expected_p = f
+                                    .params
+                                    .get(i)
+                                    .or_else(|| f.params.last().filter(|p| p.is_rest_spread));
+                                let exp_ty = expected_p.map(|p| &p.ty);
+                                let arg_ty = infer_and_check_expr(e, exp_ty, line, ctx);
+                                if let Some(lty) = ctx.is_linear_type(&arg_ty) {
+                                    let param_is_lin =
+                                        exp_ty.is_some_and(|pt| ctx.is_linear_type(pt).is_some());
+                                    if !param_is_lin {
+                                        ctx.errors.push(format!(
+                                            "LinearLaunderingError at line {line}: cannot pass linear capability ({lty}) into non-linear parameter of fn '{cname}'"
+                                        ));
+                                    }
+                                }
+                            }
+                            ListItem::Spread(e) => {
+                                let arg_ty = infer_and_check_expr(e, None, line, ctx);
+                                if let Some(lty) = ctx.is_linear_type(&arg_ty) {
+                                    ctx.errors.push(format!(
+                                        "LinearLaunderingError at line {line}: cannot spread linear list ({lty}) into invocation of fn '{cname}'"
+                                    ));
+                                }
+                            }
+                        }
                     }
                     if let Some(callee_sig) = ctx.env.fn_effects.get(cname) {
                         for cap in &callee_sig.needs {
@@ -2095,8 +2255,7 @@ fn infer_and_check_expr(
                             ctx.require_fail(tag, line);
                         }
                     }
-                    let f = &ctx.env.fn_decls[cname];
-                    return f.ret_ty.clone().unwrap_or_else(|| {
+                    return f.ret_ty.unwrap_or_else(|| {
                         if !f.needs.is_empty() || f.is_puzzle {
                             TypeExpr::List(Box::new(TypeExpr::Named("Condition".into())))
                         } else {
@@ -2108,14 +2267,36 @@ fn infer_and_check_expr(
 
             let callee_ty = infer_and_check_expr(callee, None, line, ctx);
             let resolved_callee = ctx.env.resolve_type(&callee_ty);
-            for item in args {
-                let (ListItem::Elem(e) | ListItem::Spread(e)) = item;
-                let arg_ty = infer_and_check_expr(e, None, line, ctx);
-                if matches!(&resolved_callee, TypeExpr::Named(n) if n == "Any" || n == "Program") {
-                    if let Some(lty) = ctx.is_linear_type(&arg_ty) {
-                        ctx.errors.push(format!(
-                            "LinearLaunderingError at line {line}: cannot pass linear capability ({lty}) to untyped dynamic invocation"
-                        ));
+            let fn_params = match &resolved_callee {
+                TypeExpr::Fn { params, .. } => Some(params.as_slice()),
+                _ => None,
+            };
+            for (i, item) in args.iter().enumerate() {
+                match item {
+                    ListItem::Elem(e) => {
+                        let expected_p = fn_params.and_then(|ps| {
+                            ps.get(i)
+                                .or_else(|| ps.last().filter(|p| p.is_rest_spread))
+                        });
+                        let exp_ty = expected_p.map(|p| &p.ty);
+                        let arg_ty = infer_and_check_expr(e, exp_ty, line, ctx);
+                        if let Some(lty) = ctx.is_linear_type(&arg_ty) {
+                            let param_is_lin =
+                                exp_ty.is_some_and(|pt| ctx.is_linear_type(pt).is_some());
+                            if !param_is_lin {
+                                ctx.errors.push(format!(
+                                    "LinearLaunderingError at line {line}: cannot pass linear capability ({lty}) to non-linear or untyped invocation parameter"
+                                ));
+                            }
+                        }
+                    }
+                    ListItem::Spread(e) => {
+                        let arg_ty = infer_and_check_expr(e, None, line, ctx);
+                        if let Some(lty) = ctx.is_linear_type(&arg_ty) {
+                            ctx.errors.push(format!(
+                                "LinearLaunderingError at line {line}: cannot spread linear capability ({lty}) into dynamic invocation"
+                            ));
+                        }
                     }
                 }
             }
@@ -2229,8 +2410,14 @@ fn infer_and_check_expr(
 
         Expr::Block { stmts, expr: tail } => {
             let saved_vars = ctx.var_types.clone();
-            let _ = check_block(stmts, ctx);
+            let outer_keys: BTreeSet<String> = ctx.linear_env.keys().cloned().collect();
+            let diverges = check_block(stmts, ctx);
             let tail_ty = infer_and_check_expr(tail, expected, line, ctx);
+            if !diverges {
+                ctx.finish_lexical_linear_scope(&outer_keys, line);
+            } else {
+                ctx.linear_env.retain(|k, _| outer_keys.contains(k));
+            }
             ctx.var_types = saved_vars;
             tail_ty
         }
@@ -2300,10 +2487,74 @@ fn infer_and_check_expr(
             };
             let init_ty = infer_and_check_expr(init_expr, expected, line, ctx);
             let saved_vars = ctx.var_types.clone();
-            ctx.var_types.insert(item_var.clone(), item_ty);
+            let pre_loop_linear = ctx.linear_env.clone();
+            let outer_keys: BTreeSet<String> = pre_loop_linear.keys().cloned().collect();
+
+            ctx.ensure_not_shadowing_unconsumed(item_var, line);
+            ctx.ensure_not_shadowing_unconsumed(acc_var, line);
+            ctx.var_types.insert(item_var.clone(), item_ty.clone());
             ctx.var_types.insert(acc_var.clone(), init_ty.clone());
-            let _ = check_block(body_stmts, ctx);
+            let item_lin = ctx.is_linear_type(&item_ty);
+            let acc_lin = ctx.is_linear_type(&init_ty);
+            if let Some(ref il) = item_lin {
+                ctx.linear_env
+                    .insert(item_var.clone(), (il.clone(), LinearState::Unconsumed));
+            } else {
+                ctx.linear_env.remove(item_var);
+            }
+            if let Some(ref al) = acc_lin {
+                ctx.linear_env
+                    .insert(acc_var.clone(), (al.clone(), LinearState::Unconsumed));
+            } else {
+                ctx.linear_env.remove(acc_var);
+            }
+
+            let diverges = check_block(body_stmts, ctx);
             let step_ty = infer_and_check_expr(result_expr, Some(&init_ty), line, ctx);
+
+            for k in &outer_keys {
+                if k == item_var || k == acc_var {
+                    continue;
+                }
+                if let Some((olty, LinearState::Unconsumed)) = pre_loop_linear.get(k) {
+                    if matches!(ctx.linear_env.get(k), Some((_, LinearState::Consumed))) {
+                        ctx.errors.push(format!(
+                            "LinearLoopConsumeError at line {line}: cannot consume outer linear capability '{k}' ({olty}) inside `for..fold` loop (loop may execute 0 or multiple times)"
+                        ));
+                    }
+                }
+            }
+            if !diverges {
+                if let Some(ref il) = item_lin {
+                    if matches!(
+                        ctx.linear_env.get(item_var),
+                        Some((_, LinearState::Unconsumed))
+                    ) {
+                        ctx.errors.push(format!(
+                            "LinearUnconsumedResourceError at line {line}: linear loop element '{item_var}' ({il}) must be consumed on every iteration"
+                        ));
+                    }
+                }
+                if let Some(ref al) = acc_lin {
+                    if matches!(
+                        ctx.linear_env.get(acc_var),
+                        Some((_, LinearState::Unconsumed))
+                    ) {
+                        ctx.errors.push(format!(
+                            "LinearUnconsumedResourceError at line {line}: linear fold accumulator '{acc_var}' ({al}) must be consumed on every iteration"
+                        ));
+                    }
+                    if ctx.is_linear_type(&step_ty).is_none() {
+                        ctx.errors.push(format!(
+                            "LinearLaunderingError at line {line}: linear `for..fold` accumulator ({al}) step result is non-linear ('{}')",
+                            step_ty.display_name()
+                        ));
+                    }
+                }
+                ctx.linear_env.remove(item_var);
+                ctx.linear_env.remove(acc_var);
+                ctx.finish_lexical_linear_scope(&outer_keys, line);
+            }
             if !ctx.env.is_assignable(&step_ty, &init_ty) && !ctx.env.is_assignable(&init_ty, &step_ty) {
                 ctx.errors.push(format!(
                     "TypeMismatchError at line {line}: `for..fold` accumulator initialized as '{}', but step produces '{}'",
@@ -2311,6 +2562,7 @@ fn infer_and_check_expr(
                     step_ty.display_name()
                 ));
             }
+            ctx.linear_env = pre_loop_linear;
             ctx.var_types = saved_vars;
             ctx.env.unify_branch_types(&init_ty, &step_ty)
         }
@@ -2337,7 +2589,23 @@ fn infer_and_check_expr(
                 }
             };
             let saved_vars = ctx.var_types.clone();
-            ctx.var_types.insert(item_var.clone(), item_ty);
+            let pre_loop_linear = ctx.linear_env.clone();
+            let outer_keys: BTreeSet<String> = pre_loop_linear.keys().cloned().collect();
+
+            ctx.ensure_not_shadowing_unconsumed(item_var, line);
+            ctx.var_types.insert(item_var.clone(), item_ty.clone());
+            let item_lin = ctx.is_linear_type(&item_ty);
+            if let Some(ref il) = item_lin {
+                if filter_cond.is_some() {
+                    ctx.errors.push(format!(
+                        "LinearLaunderingError at line {line}: cannot filter `for {item_var} in ... if ...` when element carries linear capability ({il}) — filtered elements would be silently dropped"
+                    ));
+                }
+                ctx.linear_env
+                    .insert(item_var.clone(), (il.clone(), LinearState::Unconsumed));
+            } else {
+                ctx.linear_env.remove(item_var);
+            }
             if let Some(fc) = filter_cond {
                 let bool_ty = TypeExpr::Named("Bool".into());
                 let fct = infer_and_check_expr(fc, Some(&bool_ty), line, ctx);
@@ -2350,8 +2618,35 @@ fn infer_and_check_expr(
                 let (t_vars, _) = narrow_types_for_cond(fc, &ctx.var_types, ctx.env);
                 ctx.var_types = t_vars;
             }
-            let _ = check_block(body_stmts, ctx);
+            let diverges = check_block(body_stmts, ctx);
             let elem_ty = infer_and_check_expr(result_expr, None, line, ctx);
+            for k in &outer_keys {
+                if k == item_var {
+                    continue;
+                }
+                if let Some((olty, LinearState::Unconsumed)) = pre_loop_linear.get(k) {
+                    if matches!(ctx.linear_env.get(k), Some((_, LinearState::Consumed))) {
+                        ctx.errors.push(format!(
+                            "LinearLoopConsumeError at line {line}: cannot consume outer linear capability '{k}' ({olty}) inside `for` loop (loop may execute 0 or multiple times)"
+                        ));
+                    }
+                }
+            }
+            if !diverges {
+                if let Some(ref il) = item_lin {
+                    if matches!(
+                        ctx.linear_env.get(item_var),
+                        Some((_, LinearState::Unconsumed))
+                    ) {
+                        ctx.errors.push(format!(
+                            "LinearUnconsumedResourceError at line {line}: linear loop element '{item_var}' ({il}) must be consumed on every iteration"
+                        ));
+                    }
+                }
+                ctx.linear_env.remove(item_var);
+                ctx.finish_lexical_linear_scope(&outer_keys, line);
+            }
+            ctx.linear_env = pre_loop_linear;
             ctx.var_types = saved_vars;
             TypeExpr::List(Box::new(elem_ty))
         }
@@ -2797,16 +3092,44 @@ fn check_call_expr(
                 spec.signature
             ));
         }
+        if callee == "bls_pairing_identity" && !args.len().is_multiple_of(2) {
+            ctx.errors.push(format!(
+                "ArityError at line {line}: builtin 'bls_pairing_identity' requires an even number of (PublicKey, Signature) arguments, found {}",
+                args.len()
+            ));
+        }
+        if callee == "bls_verify" && (args.is_empty() || args.len().is_multiple_of(2)) {
+            ctx.errors.push(format!(
+                "ArityError at line {line}: builtin 'bls_verify' requires `1 + 2*k` arguments `(signature: Signature, ...(public_key: PublicKey, message: Bytes))`, found {}",
+                args.len()
+            ));
+        }
         let parsed_params: Vec<(bool, bool, TypeExpr)> = spec
             .params
             .iter()
             .map(|ps| parse_builtin_param_type(ps))
             .collect();
+        let pk_ty = TypeExpr::Named("PublicKey".into());
+        let sig_ty = TypeExpr::Named("Signature".into());
+        let bytes_ty = TypeExpr::Named("Bytes".into());
         for (i, a) in args.iter().enumerate() {
+            let alternating_ty = match callee {
+                "bls_pairing_identity" => {
+                    Some(if i % 2 == 0 { &pk_ty } else { &sig_ty })
+                }
+                "bls_verify" => Some(if i == 0 {
+                    &sig_ty
+                } else if i % 2 == 1 {
+                    &pk_ty
+                } else {
+                    &bytes_ty
+                }),
+                _ => None,
+            };
             let p_entry = parsed_params
                 .get(i)
                 .or_else(|| parsed_params.last().filter(|(var, _, _)| *var));
-            let exp_ty = p_entry.map(|(_, _, t)| t);
+            let exp_ty = alternating_ty.or_else(|| p_entry.map(|(_, _, t)| t));
             let at = infer_and_check_expr(a, exp_ty, line, ctx);
             if let Some(pt) = exp_ty {
                 if ctx.is_linear_type(&at).is_some() && ctx.is_linear_type(pt).is_none() {
@@ -2867,7 +3190,11 @@ fn check_struct_init(
             has_spread_base = true;
             let expected_base = TypeExpr::Named(name.to_string());
             let bt = infer_and_check_expr(fval, Some(&expected_base), line, ctx);
-            if !ctx.env.is_assignable(&bt, &expected_base) {
+            if let Some(lty) = ctx.is_linear_type(&bt).or_else(|| ctx.is_linear_type(&expected_base)) {
+                ctx.errors.push(format!(
+                    "LinearLaunderingError at line {line}: cannot use struct spread `...base` on linear struct '{name}' ({lty}) because overwritten linear fields would be dropped"
+                ));
+            } else if !ctx.env.is_assignable(&bt, &expected_base) {
                 ctx.errors.push(format!(
                     "TypeMismatchError at line {line}: struct spread `...base` in '{name}' expected '{name}', found '{}'",
                     bt.display_name()

@@ -476,9 +476,14 @@ fn cmd_verify(file: &Path, emit_json: bool, no_cache: bool) -> Result<(), String
         IncrementalStore::open_resilient(".blue-cache")
     };
     let target = active_target();
+    let solver_tag = if blue_verify::Z3Solver::new().is_native_z3_available() {
+        "z3"
+    } else {
+        "alg"
+    };
     let key = IncrementalStore::compute_key(
         &format!("blue-{COMPILER_VER}"),
-        &format!("mempool-{}", target.tag()),
+        &format!("mempool-{}-{solver_tag}", target.tag()),
         &canonical_ir,
     );
     let cached_cm: Option<CompiledModule> = if no_cache {
@@ -489,7 +494,11 @@ fn cmd_verify(file: &Path, emit_json: bool, no_cache: bool) -> Result<(), String
             .and_then(|hit| hit.compiled_json)
             .and_then(|cj| serde_json::from_str::<CompiledModule>(&cj).ok())
             .and_then(|mut cm| {
-                cm.clvm_expr = ClvmExpr::from_hex(&cm.clvm_hex).ok()?;
+                let expr = ClvmExpr::from_hex(&cm.clvm_hex).ok()?;
+                if !hex::encode(expr.sha256tree()).eq_ignore_ascii_case(cm.mod_hash.trim_start_matches("0x")) {
+                    return None;
+                }
+                cm.clvm_expr = expr;
                 Some(cm)
             })
     };
@@ -596,9 +605,14 @@ fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode, no_cache: bool) -> Resul
         IncrementalStore::open_resilient(".blue-cache")
     };
     let target = active_target();
+    let solver_tag = if blue_verify::Z3Solver::new().is_native_z3_available() {
+        "z3"
+    } else {
+        "alg"
+    };
     let key = IncrementalStore::compute_key(
         &format!("blue-{COMPILER_VER}"),
-        &format!("{}-{}", opt.tag(), target.tag()),
+        &format!("{}-{}-{solver_tag}", opt.tag(), target.tag()),
         &canonical_ir,
     );
     let existing_hit = if no_cache { None } else { store.get(&key) };
@@ -607,7 +621,11 @@ fn cmd_build(file: &Path, out_dir: &Path, opt: OptMode, no_cache: bool) -> Resul
         .and_then(|hit| hit.compiled_json.as_deref())
         .and_then(|cj| serde_json::from_str::<CompiledModule>(cj).ok())
         .and_then(|mut cm| {
-            cm.clvm_expr = ClvmExpr::from_hex(&cm.clvm_hex).ok()?;
+            let expr = ClvmExpr::from_hex(&cm.clvm_hex).ok()?;
+            if !hex::encode(expr.sha256tree()).eq_ignore_ascii_case(cm.mod_hash.trim_start_matches("0x")) {
+                return None;
+            }
+            cm.clvm_expr = expr;
             Some(cm)
         });
     let cache_hit = cached_cm.is_some();

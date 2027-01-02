@@ -12,7 +12,7 @@
 
 #![total]
 
-inline const SHRINCS_Z48: Bytes = 0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 as Bytes;
+inline const SHRINCS_Z48: Bytes48 = 0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000;
 inline const SHRINCS_Z12: Bytes = 0x000000000000000000000000;
 
 inline fn shrincs_uint(bytes: Bytes) -> Int {
@@ -20,7 +20,7 @@ inline fn shrincs_uint(bytes: Bytes) -> Int {
 }
 
 fn shrincs_be(n: Int, size: Int) -> Bytes
-  requires { size >= 0 && size <= 12 }
+  requires { n >= 0 && size >= 0 && size <= 12 }
   ensures { result.length == size } {
     let pad = SHRINCS_Z12 + n as Bytes;
     return pad[pad.length - size..];
@@ -33,6 +33,7 @@ inline fn shrincs_byte_at(s: Bytes, i: Int) -> Int
 }
 
 fn shrincs_prefix(height: Int, index: Int, addr_type: Int) -> Bytes
+  requires { height >= 0 && index >= 0 && addr_type >= 0 }
   ensures { result.length == 10 } {
     return shrincs_be(height, 1) + shrincs_be(index, 8) + shrincs_be(addr_type, 1);
 }
@@ -43,7 +44,7 @@ fn shrincs_address(
     w2: Int,
     w3: Int,
 ) -> Bytes
-  requires { prefix.length == 10 }
+  requires { prefix.length == 10 && w1 >= 0 && w2 >= 0 && w3 >= 0 }
   ensures { result.length == 22 } {
     return prefix + shrincs_be(w1, 4) + shrincs_be(w2, 4) + shrincs_be(w3, 4);
 }
@@ -61,6 +62,7 @@ inline fn shrincs_nibble(data: Bytes, i: Int) -> Int
 
 fn shrincs_nibble_sum(data: Bytes, i: Int, acc: Int) -> Int
   requires { data.length >= 16 && i >= 0 && i <= 32 }
+  ensures { result >= acc && result <= acc + (32 - i) * 15 }
   decreases { 32 - i } {
     if i == 32 {
         return acc;
@@ -76,7 +78,9 @@ fn shrincs_chain(
     step: Int,
     node: Bytes,
 ) -> Bytes
-  requires { prefix.length == 10 && node.length == 16 && step >= 0 && step <= 15 }
+  requires {
+    prefix.length == 10 && keypair >= 0 && chain_idx >= 0 && node.length == 16 && step >= 0 && step <= 15;
+  }
   ensures { result.length == 16 }
   decreases { 15 - step } {
     if step == 15 {
@@ -103,7 +107,7 @@ fn shrincs_wots(
     tips: Bytes,
 ) -> Bytes
   requires {
-    prefix.length == 10 && count >= 0 && i >= 0 && i <= count && digits.length * 2 >= count && sig.length >= count * 16;
+    prefix.length == 10 && keypair >= 0 && count >= 0 && i >= 0 && i <= count && digits.length * 2 >= count && sig.length >= count * 16;
   }
   decreases { count - i } {
     if i == count {
@@ -140,7 +144,7 @@ fn shrincs_merkle(
     node: Bytes,
 ) -> Bytes
   requires {
-    prefix.length == 10 && node.length == 16 && height >= 0 && height <= limit && auth.length >= limit * 16;
+    prefix.length == 10 && keypair >= 0 && index >= 0 && node.length == 16 && height >= 0 && height <= limit && auth.length >= limit * 16;
   }
   ensures { result.length == 16 }
   decreases { limit - height } {
@@ -172,7 +176,7 @@ fn shrincs_fxmss_path(
     node: Bytes,
 ) -> Bytes
   requires {
-    height >= 0 && height <= 255 && offset >= 0 && auth.length == offset + (255 - height) * 16 && node.length == 16;
+    height >= 0 && height <= 255 && index >= 0 && offset >= 0 && auth.length == offset + (255 - height) * 16 && node.length == 16;
   }
   ensures { result.length == 16 }
   decreases { 255 - height } {
@@ -248,7 +252,9 @@ fn shrincs_fors(
     i: Int,
     roots: Bytes,
 ) -> Bytes
-  requires { sig.length == 2240 && i >= 0 && i <= 10 }
+  requires {
+    tree >= 0 && leaf >= 0 && digest >= 0 && sig.length == 2240 && i >= 0 && i <= 10;
+  }
   ensures { result.length == 16 }
   decreases { 10 - i } {
     if i == 10 {
@@ -290,7 +296,9 @@ fn shrincs_hypertree(
     leaf: Int,
     msg: Bytes,
 ) -> Bytes
-  requires { msg.length == 16 && sig.length >= 3520 && layer >= 0 && layer <= 5 }
+  requires {
+    tree >= 0 && leaf >= 0 && msg.length == 16 && sig.length >= 3520 && layer >= 0 && layer <= 5;
+  }
   ensures { result.length == 16 }
   decreases { 5 - layer } {
     if layer == 5 {
@@ -365,7 +373,7 @@ fn shrincs_stateless(
     );
 }
 
-export fn shrincs_verify(public_key: PublicKey, message_hash: Bytes32, signature: Bytes) -> Any
+export fn shrincs_verify(public_key: Bytes48, message_hash: Bytes32, signature: Bytes) -> Any
   fails {
     BadShrincsInputs,
     BadStatefulSigLength,

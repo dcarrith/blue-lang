@@ -20,20 +20,20 @@ Blue fuses **Blood's** core language innovations—explicit typed effects (`need
 
 ## Verified Benchmark Results (`chia-dao-v1` Golden Corpus, `clvmr 0.22.0`)
 
-Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, `252` Z3 contract & totality obligations proven across all 16 DAO modules, and live SpendBundles verified on Chia `testnet11`), **Blue `0.14.1`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,531 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.67%`** and **Chialisp 26 `27,369 B`, `-24.98%`**, `18,179 B` on `--target hf2`, `36 / 36` `verified_clean` relational Z3 translation proofs, and all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, `14` Z3 obligations proven including zero-byte `ghost` `Bag` invariants, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks** and **`449` proven Z3 obligations (`0` `BLUE-V001` lint warnings) across all `55` `#![total]` puzzles** — all interactively executable and inspectable backwards via the **Reverse-Causality Time-Warp** engine at [`https://benchmark.proven.blue`](https://benchmark.proven.blue).
+Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `chia_rs` `MEMPOOL_MODE` consensus & attack suites passing, `31/31` spend scenarios producing byte-identical consensus conditions, `262` Z3 contract & totality obligations proven across all 16 DAO modules, and live SpendBundles verified on Chia `testnet11`), **Blue `0.15.0`** beats **both Chialisp 26 and Rue `0.13.1` on `13 / 13` (`100%`) individual DAO puzzles**, achieves a **`36 / 36` (`100%`) clean sweep** across **15 Chia Ecosystem CHIP standards** (**`20,637 B`** vs. **Rue `0.13.1` `22,236 B`, `-7.19%`** and **Chialisp 26 `27,369 B`, `-24.60%`**, `18,285 B` on `--target hf2`, `36 / 36` `verified_clean` relational Z3 translation proofs, and all **`36 / 36` confirmed live on Chia `testnet11`** at blocks `5,168,498` and `5,168,505`; see [`examples/chips/`](examples/chips/README.md)), and wins the **Ecosystem dApps & Games (`pot_potato` covenant)** benchmark (**`1,322 B`** vs. **Rue `0.13.1` `1,460 B`, `-9.45%`** and **Chialisp 26 `2,148 B`, `-38.45%`**, `14` Z3 obligations proven including zero-byte `ghost` `Bag` invariants, confirmed live across a 16-spend multi-snatch + `10 -> 2` bag-collapse + 2-level keyless royalty fan-out lifecycle at **`testnet11` block `5,168,651`**; see [`examples/dapps/`](examples/dapps/README.md)) for **`50 / 50` undefeated 3-way benchmarks** and **`467` proven Z3 obligations (`0` `BLUE-V001` / `BLUE-S001` lint warnings) across all `55` `#![total]` puzzles** — all interactively executable and inspectable backwards via the **Reverse-Causality Time-Warp** engine at [`https://benchmark.proven.blue`](https://benchmark.proven.blue).
 
-| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.14.1`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
+| Puzzle Module | Chialisp 26 (`opus`) | Rue `0.13.1` (`rue`) | **Blue `0.15.0`** | Blue vs. Chialisp 26 | Blue vs. Rue `0.13.1` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | [`dao_mint_eve`](examples/chia_dao_v1/dao_mint_eve.blue) | `273 B` | `192 B` | **`166 B`** | **`-39.19%`** | **`-13.54%`** |
-| [`dao_vault_payout`](examples/chia_dao_v1/dao_vault_payout.blue) | `417 B` | `288 B` | **`232 B`** | **`-44.36%`** | **`-19.44%`** |
-| [`dao_gov_tail`](examples/chia_dao_v1/dao_gov_tail.blue) | `750 B` | `568 B` | **`524 B`** | **`-30.13%`** | **`-7.75%`** |
-| [`p2_dao_vault`](examples/chia_dao_v1/p2_dao_vault.blue) | `1,210 B` | `1,021 B` | **`916 B`** | **`-24.30%`** | **`-10.28%`** |
-| [`dao_escrow`](examples/chia_dao_v1/dao_escrow.blue) (`0` `unchecked_cast`s) | `2,550 B` | `2,020 B` | **`1,895 B`** | **`-25.69%`** | **`-6.19%`** |
-| [`dao_registry`](examples/chia_dao_v1/dao_registry.blue) (`20` Z3 proofs) | `3,899 B` | `3,237 B` | **`3,029 B`** | **`-22.31%`** | **`-6.43%`** |
-| [`dao_proposal`](examples/chia_dao_v1/dao_proposal.blue) | `4,701 B` | `3,755 B` | **`3,352 B`** | **`-28.70%`** | **`-10.73%`** |
-| [`dao_treasury`](examples/chia_dao_v1/dao_treasury.blue) | `6,156 B` | `4,861 B` | **`4,389 B`** | **`-28.70%`** | **`-9.71%`** |
-| [`dao_shrincs_member`](examples/chia_dao_v1/dao_shrincs_member.blue) (Post-Quantum, `97` Z3 proofs) | `4,846 B` | `3,861 B` | **`3,557 B`** | **`-26.60%`** | **`-7.87%`** |
-| **All 13 Core `chia-dao-v1` Modules (`13/13` Wins)** | `31,764 B` | `25,554 B` | **`23,518 B`** | **`-25.96%`** | **`-7.97%`** |
+| [`dao_vault_payout`](examples/chia_dao_v1/dao_vault_payout.blue) | `417 B` | `288 B` | **`236 B`** | **`-43.41%`** | **`-18.06%`** |
+| [`dao_gov_tail`](examples/chia_dao_v1/dao_gov_tail.blue) | `750 B` | `568 B` | **`528 B`** | **`-29.60%`** | **`-7.04%`** |
+| [`p2_dao_vault`](examples/chia_dao_v1/p2_dao_vault.blue) | `1,210 B` | `1,021 B` | **`928 B`** | **`-23.31%`** | **`-9.11%`** |
+| [`dao_escrow`](examples/chia_dao_v1/dao_escrow.blue) (`0` `unchecked_cast`s) | `2,550 B` | `2,020 B` | **`1,929 B`** | **`-24.35%`** | **`-4.50%`** |
+| [`dao_registry`](examples/chia_dao_v1/dao_registry.blue) (`20` Z3 proofs) | `3,899 B` | `3,237 B` | **`3,053 B`** | **`-21.70%`** | **`-5.68%`** |
+| [`dao_proposal`](examples/chia_dao_v1/dao_proposal.blue) | `4,701 B` | `3,755 B` | **`3,494 B`** | **`-25.68%`** | **`-6.95%`** |
+| [`dao_treasury`](examples/chia_dao_v1/dao_treasury.blue) | `6,156 B` | `4,861 B` | **`4,437 B`** | **`-27.92%`** | **`-8.72%`** |
+| [`dao_shrincs_member`](examples/chia_dao_v1/dao_shrincs_member.blue) (Post-Quantum `Bytes48`, `107` Z3 proofs) | `4,846 B` | `3,861 B` | **`3,573 B`** | **`-26.27%`** | **`-7.46%`** |
+| **All 13 Core `chia-dao-v1` Modules (`13/13` Wins)** | `31,764 B` | `25,554 B` | **`23,874 B`** | **`-24.84%`** | **`-6.57%`** |
 
 - **Runtime CLVM & Total Mempool Cost (`Exec + 12,000/Byte`):**
   - `dao_mint_eve` (Single Mint): **`-8.97%` raw CLVM exec cost** (`3,980` → `3,623`), **`-9.63%` total mempool cost** vs. Rue `0.13.1` (`100%` byte-for-byte identical consensus conditions).
@@ -45,6 +45,10 @@ Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `
   - Content-Addressed Incremental Store Hit: **`0.16 ms`** across all 3 modules (`< 0.1 ms` per module).
 
 ---
+
+## New in `0.15.0`
+
+- **19-Vector Cryptographic, Consensus & Soundness Hardening:** Residual nil-tail hashing on unrolled struct `tree_hash` (`TH-01`), L1 `#[puzzle]` `solution` `TrustOrigin::UntrustedSolution` isolation (`V-01`), CLVM floored `/` & `%` across negative divisors + unsigned `>>>` Z3 modeling (`V-02`), canonical `(+ x)` `Int` equality lowering with fixed-point canonical-`Int` dataflow (`V-03`), fail-closed interval/Farkas `verify_algebraic` (`V-04`), structural `IfExpr`/`Block` & havoced `ForFold` VCGen (`V-05`), runtime `is Signature` / `is Bytes48` / `is Int` / `is Bool` (`V-06`), `|shift| <= 65535` totality & exact BLS `#[max_cost]` bounds (`V-07`, `V-08`), airtight linear loop/spread/shadowing/temporary enforcement (`L-01`, `L-02`), arbitrary-precision `clvmr` constant folding (`INT-01`), commutative `Int * G1/G2`, point-at-infinity (`0xc000..00`) rejection & `Bytes48` post-quantum keys (`BLS-01`, `BLS-02`, `PQC-01`), `(PoolRole, ClvmExpr)` code-vs-data constant pool isolation (`E-01`, `E-03`), 5-tier `.driver.ts` CLVM serialization + `"Delegated.ArbitraryConditions"` `CHIP-0043` ABI disclosure (`CG-01`, `CG-02`), `BLUE-S001` hash-preimage lint (`VC-01`), and `0o700` `sha256tree`-verified `.blue-cache` + `__priv_<stem>__` import isolation + parser/CLVM/LSP DoS caps (`T-01`, `MOD-01`, `T-02`, `LSP-01`); documented in the [Soundness Ledger (`v0.15.0`)](docs/SOUNDNESS_LEDGER.md).
 
 ## New in `0.14.0`
 
@@ -58,7 +62,7 @@ Across the complete **13-puzzle Chia DAO Standard (`chia-dao-v1`)** (`140/140` `
 - **Closures** with real parameters: `let add = fn(a: Int) => a + k; add(x)` is inlined, and escaping closures become CLVM programs with their captured variables curried in.
 - **Every BLS12-381 operator** Chia mainnet supports (`point_add`, `pubkey_for_exp`, G1/G2 arithmetic, `g1_map`/`g2_map`, `bls_pairing_identity`, `bls_verify`), with `+`, `-` and `*` on `PublicKey` / `Signature` values and compile-time checks on point literals.
 - **Arbitrary-precision integer literals** and a native 1-byte `%`.
-- **`--target hf2`** for hard fork 2 (native `sha256tree`, `keccak256(x)`, 1-byte secp opcodes, `modpow`). `blue build` shows what HF2 would save on mainnet builds: 3,804 B across the 55-puzzle corpus (51,198 B to 47,394 B), and 211 B to 115 B for the standard wallet puzzle.
+- **`--target hf2`** for hard fork 2 (native `sha256tree`, `keccak256(x)`, 1-byte secp opcodes, `modpow`). `blue build` shows what HF2 would save on mainnet builds: 3,794 B across the 55-puzzle corpus (51,704 B to 47,910 B), and 211 B to 115 B for the standard wallet puzzle.
 - **The Chia standard wallet puzzle in Blue:** [`examples/standard/`](examples/standard/) holds a port of `p2_delegated_puzzle_or_hidden_puzzle` (211 B vs. 227 B official) with a test proving identical behavior to the official puzzle.
 
 ---
@@ -150,7 +154,7 @@ cargo run --release -p blue-cli -- trace --puzzle-hex <PUZZLE_HEX> --solution-he
 - [MCP 2.0 (`SEP-2640`) Downloadable Agent Skills (`skills/`)](skills/) — `blue-smart-contracts`, `blue-security-and-z3-verification`, `blue-clvm-cost-superoptimization`, `blue-chip-action-layer-dapps`, and `blue-migration-from-chialisp-and-rue`
 - [Chia Ecosystem CHIPs 3-Way & Live `testnet11` Benchmarks (`36` Puzzles Across `15` CHIPs)](examples/chips/README.md)
 - [Ecosystem dApps & Games 3-Way & Live `testnet11` Benchmarks (`Pot Potato` Covenant)](examples/dapps/README.md)
-- [Formal Verification Soundness Ledger (`v0.14.0`)](docs/SOUNDNESS_LEDGER.md)
+- [Formal Verification Soundness Ledger (`v0.15.0`)](docs/SOUNDNESS_LEDGER.md)
 - [Compiler Internals & Mathematical Proofs Guide](docs/COMPILER_INTERNALS.md)
 - [Architecture & Design Decision Ledger (`D1`–`D8`)](docs/ARCHITECTURE_DECISIONS.md)
 - [Contributing Guide](CONTRIBUTING.md)

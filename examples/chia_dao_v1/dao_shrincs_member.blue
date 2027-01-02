@@ -2,6 +2,12 @@
 // ===========================================================================
 // CHIP-0043 (MIPS) post-quantum SHRINCS member puzzle (`chia-dao-v1` Module #13)
 // for `dao_council` (Council, Fiduciary Guardian, 1p1v Registrar, and Arbiter).
+//
+// Operational Signing Invariant (`PQC-01`):
+//   * Stateful FXMSS/WOTS+C (`height < 255`) requires strict hardware monotonic
+//     leaf-index tracking (never reuse a `(height, index)` leaf across two messages).
+//   * Static curried `dao_council` signers without hardware monotonic state counters
+//     MUST sign via the stateless SLH-DSA path (`height == 255`).
 // ===========================================================================
 
 #![total]
@@ -15,7 +21,7 @@ verify wots_plus_c_target_sum(nibble_sum: Int) {
 
 #[puzzle]
 export fn dao_shrincs_member(
-    #[curried] public_key: PublicKey,
+    #[curried] public_key: Bytes48,
     delegated_puzzle_hash: Bytes32,
     my_id: Bytes32,
     signature: Bytes,

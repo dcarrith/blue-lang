@@ -462,7 +462,7 @@ fn sum_down(n: Int) -> Int
 }
 
 #[puzzle]
-export fn clean_total(h: Bytes32, denom: Int) -> Bytes
+export fn clean_total(#[curried] h: Bytes32, denom: Int) -> Bytes
   requires { denom > 0 } {
     let _q = sum_down(4) / denom;
     return h[0..16];

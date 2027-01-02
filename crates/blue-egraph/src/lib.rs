@@ -1797,15 +1797,63 @@ fn apply_egraph_algebraic_pass(egraph: &mut ClvmEGraph, max_enodes: usize) -> bo
 /// `(a (q . P_pooled) (c (q . POOL) 1))`
 ///
 /// Applied strictly when `P_pooled` reduces total serialized puzzle bytes (`bytes_after < bytes_before`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PoolRole {
+    StaticData,
+    OpenHelper,
+    RecBody,
+}
+
+fn max_open_let_depth(expr: &ClvmExpr, cur: u32) -> u32 {
+    if cur > 120 {
+        return cur;
+    }
+    if let Some((body, val_expr)) = is_open_let_frame(expr) {
+        return max_open_let_depth(val_expr, cur).max(max_open_let_depth(body, cur + 1));
+    }
+    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
+        let mut m = max_open_let_depth(cond, cur);
+        if let Some(tb) = unquote(qt) {
+            m = m.max(max_open_let_depth(&tb, cur));
+        }
+        if let Some(eb) = unquote(qe) {
+            m = m.max(max_open_let_depth(&eb, cur));
+        }
+        return m;
+    }
+    if let Some((loop_body, state_expr)) = is_open_loop_trampoline(expr) {
+        return max_open_let_depth(state_expr, cur).max(max_open_let_depth(loop_body, cur + 2));
+    }
+    if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
+        return max_open_let_depth(init_args, cur).max(max_open_let_depth(rec_body, 0));
+    }
+    if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
+        return max_open_let_depth(frame_expr, cur).max(max_open_let_depth(helper_body, 0));
+    }
+    match expr {
+        ClvmExpr::Atom(_) => cur,
+        ClvmExpr::Pair(h, r) => {
+            if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
+                cur
+            } else {
+                max_open_let_depth(h, cur).max(max_open_let_depth(r, cur))
+            }
+        }
+    }
+}
+
 pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
-    let mut freq: BTreeMap<ClvmExpr, u64> = BTreeMap::new();
-    let mut scanned_closures: BTreeSet<ClvmExpr> = BTreeSet::new();
+    if max_open_let_depth(expr, 0) >= 118 {
+        return expr.clone();
+    }
+    let mut freq: BTreeMap<(PoolRole, ClvmExpr), u64> = BTreeMap::new();
+    let mut scanned_closures: BTreeSet<(PoolRole, ClvmExpr)> = BTreeSet::new();
     scan_poolable_quotes(expr, &mut freq, &mut scanned_closures);
 
     // Select candidates where `(k - 1) * (S + 1) > 3` (net byte savings)
-    let candidates: BTreeMap<ClvmExpr, u64> = freq
+    let candidates: BTreeMap<(PoolRole, ClvmExpr), u64> = freq
         .into_iter()
-        .filter(|(lit, count)| {
+        .filter(|((_, lit), count)| {
             if *count < 2 {
                 return false;
             }
@@ -1824,57 +1872,56 @@ pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
     }
 
     // Assign stable keys `k000, k001, ...` and build Kraft Depth-6 Length-Limited Huffman tree
-    let mut raw_key_to_lit: BTreeMap<String, ClvmExpr> = BTreeMap::new();
-    let mut lit_to_key: BTreeMap<ClvmExpr, String> = BTreeMap::new();
+    let mut raw_key_to_lit: BTreeMap<String, (PoolRole, ClvmExpr)> = BTreeMap::new();
+    let mut lit_to_key: BTreeMap<(PoolRole, ClvmExpr), String> = BTreeMap::new();
     let mut weights: BTreeMap<String, u64> = BTreeMap::new();
 
-    for (idx, (lit, w)) in candidates.into_iter().enumerate() {
+    for (idx, ((role, lit), w)) in candidates.into_iter().enumerate() {
         let key = format!("k{idx:03}");
         weights.insert(key.clone(), w * (lit.serialized_len() as u64));
-        raw_key_to_lit.insert(key.clone(), lit.clone());
-        lit_to_key.insert(lit, key);
+        raw_key_to_lit.insert(key.clone(), (role, lit.clone()));
+        lit_to_key.insert((role, lit), key);
     }
 
     let layout = blue_clvm::EnvTreeLayout::build_huffman(&weights);
     let mut rel_paths: BTreeMap<String, u128> = BTreeMap::new();
     layout.assign_paths(1, &mut rel_paths);
 
-    let mut lit_to_rel_path: BTreeMap<ClvmExpr, u128> = BTreeMap::new();
-    for (lit, key) in &lit_to_key {
+    let mut lit_to_rel_path: BTreeMap<(PoolRole, ClvmExpr), u128> = BTreeMap::new();
+    for (role_lit, key) in &lit_to_key {
         if let Some(&rp) = rel_paths.get(key) {
-            lit_to_rel_path.insert(lit.clone(), rp);
+            lit_to_rel_path.insert(role_lit.clone(), rp);
         }
     }
-
-    // Classify which pooled literals are invoked as Form-3 recursive bodies vs Form-4 closed helpers
-    let mut rec_bodies = BTreeSet::new();
-    let mut helper_bodies = BTreeSet::new();
-    classify_closure_bodies(expr, &mut rec_bodies, &mut helper_bodies);
 
     let ctx = PoolRewriteCtx {
         pool_paths: &lit_to_rel_path,
     };
 
-    // Populate `key_to_lit`, rewriting any pooled closure body that transitively contains sub-candidates!
+    // Populate `key_to_lit`, rewriting ONLY `RecBody` / `OpenHelper` slots while keeping `StaticData` 100% immutable!
     let mut key_to_lit: BTreeMap<String, ClvmExpr> = BTreeMap::new();
-    for (key, raw_lit) in &raw_key_to_lit {
-        let is_code_closure = rec_bodies.contains(raw_lit) || helper_bodies.contains(raw_lit);
-        let mut final_lit = if rec_bodies.contains(raw_lit) && ctx.has_strict_sub_candidate(raw_lit)
-        {
-            rewrite_rec_body_with_pool(raw_lit, 0, &ctx)
-        } else if helper_bodies.contains(raw_lit) && ctx.has_strict_sub_candidate(raw_lit) {
-            rewrite_open_with_pool(raw_lit, 0, &ctx)
-        } else {
-            raw_lit.clone()
+    for (key, (role, raw_lit)) in &raw_key_to_lit {
+        let final_lit = match role {
+            PoolRole::RecBody => {
+                let rewritten = if ctx.has_strict_sub_candidate(raw_lit) {
+                    rewrite_rec_body_with_pool(raw_lit, 0, &ctx)
+                } else {
+                    raw_lit.clone()
+                };
+                let mut dummy_stats = SuperoptStats::default();
+                optimize_evaluated_code_post_pool(&rewritten, OptConfig::default(), &mut dummy_stats)
+            }
+            PoolRole::OpenHelper => {
+                let rewritten = if ctx.has_strict_sub_candidate(raw_lit) {
+                    rewrite_open_with_pool(raw_lit, 0, &ctx)
+                } else {
+                    raw_lit.clone()
+                };
+                let mut dummy_stats = SuperoptStats::default();
+                optimize_evaluated_code_post_pool(&rewritten, OptConfig::default(), &mut dummy_stats)
+            }
+            PoolRole::StaticData => raw_lit.clone(),
         };
-        if is_code_closure {
-            let mut dummy_stats = SuperoptStats::default();
-            final_lit = optimize_evaluated_code_post_pool(
-                &final_lit,
-                OptConfig::default(),
-                &mut dummy_stats,
-            );
-        }
         key_to_lit.insert(key.clone(), final_lit);
     }
 
@@ -1896,7 +1943,7 @@ pub fn hoist_quoted_pool(expr: &ClvmExpr) -> ClvmExpr {
 }
 
 struct PoolRewriteCtx<'a> {
-    pool_paths: &'a BTreeMap<ClvmExpr, u128>,
+    pool_paths: &'a BTreeMap<(PoolRole, ClvmExpr), u128>,
 }
 
 impl<'a> PoolRewriteCtx<'a> {
@@ -1908,7 +1955,7 @@ impl<'a> PoolRewriteCtx<'a> {
 fn contains_pooled_subquote(
     expr: &ClvmExpr,
     root_body: &ClvmExpr,
-    pool_paths: &BTreeMap<ClvmExpr, u128>,
+    pool_paths: &BTreeMap<(PoolRole, ClvmExpr), u128>,
 ) -> bool {
     if let Some((body, val_expr)) = is_open_let_frame(expr) {
         return contains_pooled_subquote(val_expr, root_body, pool_paths)
@@ -1935,14 +1982,17 @@ fn contains_pooled_subquote(
             || contains_pooled_subquote(loop_body, root_body, pool_paths);
     }
     if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
-        if rec_body != root_body && pool_paths.contains_key(rec_body) {
+        if rec_body != root_body && pool_paths.contains_key(&(PoolRole::RecBody, rec_body.clone()))
+        {
             return true;
         }
         return contains_pooled_subquote(init_args, root_body, pool_paths)
             || contains_pooled_subquote(rec_body, root_body, pool_paths);
     }
     if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
-        if helper_body != root_body && pool_paths.contains_key(helper_body) {
+        if helper_body != root_body
+            && pool_paths.contains_key(&(PoolRole::OpenHelper, helper_body.clone()))
+        {
             return true;
         }
         return contains_pooled_subquote(frame_expr, root_body, pool_paths)
@@ -1950,7 +2000,8 @@ fn contains_pooled_subquote(
     }
     if let ClvmExpr::Pair(h, r) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
-            return r.as_ref() != root_body && pool_paths.contains_key(r.as_ref());
+            return r.as_ref() != root_body
+                && pool_paths.contains_key(&(PoolRole::StaticData, (**r).clone()));
         }
         let mut cursor = r.as_ref();
         while let ClvmExpr::Pair(arg, next) = cursor {
@@ -2005,6 +2056,8 @@ fn is_trampoline_caller_a_2_1(expr: &ClvmExpr) -> bool {
 
 fn is_open_let_frame(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
     // Matches `(a (q . BODY) (c VAL 1))` where `1` passes current open scope into `(r 1)` of `BODY`!
+    // Excludes `(a (q . (a 2 1)) ...)` trampolines and direct self-quoted Y-combinators `(a (q . B) (c (q . B) 1))`,
+    // while accurately matching `let p = closure_expr; p(arg)` where `BODY` applies `let`-bound path `2`!
     if let ClvmExpr::Pair(h, args) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
             if let Some([ClvmExpr::Pair(qh, qr), ClvmExpr::Pair(ch, cargs)]) =
@@ -2014,9 +2067,15 @@ fn is_open_let_frame(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
                     && matches!(ch.as_ref(), ClvmExpr::Atom(b) if b == &[op::CONS])
                 {
                     if let Some([val_expr, tail_one]) = extract_fixed_args::<2>(cargs) {
+                        let is_direct_self_quote = matches!(
+                            val_expr,
+                            ClvmExpr::Pair(vqh, vqr)
+                                if matches!(vqh.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE])
+                                    && vqr.as_ref() == qr.as_ref()
+                        );
                         if matches!(tail_one, ClvmExpr::Atom(b) if b == &[1])
                             && !is_trampoline_caller_a_2_1(qr)
-                            && !contains_apply_on_path_two(qr)
+                            && !is_direct_self_quote
                         {
                             return Some((qr.as_ref(), val_expr));
                         }
@@ -2133,29 +2192,10 @@ fn is_closed_helper_apply(expr: &ClvmExpr) -> Option<(&ClvmExpr, &ClvmExpr)> {
     None
 }
 
-fn contains_apply_on_path_two(expr: &ClvmExpr) -> bool {
-    match expr {
-        ClvmExpr::Atom(_) => false,
-        ClvmExpr::Pair(h, r) => {
-            if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
-                return false;
-            }
-            if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::APPLY]) {
-                if let ClvmExpr::Pair(first_arg, _) = r.as_ref() {
-                    if matches!(first_arg.as_ref(), ClvmExpr::Atom(b) if b == &[2]) {
-                        return true;
-                    }
-                }
-            }
-            contains_apply_on_path_two(h) || contains_apply_on_path_two(r)
-        }
-    }
-}
-
 fn scan_poolable_quotes(
     expr: &ClvmExpr,
-    freq: &mut BTreeMap<ClvmExpr, u64>,
-    scanned_closures: &mut BTreeSet<ClvmExpr>,
+    freq: &mut BTreeMap<(PoolRole, ClvmExpr), u64>,
+    scanned_closures: &mut BTreeSet<(PoolRole, ClvmExpr)>,
 ) {
     if let Some((body, val_expr)) = is_open_let_frame(expr) {
         scan_poolable_quotes(val_expr, freq, scanned_closures);
@@ -2185,22 +2225,24 @@ fn scan_poolable_quotes(
     }
 
     if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
+        let key = (PoolRole::RecBody, rec_body.clone());
         if rec_body.serialized_len() >= 6 {
-            *freq.entry(rec_body.clone()).or_insert(0) += 1;
+            *freq.entry(key.clone()).or_insert(0) += 1;
         }
         scan_poolable_quotes(init_args, freq, scanned_closures);
-        if scanned_closures.insert(rec_body.clone()) {
+        if scanned_closures.insert(key) {
             scan_poolable_quotes(rec_body, freq, scanned_closures);
         }
         return;
     }
 
     if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
+        let key = (PoolRole::OpenHelper, helper_body.clone());
         if helper_body.serialized_len() >= 6 {
-            *freq.entry(helper_body.clone()).or_insert(0) += 1;
+            *freq.entry(key.clone()).or_insert(0) += 1;
         }
         scan_poolable_quotes(frame_expr, freq, scanned_closures);
-        if scanned_closures.insert(helper_body.clone()) {
+        if scanned_closures.insert(key) {
             scan_poolable_quotes(helper_body, freq, scanned_closures);
         }
         return;
@@ -2209,7 +2251,7 @@ fn scan_poolable_quotes(
     if let ClvmExpr::Pair(h, r) = expr {
         if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
             if r.serialized_len() >= 6 {
-                *freq.entry((**r).clone()).or_insert(0) += 1;
+                *freq.entry((PoolRole::StaticData, (**r).clone())).or_insert(0) += 1;
             }
             return;
         }
@@ -2220,62 +2262,6 @@ fn scan_poolable_quotes(
         }
         if !cursor.is_nil() {
             scan_poolable_quotes(cursor, freq, scanned_closures);
-        }
-    }
-}
-
-fn classify_closure_bodies(
-    expr: &ClvmExpr,
-    rec_bodies: &mut BTreeSet<ClvmExpr>,
-    helper_bodies: &mut BTreeSet<ClvmExpr>,
-) {
-    if let Some((body, val_expr)) = is_open_let_frame(expr) {
-        classify_closure_bodies(val_expr, rec_bodies, helper_bodies);
-        classify_closure_bodies(body, rec_bodies, helper_bodies);
-        return;
-    }
-    if let Some((cond, qt, qe)) = is_lazy_if_apply(expr) {
-        classify_closure_bodies(cond, rec_bodies, helper_bodies);
-        if let Some(tb) = unquote(qt) {
-            if !tb.is_nil() {
-                classify_closure_bodies(&tb, rec_bodies, helper_bodies);
-            }
-        }
-        if let Some(eb) = unquote(qe) {
-            if !eb.is_nil() {
-                classify_closure_bodies(&eb, rec_bodies, helper_bodies);
-            }
-        }
-        return;
-    }
-    if let Some((loop_body, state_expr)) = is_open_loop_trampoline(expr) {
-        classify_closure_bodies(state_expr, rec_bodies, helper_bodies);
-        classify_closure_bodies(loop_body, rec_bodies, helper_bodies);
-        return;
-    }
-    if let Some((rec_body, init_args)) = is_closed_rec_trampoline(expr) {
-        rec_bodies.insert(rec_body.clone());
-        classify_closure_bodies(init_args, rec_bodies, helper_bodies);
-        classify_closure_bodies(rec_body, rec_bodies, helper_bodies);
-        return;
-    }
-    if let Some((helper_body, frame_expr)) = is_closed_helper_apply(expr) {
-        helper_bodies.insert(helper_body.clone());
-        classify_closure_bodies(frame_expr, rec_bodies, helper_bodies);
-        classify_closure_bodies(helper_body, rec_bodies, helper_bodies);
-        return;
-    }
-    if let ClvmExpr::Pair(h, r) = expr {
-        if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
-            return;
-        }
-        let mut cursor = r.as_ref();
-        while let ClvmExpr::Pair(arg, next) = cursor {
-            classify_closure_bodies(arg, rec_bodies, helper_bodies);
-            cursor = next;
-        }
-        if !cursor.is_nil() {
-            classify_closure_bodies(cursor, rec_bodies, helper_bodies);
         }
     }
 }
@@ -2294,13 +2280,18 @@ fn rebase_rel_path(mut rel: u128, mut base: u128) -> u128 {
 
 fn pool_base_at_depth(depth: u32) -> u128 {
     // At depth d: `(2 << d) | ((1 << d) - 1)` (`d=0 -> 2`, `d=1 -> 5`, `d=2 -> 11`)
-    (2u128 << depth) | ((1u128 << depth) - 1)
+    let hi = 2u128.checked_shl(depth).unwrap_or(2);
+    let lo = 1u128.checked_shl(depth).map(|v| v - 1).unwrap_or(0);
+    hi | lo
 }
 
 fn shift_open_path(q: u128, depth: u32) -> u128 {
-    let mask = (1u128 << depth) - 1;
+    let Some(bit) = 1u128.checked_shl(depth) else {
+        return q;
+    };
+    let mask = bit - 1;
     if (q & mask) == mask && q > mask {
-        (q << 1) | 1
+        q.checked_shl(1).map(|v| v | 1).unwrap_or(q)
     } else {
         q
     }
@@ -2314,7 +2305,7 @@ fn emit_pooled_rec_trampoline(
 ) -> ClvmExpr {
     let opened = ctx.has_strict_sub_candidate(rec_body);
     if opened {
-        if let Some(&rel_p) = ctx.pool_paths.get(rec_body) {
+        if let Some(&rel_p) = ctx.pool_paths.get(&(PoolRole::RecBody, rec_body.clone())) {
             let abs_rec = ClvmExpr::path(rebase_rel_path(rel_p, cur_pool_path));
             let self_pair =
                 ClvmExpr::call_op(op::CONS, [abs_rec.clone(), ClvmExpr::path(cur_pool_path)]);
@@ -2339,7 +2330,7 @@ fn emit_pooled_rec_trampoline(
                 ClvmExpr::call_op(op::CONS, [self_pair, new_init_args]),
             ],
         )
-    } else if let Some(&rel_p) = ctx.pool_paths.get(rec_body) {
+    } else if let Some(&rel_p) = ctx.pool_paths.get(&(PoolRole::RecBody, rec_body.clone())) {
         let abs_rec = ClvmExpr::path(rebase_rel_path(rel_p, cur_pool_path));
         ClvmExpr::call_op(
             op::APPLY,
@@ -2369,14 +2360,20 @@ fn emit_pooled_helper_apply(
     let opened = ctx.has_strict_sub_candidate(helper_body);
     if opened {
         let env_with_pool = ClvmExpr::call_op(op::CONS, [ClvmExpr::path(cur_pool_path), new_frame]);
-        if let Some(&rel_p) = ctx.pool_paths.get(helper_body) {
+        if let Some(&rel_p) = ctx
+            .pool_paths
+            .get(&(PoolRole::OpenHelper, helper_body.clone()))
+        {
             let abs_h = ClvmExpr::path(rebase_rel_path(rel_p, cur_pool_path));
             ClvmExpr::call_op(op::APPLY, [abs_h, env_with_pool])
         } else {
             let new_h = rewrite_open_with_pool(helper_body, 0, ctx);
             ClvmExpr::call_op(op::APPLY, [ClvmExpr::quote(new_h), env_with_pool])
         }
-    } else if let Some(&rel_p) = ctx.pool_paths.get(helper_body) {
+    } else if let Some(&rel_p) = ctx
+        .pool_paths
+        .get(&(PoolRole::OpenHelper, helper_body.clone()))
+    {
         let abs_h = ClvmExpr::path(rebase_rel_path(rel_p, cur_pool_path));
         ClvmExpr::call_op(op::APPLY, [abs_h, new_frame])
     } else {
@@ -2469,7 +2466,10 @@ fn rewrite_open_with_pool(expr: &ClvmExpr, depth: u32, ctx: &PoolRewriteCtx<'_>)
         ClvmExpr::Atom(_) => expr.clone(),
         ClvmExpr::Pair(h, r) => {
             if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
-                if let Some(&rel_p) = ctx.pool_paths.get(r.as_ref()) {
+                if let Some(&rel_p) = ctx
+                    .pool_paths
+                    .get(&(PoolRole::StaticData, (**r).clone()))
+                {
                     let abs_p = rebase_rel_path(rel_p, cur_pool);
                     return ClvmExpr::path(abs_p);
                 }
@@ -2589,7 +2589,10 @@ fn rewrite_rec_body_with_pool(expr: &ClvmExpr, k: u32, ctx: &PoolRewriteCtx<'_>)
         ClvmExpr::Atom(_) => expr.clone(),
         ClvmExpr::Pair(h, r) => {
             if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
-                if let Some(&rel_p) = ctx.pool_paths.get(r.as_ref()) {
+                if let Some(&rel_p) = ctx
+                    .pool_paths
+                    .get(&(PoolRole::StaticData, (**r).clone()))
+                {
                     let abs_p = rebase_rel_path(rel_p, cur_pool);
                     return ClvmExpr::path(abs_p);
                 }
@@ -2754,7 +2757,10 @@ fn rewrite_open_loop_body_with_pool(
         ClvmExpr::Atom(_) => expr.clone(),
         ClvmExpr::Pair(h, r) => {
             if matches!(h.as_ref(), ClvmExpr::Atom(b) if b == &[op::QUOTE]) {
-                if let Some(&rel_p) = ctx.pool_paths.get(r.as_ref()) {
+                if let Some(&rel_p) = ctx
+                    .pool_paths
+                    .get(&(PoolRole::StaticData, (**r).clone()))
+                {
                     let abs_p = rebase_rel_path(rel_p, cur_pool);
                     return ClvmExpr::path(abs_p);
                 }
